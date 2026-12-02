@@ -1,0 +1,15 @@
+# Optional code eval: `python scripts/phase0.py eval --with_code_evals`.
+#
+# This executes model-generated code. phase0.py refuses to run it without a working sandbox
+# (--sandbox docker, or bubblewrap that passes eval-anything's probe); it never falls back to unsandboxed.
+# eval-anything scores code evals from a single sample per prompt (pass@1), even when samples_per_prompt=4.
+
+- name: mbpp
+  dataset: google-research-datasets/mbpp
+  split: test
+  filter: "task_id >= 11 and task_id <= 510"
+  question_field: text
+  answer_field: test_list
+  system_prompt: "Write a Python function to solve the problem. Only output the function definition, no explanation."
+  scorer: code_exec
+  formatter: code_completion

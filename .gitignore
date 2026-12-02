@@ -1,0 +1,27 @@
+# Run outputs live in runs/ (synced to a private HF dataset repo with scripts/hub_sync.py).
+# Small decision-making outputs are promoted into data/, which is committed.
+runs/
+
+# Model weights / adapters: never commit them, except deliberately under data/
+*.safetensors
+!data/**/*.safetensors
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.cache/
+wandb/
+
+# Local secrets
+.env

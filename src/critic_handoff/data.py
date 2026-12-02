@@ -1,0 +1,361 @@
+"""Datasets with stable IDs, the train pool and its contamination check, and the filtered-pool rules.
+
+Every example is a dict ``{id, source, level, question, solution, answer}``:
+
+``gsm8k-train-<i>`` / ``gsm8k-test-<i>``
+    openai/gsm8k (main). answer = text after "####" with commas removed. solution = the reasoning with
+    calculator annotations ``<<...>>`` stripped, plus ``"\\nThe final answer is \\boxed{ANSWER}."``.
+``math-train-<subject>-<i>``
+    EleutherAI/hendrycks_math train, levels 3-5 of all seven subjects. answer = the last ``\\boxed{...}`` of
+    the solution (brace-matched). Rows without one (or with an empty one), or with an unparsable level
+    ("Level ?"), are skipped and counted by reason.
+``math500-<i>``
+    HuggingFaceH4/MATH-500 test. answer = its ``answer`` field.
+
+``<i>`` is the row index within the source split (and subject), so IDs are stable for a fixed dataset
+revision. Set ``data.*.revision`` in the config to pin one.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+import random
+import re
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+_GSM8K_CALC_RE = re.compile(r"<<.*?>>")
+_LEVEL_RE = re.compile(r"^\s*Level\s+(\d+)\s*$")
+_BOXED = "\\boxed{"
+_EPS = 1e-9
+
+
+class ContaminationError(RuntimeError):
+    """Train-pool questions also appear in an eval set."""
+
+
+# ---------------------------------------------------------------------------------------------- parsing
+
+
+def last_boxed(text: str) -> str | None:
+    """Content of the last ``\\boxed{...}`` in ``text``, brace-matched; None if there is none or it is unclosed."""
+    start = text.rfind(_BOXED)
+    if start < 0:
+        return None
+    begin = start + len(_BOXED)
+    depth = 1
+    for i in range(begin, len(text)):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[begin:i]
+    return None
+
+
+def parse_level(value: object) -> int | None:
+    """'Level 3' -> 3 and 3 -> 3; anything else ('Level ?') -> None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    match = _LEVEL_RE.match(str(value))
+    return int(match.group(1)) if match else None
+
+
+def split_gsm8k_answer(raw: str) -> tuple[str, str]:
+    """(reasoning without <<calc>> annotations, final answer without commas) from a GSM8K answer field."""
+    if "####" not in raw:
+        raise ValueError(f"GSM8K answer has no '####': {raw[:80]!r}")
+    reasoning, _, final = raw.rpartition("####")
+    return _GSM8K_CALC_RE.sub("", reasoning).strip(), final.strip().replace(",", "")
+
+
+def gsm8k_solution(reasoning: str, answer: str) -> str:
+    return f"{reasoning}\nThe final answer is \\boxed{{{answer}}}."
+
+
+def gsm8k_example(row: Mapping, idx: int, split: str) -> dict:
+    reasoning, answer = split_gsm8k_answer(row["answer"])
+    return {
+        "id": f"gsm8k-{split}-{idx}",
+        "source": "gsm8k",
+        "level": None,
+        "question": row["question"],
+        "solution": gsm8k_solution(reasoning, answer),
+        "answer": answer,
+    }
+
+
+def math_train_example(
+    row: Mapping, idx: int, subject: str, levels: Iterable[int]
+) -> tuple[dict | None, str | None]:
+    """(example, None), or (None, skip_reason) for rows that do not belong in the pool."""
+    level = parse_level(row["level"])
+    if level is None:
+        return None, "unparsable_level"
+    if level not in set(levels):
+        return None, "level_out_of_range"
+    answer = last_boxed(row["solution"])
+    if answer is None:
+        return None, "no_boxed_answer"
+    if not answer.strip():  # e.g. math-train-number_theory-661: the source solution has an empty \boxed{}
+        return None, "empty_boxed_answer"
+    return {
+        "id": f"math-train-{subject}-{idx}",
+        "source": "math",
+        "level": level,
+        "question": row["problem"],
+        "solution": row["solution"],
+        "answer": answer.strip(),
+    }, None
+
+
+def math500_example(row: Mapping, idx: int) -> dict:
+    return {
+        "id": f"math500-{idx}",
+        "source": "math500",
+        "level": parse_level(row["level"]),
+        "question": row["problem"],
+        "solution": row["solution"],
+        "answer": str(row["answer"]).strip(),
+    }
+
+
+# ---------------------------------------------------------------------------------------------- loading
+
+
+def _load_rows(path: str, name: str | None, split: str, revision: str | None) -> list[dict]:
+    from datasets import load_dataset
+
+    return load_dataset(path, name, split=split, revision=revision).to_list()
+
+
+def load_gsm8k(cfg: Mapping, split: str) -> list[dict]:
+    d = cfg["data"]["gsm8k"]
+    rows = _load_rows(d["path"], d.get("name"), split, d.get("revision"))
+    return [gsm8k_example(row, i, split) for i, row in enumerate(rows)]
+
+
+def load_math_train(cfg: Mapping) -> tuple[list[dict], dict[str, int]]:
+    d = cfg["data"]["math_train"]
+    levels = set(d["levels"])
+    examples: list[dict] = []
+    skipped: Counter = Counter()
+    for subject in d["subjects"]:
+        rows = _load_rows(d["path"], subject, d["split"], d.get("revision"))
+        for i, row in enumerate(rows):
+            example, reason = math_train_example(row, i, subject, levels)
+            if example is None:
+                skipped[reason] += 1
+            else:
+                examples.append(example)
+    return examples, dict(skipped)
+
+
+def load_math500(cfg: Mapping) -> list[dict]:
+    d = cfg["data"]["math500"]
+    rows = _load_rows(d["path"], None, d["split"], d.get("revision"))
+    return [math500_example(row, i) for i, row in enumerate(rows)]
+
+
+def load_eval_sets(cfg: Mapping) -> dict[str, list[dict]]:
+    return {"math500": load_math500(cfg), "gsm8k_test": load_gsm8k(cfg, "test")}
+
+
+# --------------------------------------------------------------------------- pool hygiene and identity
+
+
+def normalize_question(question: str) -> str:
+    return " ".join(question.lower().split())
+
+
+def find_overlaps(train: Sequence[Mapping], eval_sets: Mapping[str, Sequence[Mapping]]) -> list[tuple[str, str]]:
+    """(train_id, eval_id) pairs whose normalized question text is identical."""
+    index: dict[str, list[str]] = {}
+    for examples in eval_sets.values():
+        for ex in examples:
+            index.setdefault(normalize_question(ex["question"]), []).append(ex["id"])
+    return [(ex["id"], eid) for ex in train for eid in index.get(normalize_question(ex["question"]), [])]
+
+
+def check_contamination(train: Sequence[Mapping], eval_sets: Mapping[str, Sequence[Mapping]]) -> int:
+    """Log the number of train questions found in the eval sets; raise ContaminationError if any."""
+    overlaps = find_overlaps(train, eval_sets)
+    n_train = len({train_id for train_id, _ in overlaps})
+    sizes = ", ".join(f"{name} ({len(v)})" for name, v in eval_sets.items())
+    logger.info("contamination check: %d of %d train-pool questions appear in %s", n_train, len(train), sizes)
+    if overlaps:
+        raise ContaminationError(f"{n_train} train-pool questions appear in eval sets, e.g. {overlaps[:5]}")
+    return n_train
+
+
+def drop_duplicate_questions(examples: Sequence[dict]) -> tuple[list[dict], list[str]]:
+    """Keep the first example of each normalized question; return (kept, dropped ids)."""
+    seen: set[str] = set()
+    kept, dropped = [], []
+    for ex in examples:
+        key = normalize_question(ex["question"])
+        if key in seen:
+            dropped.append(ex["id"])
+        else:
+            seen.add(key)
+            kept.append(ex)
+    return kept, dropped
+
+
+def pool_fingerprint(examples: Iterable[Mapping]) -> str:
+    h = hashlib.sha256()
+    for ex in examples:
+        h.update(f"{ex['id']}\t{ex['answer']}\t{ex['question']}\n".encode())
+    return h.hexdigest()[:16]
+
+
+def load_train_pool(
+    cfg: Mapping, eval_sets: Mapping[str, Sequence[Mapping]] | None = None
+) -> tuple[list[dict], dict]:
+    """GSM8K train + MATH train levels 3-5, deduplicated, after a hard contamination check.
+
+    Returns (pool in load order, stats). Raises ContaminationError if any pool question is in MATH-500 or
+    GSM8K test (normalized text).
+    """
+    math_examples, skipped = load_math_train(cfg)
+    pool, dropped = drop_duplicate_questions(load_gsm8k(cfg, "train") + math_examples)
+    if dropped:
+        logger.info("dropped %d duplicate questions inside the train pool: %s", len(dropped), dropped[:10])
+    contaminated = check_contamination(pool, eval_sets if eval_sets is not None else load_eval_sets(cfg))
+    stats = {
+        "n_prompts": len(pool),
+        "by_source": dict(Counter(ex["source"] for ex in pool)),
+        "math_rows_skipped": skipped,
+        "duplicates_dropped": dropped,
+        "contaminated": contaminated,
+        "fingerprint": pool_fingerprint(pool),
+    }
+    logger.info("train pool: %d prompts %s (MATH rows skipped: %s)", len(pool), stats["by_source"], skipped)
+    return pool, stats
+
+
+# ----------------------------------------------------------------- pass-rate records (pass_rates.jsonl)
+
+
+def pass_rate_record(
+    ex: Mapping,
+    rewards: Sequence[int],
+    finish_reasons: Sequence[str | None],
+    num_tokens: Sequence[int],
+    shard: int,
+) -> dict:
+    """One line of pass_rates.jsonl: p_hat = k/n over a prompt's n samples."""
+    n, k = len(rewards), int(sum(rewards))
+    return {
+        "id": ex["id"],
+        "source": ex["source"],
+        "level": ex["level"],
+        "n": n,
+        "k": k,
+        "p_hat": k / n,
+        "n_truncated": int(sum(fr == "length" for fr in finish_reasons)),
+        "mean_tokens": float(sum(num_tokens) / len(num_tokens)),
+        "shard": shard,
+    }
+
+
+def read_pass_rates(path: str | os.PathLike) -> dict[str, dict]:
+    """id -> record. A malformed line (e.g. a write cut off by a crash) is skipped with a warning."""
+    path = Path(path)
+    records: dict[str, dict] = {}
+    if not path.exists():
+        return records
+    with open(path, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                logger.warning("%s:%d: ignoring malformed line", path.name, lineno)
+                continue
+            records[record["id"]] = record
+    return records
+
+
+def append_jsonl(path: str | os.PathLike, records: Sequence[Mapping]) -> None:
+    """Append records in one fsync'ed write; a line cut off by an earlier crash cannot swallow the first one."""
+    if not records:
+        return
+    payload = "".join(json.dumps(r) + "\n" for r in records).encode("utf-8")
+    with open(path, "a+b") as f:
+        f.seek(0, os.SEEK_END)
+        if f.tell() > 0:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                payload = b"\n" + payload
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+# ------------------------------------------------------------------------------- filtered-pool rules
+
+
+def keep_by_pass_rate(p_hat: float, filter_cfg: Mapping) -> bool:
+    return filter_cfg["p_hat_min"] - _EPS <= p_hat <= filter_cfg["p_hat_max"] + _EPS
+
+
+def build_filtered_pool(pass_rates: Iterable[Mapping], filter_cfg: Mapping, seed: int) -> dict[str, list[dict]]:
+    """Apply the keep rule to pass-rate records.
+
+    kept        = records with p_hat_min <= p_hat <= p_hat_max
+    zero_sample = a seeded random sample of p_hat == 0 records, zero_fraction x len(kept) (rounded)
+    pool        = kept + zero_sample, sorted by id
+
+    Records are sorted by id before sampling, so the result does not depend on their input order.
+    """
+    records = sorted((dict(r) for r in pass_rates), key=lambda r: r["id"])
+    kept = [r for r in records if keep_by_pass_rate(r["p_hat"], filter_cfg)]
+    zeros = [r for r in records if r["p_hat"] <= _EPS and not keep_by_pass_rate(r["p_hat"], filter_cfg)]
+    n_zero = min(len(zeros), math.floor(filter_cfg["zero_fraction"] * len(kept) + 0.5))
+    zero_ids = {r["id"] for r in random.Random(seed).sample(zeros, n_zero)}
+    zero_sample = [r for r in zeros if r["id"] in zero_ids]
+    pool = sorted(kept + zero_sample, key=lambda r: r["id"])
+    return {"kept": kept, "zero_sample": zero_sample, "pool": pool}
+
+
+def recommended_layout(pool_size: int, filter_cfg: Mapping) -> dict:
+    """Prompts x rollouts per step for a pool size; always ``sequences_per_step`` sequences per step."""
+    sequences = filter_cfg["sequences_per_step"]
+    for row in sorted(filter_cfg["layouts"], key=lambda r: -r["min_pool_size"]):
+        if pool_size >= row["min_pool_size"]:
+            prompts_per_step = row["prompts_per_step"]
+            if sequences % prompts_per_step:
+                raise ValueError(f"sequences_per_step={sequences} is not divisible by {prompts_per_step}")
+            rollouts = sequences // prompts_per_step
+            return {
+                "layout": f"{prompts_per_step}x{rollouts}",
+                "prompts_per_step": prompts_per_step,
+                "rollouts_per_prompt": rollouts,
+                "sequences_per_step": sequences,
+                "pool_size": pool_size,
+            }
+    raise ValueError(f"no layout row matches pool size {pool_size}; add a row with min_pool_size: 0")
+
+
+def split_heldout(pool: Sequence[Mapping], n: int, seed: int) -> tuple[list[dict], list[dict]]:
+    """(rest, heldout): a seeded sample of n records (independent of input order), both sorted by id."""
+    ordered = sorted((dict(r) for r in pool), key=lambda r: r["id"])
+    held_ids = {r["id"] for r in random.Random(seed).sample(ordered, min(n, len(ordered)))}
+    return (
+        [r for r in ordered if r["id"] not in held_ids],
+        [r for r in ordered if r["id"] in held_ids],
+    )

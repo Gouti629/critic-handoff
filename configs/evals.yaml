@@ -1,0 +1,26 @@
+# eval-anything eval definitions (its list format), used by critic_handoff.evaluation.
+#
+# - system_prompt must equal critic_handoff.prompts.SYSTEM_PROMPT; tests/test_prompts.py enforces this and
+#   checks that eval-anything renders exactly the student prompt prompts.py builds.
+# - max_new_tokens, samples_per_prompt, temperature, top_p and seed are deliberately NOT set here:
+#   evaluation.py passes them from configs/base.yaml, the single home of the fixed settings.
+# - GSM8K's answer field is the raw solution ("... #### 72"); delimiter "####" makes the math_verify scorer
+#   compare against the number after it, with thousands separators removed.
+
+- name: math500
+  dataset: HuggingFaceH4/MATH-500
+  split: test
+  question_field: problem
+  answer_field: answer
+  scorer: math_verify
+  system_prompt: "Please reason step by step, and put your final answer within \\boxed{}."
+
+- name: gsm8k
+  dataset: openai/gsm8k
+  config: main
+  split: test
+  question_field: question
+  answer_field: answer
+  delimiter: "####"
+  scorer: math_verify
+  system_prompt: "Please reason step by step, and put your final answer within \\boxed{}."

@@ -1,0 +1,63 @@
+# Fixed settings for the whole project. Phase configs inherit from this file (`base: base.yaml`).
+# Change a value here, or override it on the command line (key=value); never hard-code it in code.
+
+model:
+  name: Qwen/Qwen3-1.7B
+  revision: null              # null = default branch; set a commit hash for exact reproducibility
+  dtype: bfloat16
+  attn_implementation: sdpa   # PyTorch SDPA: identical code on CUDA and ROCm, no flash-attn needed
+  enable_thinking: false      # thinking OFF everywhere; must match prompts.ENABLE_THINKING (checked on load)
+
+sampling:
+  temperature: 1.0
+  top_p: 1.0
+  max_new_tokens: 1024
+  seed: 0
+
+engine:                       # vLLM (rollout.make_llm)
+  max_model_len: 4096
+  gpu_memory_utilization: 0.85
+  enable_prefix_caching: true
+  max_lora_rank: 64
+  extra_kwargs: {}            # passed straight to vllm.LLM, e.g. {max_num_seqs: 512, enforce_eager: true}
+
+eval:
+  config: configs/evals.yaml            # eval-anything format: MATH-500 + GSM8K test
+  code_config: configs/evals_code.yaml  # MBPP, only with `phase0.py eval --with_code_evals`
+  samples_per_prompt: 4                 # mean@4
+  batch_size: all                       # one generate call per eval
+
+filter:
+  samples_per_prompt: 8
+  p_hat_min: 0.125            # keep 1/8 <= p_hat <= 7/8 ...
+  p_hat_max: 0.875
+  zero_fraction: 0.2          # ... plus a seeded sample of p_hat == 0 prompts, 20% of the kept count
+  sequences_per_step: 128     # prompts_per_step x rollouts_per_prompt, always
+  layouts:                    # by final filtered pool size; the first row with pool >= min_pool_size wins
+    - {min_pool_size: 12800, prompts_per_step: 128}   # 128x1
+    - {min_pool_size: 6400, prompts_per_step: 64}     # 64x2
+    - {min_pool_size: 0, prompts_per_step: 32}        # 32x4
+
+teacher_check:
+  num_prompts: 500            # seeded sample of the train pool
+  samples_per_prompt: 8       # for the student prompt and for the teacher prompt
+
+gates:
+  min_pass_gap_points: 10.0   # teacher_pass - student_pass, in percentage points
+  min_mean_token_kl: 0.01     # nats; token-mean forward KL(teacher || student) on student rollouts
+  max_answer_kl_share: 0.5    # share of total D on answer tokens (at/after the final \boxed)
+
+data:
+  gsm8k: {path: openai/gsm8k, name: main, revision: null}
+  math_train:
+    path: EleutherAI/hendrycks_math
+    subjects: [algebra, counting_and_probability, geometry, intermediate_algebra,
+               number_theory, prealgebra, precalculus]
+    split: train
+    levels: [3, 4, 5]
+    revision: null
+  math500: {path: HuggingFaceH4/MATH-500, split: test, revision: null}
+
+grading:
+  num_workers: 16             # processes for grading large batches (0 = grade in-process)
+  timeout_s: 10               # per-completion math-verify time limit (Linux/macOS; none on Windows)

@@ -1,0 +1,17 @@
+# Phase 0: inference only. Inherits every fixed setting from base.yaml.
+base: base.yaml
+
+run_dir: runs/phase0
+limit: null                   # smoke tests: cap on prompts per stage (teacher prompts, examples per eval
+                              # set, filter prompts). promote_phase0.py refuses limited runs by default.
+
+kl:                           # HF forward passes in the kl stage
+  max_tokens_per_batch: 16384 # padded (prompt + completion) tokens per forward batch
+  max_batch_size: 16
+  chunk_size: 64              # completion positions per fp32 KL chunk
+
+filter:
+  shard_size: 2000            # prompts per shard; results are appended after every shard (resumable)
+
+promote:
+  critic_heldout_size: 200    # seeded held-out prompts from the filtered pool, for later critic checks
