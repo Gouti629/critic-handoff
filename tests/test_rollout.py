@@ -61,9 +61,10 @@ def fake_vllm(monkeypatch):
 
 def test_make_llm_settings(cfg, fake_vllm):
     llm = rollout.make_llm(cfg)
+    pinned = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
     assert llm.kwargs == {
-        "model": "Qwen/Qwen3-1.7B", "revision": None, "dtype": "bfloat16", "gpu_memory_utilization": 0.85,
-        "max_model_len": 4096, "seed": 0, "enable_prefix_caching": True,
+        "model": "Qwen/Qwen3-1.7B", "revision": pinned, "tokenizer_revision": pinned, "dtype": "bfloat16",
+        "gpu_memory_utilization": 0.85, "max_model_len": 4096, "seed": 0, "enable_prefix_caching": True,
     }
     cfg["engine"]["extra_kwargs"] = {"max_num_seqs": 512}
     lora_llm = rollout.make_llm(cfg, enable_lora=True)

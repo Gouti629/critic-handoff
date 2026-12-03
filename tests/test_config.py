@@ -19,6 +19,35 @@ def test_fixed_settings_live_in_base_yaml(cfg):
     assert (f["samples_per_prompt"], f["p_hat_min"], f["p_hat_max"], f["zero_fraction"]) == (8, 1 / 8, 7 / 8, 0.2)
     assert cfg["teacher_check"] == {"num_prompts": 500, "samples_per_prompt": 8}
     assert cfg["gates"] == {"min_pass_gap_points": 10.0, "min_mean_token_kl": 0.01, "max_answer_kl_share": 0.5}
+    assert 4 <= cfg["grading"]["num_workers"] <= 8  # each worker imports torch via eval-anything
+
+
+# Pinned 2026-12-02. Changing a pin must be deliberate: it re-points every row-index ID (and promote refuses
+# runs made under other pins), so it also means editing this test.
+PINNED = {
+    "model": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "data.gsm8k": "740312add88f781978c0658806c59bc2815b9866",
+    "data.math_train": "21a5633873b6a120296cce3e2df9d5550074f4a3",
+    "data.math500": "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be",
+    "data.mbpp": "4bb6404fdc6cacfda99d4ac4205087b89d32030c",
+}
+
+
+def test_model_and_datasets_are_pinned(cfg):
+    assert C.revisions(cfg) == PINNED
+    assert C.dataset_revisions(cfg) == {
+        "openai/gsm8k": PINNED["data.gsm8k"],
+        "EleutherAI/hendrycks_math": PINNED["data.math_train"],
+        "HuggingFaceH4/MATH-500": PINNED["data.math500"],
+        "google-research-datasets/mbpp": PINNED["data.mbpp"],
+    }
+
+
+@pytest.mark.parametrize("key", ["model.revision", "data.gsm8k.revision", "data.math500.revision"])
+@pytest.mark.parametrize("bad", ["null", "main", "740312a", "740312ADD88F781978C0658806C59BC2815B9866"])
+def test_unpinned_revisions_are_rejected(key, bad):
+    with pytest.raises(C.ConfigError, match="40-character Hub commit hash"):
+        C.load_config("configs/phase0.yaml", [f"{key}={bad}"])
 
 
 def test_phase0_inherits_and_deep_merges(cfg):

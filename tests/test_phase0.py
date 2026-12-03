@@ -28,7 +28,11 @@ class FakeSamplingParams:
 
 
 class FakeEngine:
-    """Answers question Q<i> correctly in (i % (n+1)) of n student samples and always with the reference."""
+    """Answers question Q<i> correctly in (i % (n+1)) of n student samples and always with the reference.
+
+    Sample 0 of every prompt hits max_new_tokens (finish_reason "length") after its \\boxed{}: correct for the
+    teacher and for every student prompt with i % (n+1) >= 1, which exercises the truncation rule.
+    """
 
     def __init__(self, fail_on_call=None):
         self.tokenizer = StubChatTokenizer()
@@ -52,7 +56,7 @@ class FakeEngine:
                 correct = teacher or j < i % (sp.n + 1)
                 out = f"work \\boxed{{{i if correct else -1}}}"
                 completions.append(SimpleNamespace(index=j, text=out, token_ids=[ord(c) for c in out][:6],
-                                                   finish_reason="length" if j == sp.n - 1 else "stop"))
+                                                   finish_reason="length" if j == 0 else "stop"))
             outputs.append(SimpleNamespace(outputs=completions))
         return outputs
 
@@ -117,7 +121,12 @@ def test_teacher_stage(env):
     assert row["rollout_reward"] == row["student_rewards"][0]
     prompts.check_thinking_off("".join(chr(t) for t in row["student_prompt_ids"]))
     assert row["student_trunc"] == pytest.approx(1 / 8)
+    # truncation rule: the truncated sample still scores 1 when it boxed the right answer, and is tracked
+    assert row["student_rewards"][0] == int(i % 9 >= 1) and row["student_finish_reasons"][0] == "length"
+    assert row["student_trunc_correct"] == pytest.approx((i % 9 >= 1) / 8)
+    assert row["teacher_trunc_correct"] == pytest.approx(1 / 8)
     all_stats = summary["by_source"]["all"]
+    assert all_stats["teacher_trunc_correct"] == pytest.approx(1 / 8)
     assert all_stats["teacher_pass"] == 1.0
     assert all_stats["gap_points"] == pytest.approx(100 * (1 - all_stats["student_pass"]))
     assert summary["gates"]["pass_gap_points"]["passed"] is (all_stats["gap_points"] >= 10)
@@ -128,10 +137,11 @@ def test_teacher_stage(env):
 
 
 def test_summarize_teacher_gate():
+    trunc = {"student_trunc_correct": 0.0, "teacher_trunc_correct": 0.0}
     rows = [{"source": "gsm8k", "student_pass": 0.5, "teacher_pass": 0.75, "student_trunc": 0.0, "teacher_trunc": 0.0,
-             "student_num_tokens": [10], "teacher_num_tokens": [12]},
+             "student_num_tokens": [10], "teacher_num_tokens": [12], **trunc},
             {"source": "math", "student_pass": 0.25, "teacher_pass": 0.25, "student_trunc": 0.5,
-             "teacher_trunc": 0.0, "student_num_tokens": [30], "teacher_num_tokens": [20]}]
+             "teacher_trunc": 0.0, "student_num_tokens": [30], "teacher_num_tokens": [20], **trunc}]
     s = phase0.summarize_teacher(rows, {"min_pass_gap_points": 10.0})
     assert s["by_source"]["gsm8k"]["gap_points"] == pytest.approx(25.0)
     assert s["by_source"]["math"]["gap_points"] == pytest.approx(0.0)
@@ -159,11 +169,12 @@ def test_kl_stage_on_tiny_model(env, tiny_qwen3):
         completion = [10 + i, 11, 50, 7, 51, 1] if i % 2 == 0 else [12, 13, 14 + i]
         rows.append({"prompt_id": f"p{i}", "source": "gsm8k" if i % 2 else "math",
                      "student_prompt_ids": [3, 4, 5 + i], "teacher_prompt_ids": [3, 4, 30, 31, 32, 5 + i],
-                     "rollout_token_ids": completion, "rollout_reward": i % 2})
+                     "rollout_token_ids": completion, "rollout_reward": i % 2,
+                     "rollout_finish_reason": "length" if i in (1, 2) else "stop"})
     table = pa.Table.from_pylist(rows, schema=pa.schema([
         ("prompt_id", pa.string()), ("source", pa.string()), ("student_prompt_ids", pa.list_(pa.int32())),
         ("teacher_prompt_ids", pa.list_(pa.int32())), ("rollout_token_ids", pa.list_(pa.int32())),
-        ("rollout_reward", pa.int8())]))
+        ("rollout_reward", pa.int8()), ("rollout_finish_reason", pa.string())]))
     pq.write_table(table, env.ctx.run_dir / phase0.TEACHER_CHECK)
     env.monkeypatch.setattr(scoring, "load_model", lambda cfg, device: tiny_qwen3)
     env.monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: PieceTokenizer())
@@ -189,6 +200,7 @@ def test_kl_stage_on_tiny_model(env, tiny_qwen3):
 
     summary = json.loads((env.ctx.run_dir / phase0.SUMMARY_KL).read_text(encoding="utf-8"))
     assert summary["n_rollouts"] == 6 and summary["rollouts_without_boxed"] == 3
+    assert (summary["truncated_rollouts"], summary["truncated_correct_rollouts"]) == (2, 1)  # p1 (reward 1), p2
     assert 0 < summary["answer_share_of_D"] < 1
     assert set(summary["gates"]) == {"mean_token_kl", "answer_kl_share"}
 
@@ -242,7 +254,9 @@ def test_filter_shards_resume_after_crash_and_reconcile(env):
     assert sorted(records) == sorted(ex["id"] for ex in env.pool)
     for ex in env.pool:
         i = int(ex["answer"])
-        assert records[ex["id"]]["k"] == i % 9 and records[ex["id"]]["n_truncated"] == 1
+        rec = records[ex["id"]]
+        # sample 0 is truncated; it is correct (and counted in k) whenever i % 9 >= 1
+        assert rec["k"] == i % 9 and rec["n_truncated"] == 1 and rec["n_truncated_correct"] == int(i % 9 >= 1)
     rollouts = pq.read_table(run_dir / phase0.ROLLOUT_DIR / "shard_001.parquet").to_pylist()
     assert set(rollouts[0]) == {"prompt_id", "sample_idx", "completion_token_ids", "text", "reward",
                                 "finish_reason", "num_tokens"}
@@ -255,6 +269,7 @@ def test_filter_shards_resume_after_crash_and_reconcile(env):
     assert summary["kept"]["total"] == 6 and summary["zero_sample"]["total"] == 1
     assert summary["recommended_layout"]["layout"] == "32x4"
     assert summary["truncation_rate"] == pytest.approx(1 / 8)
+    assert summary["truncated_correct_rate"] == pytest.approx(6 / 56)  # Q1..Q6: one truncated-but-correct each
 
     # crash between the parquet write and the pass_rates append: the records are rebuilt from the shard
     lines = (run_dir / phase0.PASS_RATES).read_text(encoding="utf-8").splitlines()
@@ -297,6 +312,7 @@ def test_eval_stage_writes_summary(env):
     assert [c["name"] for c in calls[1][2]["eval_configs"]] == ["math500", "gsm8k", "mbpp"]
     summary = json.loads((env.ctx.run_dir / phase0.SUMMARY_EVAL).read_text(encoding="utf-8"))
     assert summary["step"] == 0 and summary["adapter"] is None and summary["code_sandbox"] == "bwrap"
+    assert summary["model_revision"] == env.ctx.cfg["model"]["revision"]
     assert summary["results_file"].replace("\\", "/") == "eval_step0/quick_eval_x.json"
     assert timing["new_tokens_per_s"] == 250.0
 

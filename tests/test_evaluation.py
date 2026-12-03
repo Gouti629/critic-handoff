@@ -30,14 +30,40 @@ def test_check_eval_configs_rejects_drift():
         evaluation.check_eval_configs([{**good, "max_new_tokens": 512}])
 
 
-def test_eval_checkpoint_passes_config_settings_to_quick_eval(cfg, tmp_path, monkeypatch):
+@pytest.fixture
+def hub_loads(monkeypatch):
+    """Record every datasets.load_dataset call eval-anything makes (no download)."""
+    from eval_anything.evals import generic
+
+    loads = []
+
+    def recorder(path, *args, **kwargs):
+        loads.append((path, args, kwargs))
+        return [{"problem": "What is 1+1?", "question": "What is 1+1?", "answer": "#### 2"}]
+
+    monkeypatch.setattr(generic, "load_dataset", recorder)
+    return SimpleNamespace(loads=loads, recorder=recorder, generic=generic)
+
+
+def load_like_quick_eval(eval_configs):
+    """What quick_eval does first: GenericEval(...).load_data() for every eval (eval-anything's real code)."""
+    from eval_anything.evals.generic import GenericEval
+
+    for c in eval_configs:
+        GenericEval(c).load_data()
+
+
+def test_eval_checkpoint_passes_config_settings_to_quick_eval(cfg, tmp_path, monkeypatch, hub_loads):
     seen = {}
 
     def fake_quick_eval(model, **kwargs):
         seen.update(kwargs, model=model)
+        load_like_quick_eval(kwargs["eval_configs"])
         examples = {"math500": [
-            {"example_id": "a", "score": 1.0, "samples": [{"truncated": False}, {"truncated": True}]},
-            {"example_id": "b", "score": 0.0, "samples": [{"truncated": False}, {"truncated": False}]},
+            {"example_id": "a", "score": 1.0, "samples": [{"truncated": False, "score": 1.0},
+                                                          {"truncated": True, "score": 1.0}]},
+            {"example_id": "b", "score": 0.0, "samples": [{"truncated": False, "score": 0.0},
+                                                          {"truncated": True, "score": 0.0}]},
         ]}
         results = {"math500": {"score": 0.5, "n": 2, "correct": 1, "incorrect": 1, "errored": 0, "metric": "mean@2",
                                "samples_per_prompt": 2, "failure_types": {},
@@ -58,11 +84,47 @@ def test_eval_checkpoint_passes_config_settings_to_quick_eval(cfg, tmp_path, mon
     assert seen["output_dir"] == str(tmp_path)
     assert out["results_path"].endswith("quick_eval_2026-12-01_00-00-00.json")
     summary = out["summary"]["math500"]
-    assert summary["score"] == 0.5 and summary["truncation_rate"] == 0.25
+    assert summary["score"] == 0.5 and summary["truncation_rate"] == 0.5
+    assert summary["truncated_correct_rate"] == 0.25  # truncated but scored 1: kept as correct
     assert summary["stderr"] == pytest.approx(0.5)
+
+    # eval-anything's own loader received the pinned revisions, and the wrapper was removed afterwards
+    pins = {"HuggingFaceH4/MATH-500": cfg["data"]["math500"]["revision"],
+            "openai/gsm8k": cfg["data"]["gsm8k"]["revision"]}
+    assert [(path, kwargs["revision"]) for path, _, kwargs in hub_loads.loads] == list(pins.items())
+    assert hub_loads.generic.load_dataset is hub_loads.recorder
+    assert out["dataset_revisions"] == pins
 
     with pytest.raises(FileNotFoundError):
         evaluation.eval_checkpoint(cfg, adapter_path=tmp_path / "missing", llm=llm)
+
+
+def test_eval_checkpoint_fails_if_eval_anything_bypasses_the_pin(cfg, monkeypatch, hub_loads):
+    monkeypatch.setattr(eval_anything, "quick_eval", lambda model, **kwargs: {})  # never loads through the wrapper
+    with pytest.raises(RuntimeError, match="without the pinned revision"):
+        evaluation.eval_checkpoint(cfg, llm=object())
+
+
+def test_unpinned_eval_dataset_is_rejected_before_the_engine_starts(cfg, monkeypatch):
+    from critic_handoff import rollout
+
+    monkeypatch.setattr(rollout, "make_llm", lambda *a, **k: pytest.fail("engine must not start"))
+    configs = [{"name": "x", "dataset": "someone/unpinned", "question_field": "q", "answer_field": "a"}]
+    with pytest.raises(ValueError, match="without a pinned revision"):
+        evaluation.eval_checkpoint(cfg, eval_configs=configs)
+
+
+def test_pin_wrapper_refuses_a_conflicting_revision(hub_loads):
+    from eval_anything.evals import generic
+
+    with evaluation.pinned_eval_datasets({"openai/gsm8k": "a" * 40}) as calls:
+        generic.load_dataset("openai/gsm8k", "main", split="test")
+        generic.load_dataset("not/pinned", split="test")  # passes through untouched, not counted
+        with pytest.raises(ValueError, match="conflicts"):
+            generic.load_dataset("openai/gsm8k", "main", split="test", revision="main")
+    assert calls == {"openai/gsm8k": 1}
+    assert hub_loads.loads[0][2]["revision"] == "a" * 40
+    assert "revision" not in hub_loads.loads[1][2]
 
 
 @pytest.fixture

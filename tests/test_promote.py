@@ -8,6 +8,7 @@ import pytest
 
 from conftest import ROOT, load_script
 from critic_handoff import data, grading, prompts, runmeta
+from critic_handoff.config import revisions
 
 promote = load_script("promote_phase0")
 phase0 = load_script("phase0")
@@ -18,16 +19,18 @@ EVAL_SETS = {"math500": [{"id": f"math500-{i}"} for i in range(3)],
 
 def make_records(n=400):
     return [{"id": f"gsm8k-train-{i}" if i % 2 else f"math-train-algebra-{i}", "source": "gsm8k" if i % 2 else "math",
-             "level": None if i % 2 else 4, "n": 8, "k": i % 9, "p_hat": (i % 9) / 8, "n_truncated": 0,
-             "mean_tokens": 100.0, "shard": 0} for i in range(n)]
+             "level": None if i % 2 else 4, "n": 8, "k": i % 9, "p_hat": (i % 9) / 8, "n_truncated": i % 2,
+             "n_truncated_correct": int(i % 2 and i % 9 > 0), "mean_tokens": 100.0, "shard": 0} for i in range(n)]
 
 
-def make_run(tmp_path, cfg, records, *, prompt_version=None, grader_id=None, limit=None,
+def make_run(tmp_path, cfg, records, *, prompt_version=None, grader_id=None, limit=None, gsm8k_revision=None,
              stages=("teacher", "kl", "eval", "filter")):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     cfg = copy.deepcopy(cfg)
     cfg["limit"] = limit
+    if gsm8k_revision:
+        cfg["data"]["gsm8k"]["revision"] = gsm8k_revision
     for stage in stages:
         runmeta.write_stage_meta(run_dir, {
             "stage": stage, "status": "done", "config": cfg, "git": {"commit": "abc123"},
@@ -73,6 +76,7 @@ def test_promote_builds_pool_heldout_and_provenance(cfg, tmp_path, data_dir):
     assert all(0 < r["p_hat"] < 1 or r["p_hat"] == 0 for r in pool)
     assert heldout["math500"] == ["math500-0", "math500-1", "math500-2"]
     assert heldout["gsm8k_test"] == ["gsm8k-test-0", "gsm8k-test-1"]
+    assert heldout["revisions"] == revisions(cfg)  # the commits the row-index IDs refer to
 
     copied = sorted(p.name for p in (data_dir / "phase0").iterdir())
     assert copied == sorted(["pass_rates.jsonl", "run_meta.json", "summary_filter.json", "summary_kl.json",
@@ -80,6 +84,11 @@ def test_promote_builds_pool_heldout_and_provenance(cfg, tmp_path, data_dir):
     readme = (data_dir / "README.md").read_text(encoding="utf-8")
     assert "Not promoted yet" not in readme
     assert f"`{prompts.PROMPT_VERSION}`" in readme and "`abc123`" in readme and grading.grader_id() in readme
+    assert f"`Qwen/Qwen3-1.7B` @ `{cfg['model']['revision']}`" in readme
+    assert f"`openai/gsm8k` @ `{cfg['data']['gsm8k']['revision']}`" in readme
+    sf = runmeta.read_json(run_dir / "summary_filter.json")
+    assert (sf["truncation_rate"], sf["truncated_correct_rate"]) == (200 / 3200, 178 / 3200)
+    assert "6.25% of samples hit max_new_tokens; 5.56% were truncated but scored 1 (kept as correct)" in readme
     assert "pass_gap_points = 15 (needs >= 10.0): PASS" in readme
     assert readme.count(promote.PROV_START) == 1
     assert provenance["smoke"] is False
@@ -97,6 +106,7 @@ def test_promote_builds_pool_heldout_and_provenance(cfg, tmp_path, data_dir):
         ({"grader_id": "some.other.grader|x"}, "grader"),
         ({"limit": 20}, "smoke"),
         ({"stages": ("teacher", "filter")}, "'kl' is missing"),
+        ({"gsm8k_revision": "0" * 40}, r"data\.gsm8k\.revision"),  # a run under other pins re-points the IDs
     ],
 )
 def test_promote_refuses(cfg, tmp_path, data_dir, kwargs, match):

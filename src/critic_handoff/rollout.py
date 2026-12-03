@@ -33,7 +33,8 @@ def make_llm(cfg: Mapping, enable_lora: bool = False):
     model, engine = cfg["model"], cfg["engine"]
     kwargs = {
         "model": model["name"],
-        "revision": model.get("revision"),
+        "revision": model["revision"],
+        "tokenizer_revision": model["revision"],  # tokenizer + chat template from the same pinned commit
         "dtype": model["dtype"],
         "gpu_memory_utilization": engine["gpu_memory_utilization"],
         "max_model_len": engine["max_model_len"],

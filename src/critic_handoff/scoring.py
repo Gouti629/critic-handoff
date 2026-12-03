@@ -177,7 +177,7 @@ def load_model(cfg: Mapping, device: str):
     from transformers import AutoModelForCausalLM
 
     dtype = getattr(torch, cfg["model"]["dtype"])
-    kwargs = {"attn_implementation": cfg["model"]["attn_implementation"], "revision": cfg["model"].get("revision")}
+    kwargs = {"attn_implementation": cfg["model"]["attn_implementation"], "revision": cfg["model"]["revision"]}
     major_minor = tuple(int(x) for x in transformers.__version__.split(".")[:2])
     # transformers 4.56 renamed torch_dtype -> dtype. Older releases would silently ignore `dtype` and load fp32.
     kwargs["dtype" if major_minor >= (4, 56) else "torch_dtype"] = dtype

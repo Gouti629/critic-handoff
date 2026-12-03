@@ -98,19 +98,39 @@ prompts equal to 20% of the kept count. `recommended_layout` is picked from the 
   checks. Those 200 are removed from `filtered_pool.jsonl`.
 - The provenance block of `data/README.md`.
 
-It refuses to run if any stage used a different `PROMPT_VERSION` or grader than the current code, if
-teacher/kl/filter are missing or unfinished, or if the run was a smoke run.
+It refuses to run if any stage used a different `PROMPT_VERSION`, grader or model/dataset revisions than the
+current code and configs, if teacher/kl/filter are missing or unfinished, or if the run was a smoke run.
+`heldout.json` and the provenance block record the revisions the IDs refer to.
 
 ## Data
 
-| Source | IDs | Answer | Notes |
-|---|---|---|---|
-| `openai/gsm8k` (main) train/test | `gsm8k-train-<i>`, `gsm8k-test-<i>` | text after `####`, commas removed | reference solution = reasoning without `<<...>>` + `\nThe final answer is \boxed{ANSWER}.` |
-| `EleutherAI/hendrycks_math`, 7 subjects, train, levels 3-5 | `math-train-<subject>-<i>` | last brace-matched `\boxed{...}` of the solution | skips `Level ?` (2 rows), rows without a box (2) and rows with an empty `\boxed{}` (2) |
-| `HuggingFaceH4/MATH-500` test | `math500-<i>` | `answer` field | eval only |
+| Source | Revision | IDs | Answer | Notes |
+|---|---|---|---|---|
+| `openai/gsm8k` (main) train/test | `740312ad` | `gsm8k-train-<i>`, `gsm8k-test-<i>` | text after `####`, commas removed | reference solution = reasoning without `<<...>>` + `\nThe final answer is \boxed{ANSWER}.` |
+| `EleutherAI/hendrycks_math`, 7 subjects, train, levels 3-5 | `21a56338` | `math-train-<subject>-<i>` | last brace-matched `\boxed{...}` of the solution | skips `Level ?` (2 rows), rows without a box (2) and rows with an empty `\boxed{}` (2) |
+| `HuggingFaceH4/MATH-500` test | `6e4ed1a2` | `math500-<i>` | `answer` field | eval only |
+| `google-research-datasets/mbpp` test | `4bb6404f` | eval-anything's | test asserts | `--with_code_evals` only |
 
-`<i>` is the row index in the source split. Checked against the live datasets, the train pool has
-**13,054 prompts** (GSM8K 7,473 + MATH 5,581). One question appears twice in MATH train; the second copy,
+The model `Qwen/Qwen3-1.7B` is pinned too, at `70d244cc` (weights, tokenizer and chat template).
+
+**Revisions are pinned** to full Hub commit hashes in `configs/base.yaml` (pinned 2026-12-02; the table shows
+prefixes). `<i>` is a row index, so an ID only names the same question at a fixed commit. GSM8K and MATH-500
+have both received new Hub commits since release (last ones 2026-03 and 2025-12). If a commit like that
+changed the rows, an unpinned run would silently re-point the IDs in `filtered_pool.jsonl`. Enforcement:
+- Config loading rejects a revision that is null, a branch name or a short hash.
+- The loaders, vLLM (`revision` + `tokenizer_revision`), the HF scoring model and tokenizer, and lm-eval
+  (`revision=`/`tokenizer_revision=` model args) all read the pins.
+- eval-anything has no revision setting. `evaluation.pinned_eval_datasets` therefore wraps the `load_dataset`
+  it calls so that every eval dataset loads at its pin. `eval_checkpoint` fails if any eval dataset was
+  loaded without going through it.
+- `promote_phase0.py` refuses a run made under different revisions than the current pins.
+
+Bump a pin deliberately, then rerun Phase 0. Not pinned: the IFEval dataset (`google/IFEval`), which lm-eval's
+task loads at its default branch. The lm-eval CLI has no dataset-revision switch; pinning it would need a
+custom task YAML.
+
+Checked against the pinned datasets, the train pool has **13,054 prompts** (GSM8K 7,473 + MATH 5,581;
+fingerprint `b464c8590082bac0`). One question appears twice in MATH train; the second copy,
 `math-train-algebra-959`, is dropped. The **contamination check** (normalized question text vs MATH-500 and
 GSM8K test) finds **0** overlaps. It runs every time the pool is built and fails hard if the count is ever > 0.
 
@@ -131,6 +151,31 @@ GSM8K test) finds **0** overlaps. It runs every time the pool is built and fails
 - Grading: `grading.grade` wraps eval-anything's `math_verify` scorer, the scorer `configs/evals.yaml` uses,
   so rewards, filtering and evals share one grader. The grader identity includes the eval-anything and
   math-verify versions. eval-anything is pinned to a commit in `pyproject.toml`; bump that commit on purpose.
+  Large batches are graded in `grading.num_workers` processes (default 8). Each worker imports eval-anything
+  and therefore torch (~0.3 GB each with CPU torch, more with CUDA/ROCm builds), so use
+  `grading.num_workers=4` on small machines.
+
+## Decisions
+
+**Truncation: tracked, not penalised (settled 2026-12-02).** A completion that hits `max_new_tokens` (1024)
+is graded like any other. The grader only looks for a correct final `\boxed{}`, so:
+- a completion that boxed the right answer before being cut off scores 1;
+- one that never reached a box scores 0.
+
+The alternative, R = 0 for every truncated completion, was rejected because eval-anything cannot apply it,
+and rewards, filtering and evals must use one rule. The code therefore keeps a single rule everywhere and
+logs the truncation rate:
+
+| Output | Truncation fields |
+|---|---|
+| `summary_teacher.json` | `student_trunc`, `teacher_trunc`, `student_trunc_correct`, `teacher_trunc_correct` (by source) |
+| `summary_kl.json` | `truncated_rollouts`, `truncated_correct_rollouts` |
+| `summary_eval_step0.json` | `truncation_rate`, `truncated_correct_rate` (per eval) |
+| `summary_filter.json` / `pass_rates.jsonl` | `truncation_rate`, `truncated_correct_rate` / `n_truncated`, `n_truncated_correct` per prompt |
+
+The `*_correct` fields are the share of samples that were truncated but still scored 1. That is exactly how
+much a pass rate, p_hat or mean@4 score would drop under the rejected R = 0 rule. If it turns out large,
+revisit the rule or `max_new_tokens` for all stages together, never in one stage only.
 
 ## eval-anything 0.2: how it is called
 
@@ -140,6 +185,7 @@ loop's, later). Evals therefore use the same engine settings as rollouts, and Lo
 with `adapter_path=` without a second engine. Parameter names were checked in eval-anything's source:
 `samples_per_prompt`, `seed`, `top_p`, `lora_path`, `batch_size="all"`, `think`, `max_new_tokens`, `limit`.
 `quick_eval` defaults to `limit=50`, so `eval_checkpoint` always passes it explicitly (None = full set).
+Eval configs have no revision key, so the eval datasets are pinned through `pinned_eval_datasets` (see Data).
 
 **Code evals** (`--with_code_evals`, MBPP from `configs/evals_code.yaml`) execute model-generated code. They
 run only with `--sandbox docker` (probed first) or with bubblewrap that passes eval-anything's probe.
@@ -149,8 +195,8 @@ eval-anything scores code evals from one sample per prompt (pass@1).
 ## IFEval and Qwen3 thinking mode
 
 `scripts/ifeval_step0.sh` runs IFEval with lm-evaluation-harness, using the vLLM backend and
-`--apply_chat_template`. Model, engine and sampling settings come from the config. There is no system prompt,
-since `SYSTEM_PROMPT` asks for a `\boxed{}` answer.
+`--apply_chat_template`. Model (at its pinned revision), engine and sampling settings come from the config.
+There is no system prompt, since `SYSTEM_PROMPT` asks for a `\boxed{}` answer.
 
 How lm-eval passes `enable_thinking`, read in its vLLM backend on main (0.4.14.dev0,
 `lm_eval/models/vllm_causallms.py`): `apply_chat_template` forwards `enable_thinking=self.enable_thinking`,

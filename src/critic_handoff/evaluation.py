@@ -14,6 +14,8 @@ eval-anything 0.2 API, read from its source (runner.py), not assumed:
   - seed and top_p go to vLLM SamplingParams; lora_path builds a LoRARequest (engine needs enable_lora).
   - code_exec evals ignore samples_per_prompt (one sample per prompt -> pass@1).
   - with output_dir set it writes quick_eval_<timestamp>.json holding results and every sample's text.
+  - eval configs have no revision key: GenericEval.load_data calls datasets.load_dataset without one, which
+    reads the Hub's default branch. pinned_eval_datasets() closes that gap (see its docstring).
 """
 
 from __future__ import annotations
@@ -26,11 +28,13 @@ import platform as _std_platform
 import shutil
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from critic_handoff import prompts, rollout
-from critic_handoff.config import resolve_path
+from critic_handoff.config import dataset_revisions, resolve_path
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +67,14 @@ def check_eval_configs(configs: Sequence[Mapping]) -> None:
                 raise ValueError(f"eval {name}: {key} comes from configs/base.yaml; remove it from the eval YAML")
 
 
+def check_eval_revisions(cfg: Mapping, configs: Sequence[Mapping]) -> None:
+    """Every eval dataset must have a pinned revision in configs/base.yaml (data.<key>.path / .revision)."""
+    pinned = dataset_revisions(cfg)
+    unpinned = sorted({c["dataset"] for c in configs} - set(pinned))
+    if unpinned:
+        raise ValueError(f"eval datasets without a pinned revision in configs/base.yaml `data`: {unpinned}")
+
+
 def load_eval_configs(cfg: Mapping, with_code: bool = False) -> list[dict]:
     from eval_anything import load_eval_configs as _load
 
@@ -70,7 +82,39 @@ def load_eval_configs(cfg: Mapping, with_code: bool = False) -> list[dict]:
     if with_code:
         configs += list(_load(str(resolve_path(cfg["eval"]["code_config"]))))
     check_eval_configs(configs)
+    check_eval_revisions(cfg, configs)
     return configs
+
+
+@contextmanager
+def pinned_eval_datasets(revisions: Mapping[str, str]) -> Iterator[Counter]:
+    """While active, eval-anything loads every pinned dataset at its pinned Hub revision.
+
+    eval-anything 0.2 has no revision setting: GenericEval.load_data calls the ``load_dataset`` that
+    eval_anything.evals.generic imported, without a revision. This temporarily swaps that module attribute for
+    a wrapper that adds ``revision=<pinned commit>`` for every pinned dataset path, and restores it on exit.
+    Yields a Counter of calls per dataset path, so the caller can check that every eval dataset was loaded
+    through the wrapper (which catches a future eval-anything that loads data some other way).
+    """
+    from eval_anything.evals import generic
+
+    original = generic.load_dataset
+    calls: Counter = Counter()
+
+    def load_dataset_pinned(path, *args, **kwargs):
+        if path in revisions:
+            requested = kwargs.get("revision")
+            if requested not in (None, revisions[path]):
+                raise ValueError(f"{path}: revision {requested!r} conflicts with the pinned {revisions[path]!r}")
+            kwargs["revision"] = revisions[path]
+            calls[path] += 1
+        return original(path, *args, **kwargs)
+
+    generic.load_dataset = load_dataset_pinned
+    try:
+        yield calls
+    finally:
+        generic.load_dataset = original
 
 
 def ensure_code_sandbox(mode: str | None) -> str:
@@ -134,9 +178,14 @@ def summarize_eval(results: Mapping, examples: Mapping | None = None) -> dict:
                 mean = sum(scores) / n
                 var = sum((s - mean) ** 2 for s in scores) / (n - 1)
                 entry["stderr"] = math.sqrt(var / n)
-            flags = [bool(s["truncated"]) for e in exs for s in (e.get("samples") or [])
-                     if s.get("truncated") is not None]
-            entry["truncation_rate"] = sum(flags) / len(flags) if flags else None
+            samples = [s for e in exs for s in (e.get("samples") or []) if s.get("truncated") is not None]
+            # Truncation is tracked, not penalised (README, "Decisions"): truncated_correct_rate is how much
+            # the score would drop if truncated completions scored 0.
+            entry["truncation_rate"] = (sum(bool(s["truncated"]) for s in samples) / len(samples)) if samples else None
+            entry["truncated_correct_rate"] = (
+                sum(bool(s["truncated"]) and float(s.get("score") or 0.0) >= 1.0 for s in samples) / len(samples)
+                if samples else None
+            )
         out[name] = entry
     return out
 
@@ -153,13 +202,15 @@ def eval_checkpoint(
     """Evaluate the base model (adapter_path=None) or a LoRA checkpoint with eval-anything.
 
     Sampling comes from cfg: temperature, top_p, seed, max_new_tokens, samples_per_prompt (mean@k),
-    batch_size and thinking OFF. Returns {"results", "results_path", "summary", "wall_seconds"}.
+    batch_size and thinking OFF. Eval datasets load at their pinned revisions (pinned_eval_datasets).
+    Returns {"results", "results_path", "summary", "wall_seconds", "dataset_revisions"}.
     """
     import eval_anything
 
     _require_eval_anything()
     configs = load_eval_configs(cfg) if eval_configs is None else [dict(c) for c in eval_configs]
     check_eval_configs(configs)
+    check_eval_revisions(cfg, configs)
     if adapter_path is not None and not os.path.isdir(adapter_path):
         raise FileNotFoundError(f"LoRA adapter directory not found: {adapter_path}")
     if llm is None:
@@ -171,23 +222,29 @@ def eval_checkpoint(
         out_dir.mkdir(parents=True, exist_ok=True)
         before = set(out_dir.glob("quick_eval_*.json"))
 
+    revisions = dataset_revisions(cfg)
     sampling = cfg["sampling"]
     start = time.perf_counter()
-    results = eval_anything.quick_eval(
-        llm,
-        eval_configs=configs,
-        limit=limit,
-        batch_size=cfg["eval"]["batch_size"],
-        max_new_tokens=sampling["max_new_tokens"],
-        temperature=sampling["temperature"],
-        top_p=sampling["top_p"],
-        seed=sampling["seed"],
-        think=bool(cfg["model"]["enable_thinking"]),
-        samples_per_prompt=cfg["eval"]["samples_per_prompt"],
-        output_dir=str(out_dir) if out_dir is not None else None,
-        lora_path=str(adapter_path) if adapter_path is not None else None,
-    )
+    with pinned_eval_datasets(revisions) as calls:
+        results = eval_anything.quick_eval(
+            llm,
+            eval_configs=configs,
+            limit=limit,
+            batch_size=cfg["eval"]["batch_size"],
+            max_new_tokens=sampling["max_new_tokens"],
+            temperature=sampling["temperature"],
+            top_p=sampling["top_p"],
+            seed=sampling["seed"],
+            think=bool(cfg["model"]["enable_thinking"]),
+            samples_per_prompt=cfg["eval"]["samples_per_prompt"],
+            output_dir=str(out_dir) if out_dir is not None else None,
+            lora_path=str(adapter_path) if adapter_path is not None else None,
+        )
     wall = time.perf_counter() - start
+    bypassed = sorted({c["dataset"] for c in configs} - set(calls))
+    if bypassed:
+        raise RuntimeError(f"eval-anything loaded {bypassed} without the pinned revision (did its data loading "
+                           "change?); the eval results cannot be trusted to use the pinned datasets")
 
     results_path, examples = None, None
     if out_dir is not None:
@@ -200,4 +257,5 @@ def eval_checkpoint(
         "results_path": str(results_path) if results_path is not None else None,
         "summary": summarize_eval(results, examples),
         "wall_seconds": wall,
+        "dataset_revisions": {c["dataset"]: revisions[c["dataset"]] for c in configs},
     }

@@ -10,9 +10,10 @@ Copies the stage summaries, timing.json, run_meta.json and pass_rates.jsonl into
   data/README.md            the provenance block: model, PROMPT_VERSION, grader, git hash, date, pool, gates
 
 The keep rule and seeds come from the filter stage's own config in run_meta.json, so the rebuilt pool matches
-summary_filter.json; a mismatch aborts. Promotion is refused if a stage ran under a different PROMPT_VERSION
-or grader than the current code, if teacher/kl/filter are missing or unfinished, or if the run was limited
-(a smoke run; --allow_smoke promotes it anyway, e.g. into a scratch --data_dir).
+summary_filter.json; a mismatch aborts. Promotion is refused if a stage ran under a different PROMPT_VERSION,
+grader or model/dataset revisions than the current code and configs (the IDs written to data/ are row indices
+and only mean the same questions at the pinned revisions), if teacher/kl/filter are missing or unfinished, or
+if the run was limited (a smoke run; --allow_smoke promotes it anyway, e.g. into a scratch --data_dir).
 
 usage: python scripts/promote_phase0.py [--run_dir runs/phase0] [--data_dir data] [--allow_smoke]
 """
@@ -29,7 +30,14 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from critic_handoff import data, grading, prompts, runmeta
-from critic_handoff.config import derive_seed, resolve_path
+from critic_handoff.config import (
+    DEFAULT_CONFIG,
+    dataset_revisions,
+    derive_seed,
+    load_config,
+    resolve_path,
+    revisions,
+)
 
 logger = logging.getLogger("promote_phase0")
 
@@ -46,8 +54,12 @@ class PromoteError(RuntimeError):
     pass
 
 
-def check_run(meta: Mapping, allow_smoke: bool = False) -> tuple[list[str], list[str]]:
-    """(problems that block promotion, warnings)."""
+def check_run(
+    meta: Mapping, allow_smoke: bool = False, current_revisions: Mapping[str, str] | None = None
+) -> tuple[list[str], list[str]]:
+    """(problems that block promotion, warnings). current_revisions defaults to configs/phase0.yaml's pins."""
+    if current_revisions is None:
+        current_revisions = revisions(load_config(DEFAULT_CONFIG))
     stages = meta.get("stages") or {}
     problems, warnings = [], []
     for name in REQUIRED_STAGES:
@@ -68,6 +80,11 @@ def check_run(meta: Mapping, allow_smoke: bool = False) -> tuple[list[str], list
         limit = (stage.get("config") or {}).get("limit")
         if limit is not None and not allow_smoke:
             problems.append(f"stage {name!r} ran with limit={limit} (a smoke run); pass --allow_smoke to promote it")
+        run_revisions = revisions(stage.get("config") or {})
+        for where in sorted(set(run_revisions) | set(current_revisions)):
+            if run_revisions.get(where) != current_revisions.get(where):
+                problems.append(f"stage {name!r} used {where}.revision {run_revisions.get(where)!r}; "
+                                f"configs pin {current_revisions.get(where)!r}")
     return problems, warnings
 
 
@@ -85,9 +102,14 @@ def _gate_lines(summaries: Mapping[str, Mapping | None]) -> list[str]:
     return lines
 
 
+def _pct(value: float | None) -> str:
+    return f"{100 * value:.2f}%" if isinstance(value, (int, float)) else "n/a"
+
+
 def render_provenance(p: Mapping) -> str:
     rows = [
-        ("Model", f"`{p['model']}` (revision: {p['model_revision'] or 'default branch'})"),
+        ("Model", f"`{p['model']}` @ `{p['model_revision']}`"),
+        ("Datasets", "<br>".join(f"`{path}` @ `{rev}`" for path, rev in p["dataset_revisions"].items())),
         ("PROMPT_VERSION", f"`{p['prompt_version']}` (fingerprint `{p['prompt_fingerprint']}`)"),
         ("Grader", f"`{p['grader_id']}`"),
         ("Git commit (run)", ", ".join(f"`{c}`" for c in p["run_commits"]) or "unknown"),
@@ -99,6 +121,8 @@ def render_provenance(p: Mapping) -> str:
         ("Train pool", f"{p['train_pool_size']} prompts (fingerprint `{p['train_pool_fingerprint']}`)"),
         ("Filtered pool", p["pool_line"]),
         ("Recommended layout", p["layout_line"]),
+        ("Truncation (filter)", f"{_pct(p['truncation_rate'])} of samples hit max_new_tokens; "
+                                f"{_pct(p['truncated_correct_rate'])} were truncated but scored 1 (kept as correct)"),
         ("Gates", "<br>".join(p["gates"]) or "n/a"),
     ]
     lines = ["| | |", "|---|---|", *(f"| {k} | {v} |" for k, v in rows)]
@@ -158,7 +182,9 @@ def promote(run_dir: Path, data_dir: Path, allow_smoke: bool = False, eval_sets:
         "gsm8k_test": [ex["id"] for ex in eval_sets["gsm8k_test"]],
         "critic_heldout": [_brief(r) for r in critic_heldout],
         "critic_heldout_seed": heldout_seed,
-        "note": "critic_heldout is sampled from the filtered pool and excluded from filtered_pool.jsonl",
+        "revisions": revisions(run_cfg),
+        "note": "IDs are row indices at the listed revisions. critic_heldout is sampled from the filtered pool "
+                "and excluded from filtered_pool.jsonl.",
     }
     runmeta.atomic_write_json(data_dir / "heldout.json", heldout)
 
@@ -174,7 +200,10 @@ def promote(run_dir: Path, data_dir: Path, allow_smoke: bool = False, eval_sets:
     summaries = {name: runmeta.read_json(run_dir / name) for name in ("summary_teacher.json", "summary_kl.json")}
     provenance = {
         "model": run_cfg["model"]["name"],
-        "model_revision": run_cfg["model"].get("revision"),
+        "model_revision": run_cfg["model"]["revision"],
+        "dataset_revisions": dataset_revisions(run_cfg),
+        "truncation_rate": summary_filter.get("truncation_rate"),
+        "truncated_correct_rate": summary_filter.get("truncated_correct_rate"),
         "prompt_version": prompts.PROMPT_VERSION,
         "prompt_fingerprint": prompts.prompt_fingerprint(),
         "grader_id": grading.grader_id(),

@@ -71,8 +71,11 @@ def test_math500_example():
 
 
 @pytest.fixture
-def fake_hub(monkeypatch):
-    """Replace dataset downloads with tiny in-memory splits."""
+def fake_hub(monkeypatch, cfg):
+    """Replace dataset downloads with tiny in-memory splits; every load must ask for the pinned revision."""
+    from critic_handoff.config import dataset_revisions
+
+    pins = dataset_revisions(cfg)
     rows = {
         ("openai/gsm8k", "main", "train"): [
             {"question": "Q one", "answer": "a <<1+1=2>>2\n#### 2"},
@@ -94,6 +97,7 @@ def fake_hub(monkeypatch):
         ]
 
     def fake_load_rows(path, name, split, revision):
+        assert revision == pins[path], f"{path} loaded at {revision!r}, not its pinned revision"
         return [dict(r) for r in rows[(path, name, split)]]
 
     monkeypatch.setattr(data, "_load_rows", fake_load_rows)
@@ -168,12 +172,21 @@ def test_split_heldout_is_seeded_and_disjoint():
     assert data.split_heldout(pool[:5], 10, seed=5)[1] == pool[:5]
 
 
+def test_truncated_samples_are_graded_like_any_other():
+    """The truncation rule: a sample cut off at max_new_tokens that already boxed the right answer counts as
+    correct; truncation is only tracked (n_truncated, n_truncated_correct)."""
+    ex = {"id": "math-train-algebra-1", "source": "math", "level": 3}
+    rec = data.pass_rate_record(ex, [1, 1, 0, 0], ["length", "stop", "length", "stop"], [1024, 300, 1024, 280], 0)
+    assert (rec["k"], rec["p_hat"]) == (2, 0.5)  # the truncated correct sample is in k
+    assert (rec["n_truncated"], rec["n_truncated_correct"]) == (2, 1)
+
+
 def test_pass_rate_records_roundtrip_and_survive_a_cut_line(tmp_path):
     path = tmp_path / "pass_rates.jsonl"
     ex = {"id": "gsm8k-train-1", "source": "gsm8k", "level": None}
     rec = data.pass_rate_record(ex, [1, 0, 1, 1], ["stop", "length", "stop", "stop"], [10, 30, 12, 8], shard=2)
     assert rec == {"id": "gsm8k-train-1", "source": "gsm8k", "level": None, "n": 4, "k": 3, "p_hat": 0.75,
-                   "n_truncated": 1, "mean_tokens": 15.0, "shard": 2}
+                   "n_truncated": 1, "n_truncated_correct": 0, "mean_tokens": 15.0, "shard": 2}
     data.append_jsonl(path, [rec])
     with open(path, "a", encoding="utf-8") as f:
         f.write('{"id": "cut-off-by-a-cra')  # simulated crash mid-write

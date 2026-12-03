@@ -4,6 +4,11 @@
 configs/evals.yaml selects the same scorer for the MATH-500 and GSM8K evals, so rewards, filtering and evals
 all share one grader. Examples store clean answers, so no ``delimiter`` is passed here.
 
+Truncation rule (README, "Decisions"): grading looks only at the text. A completion cut off at max_new_tokens
+that had already boxed the right answer scores 1, here and in eval-anything alike, because eval-anything
+cannot apply a truncation penalty. Truncation is tracked instead: every stage logs the truncation rate and
+the share of samples that were truncated but still scored 1.
+
 eval-anything disables math-verify's own timeouts (they break off the main thread). A pathological answer
 could then hang sympy, so ``grade`` can apply its own SIGALRM limit when it runs on a POSIX main thread.
 That covers in-process grading and ``grade_many``'s worker processes.

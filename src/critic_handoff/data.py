@@ -12,8 +12,9 @@ Every example is a dict ``{id, source, level, question, solution, answer}``:
 ``math500-<i>``
     HuggingFaceH4/MATH-500 test. answer = its ``answer`` field.
 
-``<i>`` is the row index within the source split (and subject), so IDs are stable for a fixed dataset
-revision. Set ``data.*.revision`` in the config to pin one.
+``<i>`` is the row index within the source split (and subject), so an ID names the same question only at a
+fixed dataset revision. configs/base.yaml pins every dataset to a Hub commit and config loading rejects
+anything else, so the loaders always read the pinned commit.
 """
 
 from __future__ import annotations
@@ -134,7 +135,7 @@ def math500_example(row: Mapping, idx: int) -> dict:
 # ---------------------------------------------------------------------------------------------- loading
 
 
-def _load_rows(path: str, name: str | None, split: str, revision: str | None) -> list[dict]:
+def _load_rows(path: str, name: str | None, split: str, revision: str) -> list[dict]:
     from datasets import load_dataset
 
     return load_dataset(path, name, split=split, revision=revision).to_list()
@@ -142,7 +143,7 @@ def _load_rows(path: str, name: str | None, split: str, revision: str | None) ->
 
 def load_gsm8k(cfg: Mapping, split: str) -> list[dict]:
     d = cfg["data"]["gsm8k"]
-    rows = _load_rows(d["path"], d.get("name"), split, d.get("revision"))
+    rows = _load_rows(d["path"], d.get("name"), split, d["revision"])
     return [gsm8k_example(row, i, split) for i, row in enumerate(rows)]
 
 
@@ -152,7 +153,7 @@ def load_math_train(cfg: Mapping) -> tuple[list[dict], dict[str, int]]:
     examples: list[dict] = []
     skipped: Counter = Counter()
     for subject in d["subjects"]:
-        rows = _load_rows(d["path"], subject, d["split"], d.get("revision"))
+        rows = _load_rows(d["path"], subject, d["split"], d["revision"])
         for i, row in enumerate(rows):
             example, reason = math_train_example(row, i, subject, levels)
             if example is None:
@@ -164,7 +165,7 @@ def load_math_train(cfg: Mapping) -> tuple[list[dict], dict[str, int]]:
 
 def load_math500(cfg: Mapping) -> list[dict]:
     d = cfg["data"]["math500"]
-    rows = _load_rows(d["path"], None, d["split"], d.get("revision"))
+    rows = _load_rows(d["path"], None, d["split"], d["revision"])
     return [math500_example(row, i) for i, row in enumerate(rows)]
 
 
@@ -255,8 +256,13 @@ def pass_rate_record(
     num_tokens: Sequence[int],
     shard: int,
 ) -> dict:
-    """One line of pass_rates.jsonl: p_hat = k/n over a prompt's n samples."""
+    """One line of pass_rates.jsonl: p_hat = k/n over a prompt's n samples.
+
+    Truncated samples (finish_reason "length") count like any other: one that boxed the right answer before
+    being cut off is correct (README, "Decisions"). n_truncated_correct records how many of those there were.
+    """
     n, k = len(rewards), int(sum(rewards))
+    truncated = [fr == "length" for fr in finish_reasons]
     return {
         "id": ex["id"],
         "source": ex["source"],
@@ -264,7 +270,8 @@ def pass_rate_record(
         "n": n,
         "k": k,
         "p_hat": k / n,
-        "n_truncated": int(sum(fr == "length" for fr in finish_reasons)),
+        "n_truncated": int(sum(truncated)),
+        "n_truncated_correct": int(sum(bool(r) and t for r, t in zip(rewards, truncated))),
         "mean_tokens": float(sum(num_tokens) / len(num_tokens)),
         "shard": shard,
     }

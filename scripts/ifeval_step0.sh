@@ -12,8 +12,11 @@
 # exits 0 without running the eval.
 #
 # No system prompt: SYSTEM_PROMPT asks for a \boxed{} answer, which does not belong in instruction following.
-# Model, engine and sampling settings (temperature, top_p, max_new_tokens, seed) come from the config, like
-# every other eval. One sample per prompt at temperature 1.0, so expect a few points of sampling noise.
+# Model (at its pinned revision), engine and sampling settings (temperature, top_p, max_new_tokens, seed) come
+# from the config, like every other eval. One sample per prompt at temperature 1.0, so expect a few points of
+# sampling noise. The IFEval dataset itself (google/IFEval) is NOT pinned: lm-eval's task loads its default
+# branch, and the CLI has no dataset-revision switch (--metadata only reaches custom-dataset tasks); pinning
+# it would need a custom task YAML with dataset_kwargs: {revision: ...}.
 #
 # usage: bash scripts/ifeval_step0.sh
 # env:   CONFIG=configs/phase0.yaml   OVERRIDES="run_dir=runs/smoke"   OUT=<output dir>   LIMIT=<n prompts>
@@ -26,6 +29,7 @@ read -r -a OVR <<< "${OVERRIDES:-}"
 cfg() { python -m critic_handoff.config "$CONFIG" ${OVR[@]+"${OVR[@]}"} --get "$1"; }
 
 MODEL="$(cfg model.name)"
+REVISION="$(cfg model.revision)"
 DTYPE="$(cfg model.dtype)"
 THINK="$(cfg model.enable_thinking)"
 MAX_MODEL_LEN="$(cfg engine.max_model_len)"
@@ -47,8 +51,8 @@ if ! python -c "import lm_eval" 2>/dev/null; then
   exit 0
 fi
 
-MODEL_ARGS="pretrained=${MODEL},dtype=${DTYPE},enable_thinking=${THINK},max_model_len=${MAX_MODEL_LEN}"
-MODEL_ARGS+=",gpu_memory_utilization=${GPU_UTIL},seed=${SEED}"
+MODEL_ARGS="pretrained=${MODEL},revision=${REVISION},tokenizer_revision=${REVISION},dtype=${DTYPE}"
+MODEL_ARGS+=",enable_thinking=${THINK},max_model_len=${MAX_MODEL_LEN},gpu_memory_utilization=${GPU_UTIL},seed=${SEED}"
 if [[ -n "${ADAPTER:-}" ]]; then
   MODEL_ARGS+=",lora_local_path=${ADAPTER},max_lora_rank=${MAX_LORA_RANK}"
 fi

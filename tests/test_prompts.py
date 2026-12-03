@@ -57,17 +57,20 @@ def test_eval_yaml_uses_the_same_system_prompt_and_scorer():
 
 
 def _qwen3_tokenizer():
-    """The real Qwen3 tokenizer from the local HF cache, else from the Hub; skip the test if neither works."""
+    """The real Qwen3 tokenizer at the pinned revision, from the local HF cache or else the Hub; skip if neither."""
     transformers = pytest.importorskip("transformers")
-    name = "Qwen/Qwen3-1.7B"
+    from critic_handoff.config import load_config
+
+    model = load_config("configs/phase0.yaml")["model"]
+    kwargs = {"revision": model["revision"]}
     try:
-        return transformers.AutoTokenizer.from_pretrained(name, local_files_only=True)
+        return transformers.AutoTokenizer.from_pretrained(model["name"], local_files_only=True, **kwargs)
     except Exception:
         pass
     if os.environ.get("HF_HUB_OFFLINE") == "1":
-        pytest.skip("Qwen3 tokenizer not cached and HF_HUB_OFFLINE=1")
+        pytest.skip("pinned Qwen3 tokenizer not cached and HF_HUB_OFFLINE=1")
     try:
-        return transformers.AutoTokenizer.from_pretrained(name)
+        return transformers.AutoTokenizer.from_pretrained(model["name"], **kwargs)
     except Exception as exc:  # offline, rate-limited, ...
         pytest.skip(f"Qwen3 tokenizer unavailable (offline?): {type(exc).__name__}")
 

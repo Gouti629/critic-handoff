@@ -160,6 +160,7 @@ def _teacher_schema():
         ("question", pa.string()), ("answer", pa.string()),
         ("student_pass", pa.float64()), ("teacher_pass", pa.float64()),
         ("student_trunc", pa.float64()), ("teacher_trunc", pa.float64()),
+        ("student_trunc_correct", pa.float64()), ("teacher_trunc_correct", pa.float64()),
         ("student_rewards", pa.list_(pa.int8())), ("teacher_rewards", pa.list_(pa.int8())),
         ("student_num_tokens", ints), ("teacher_num_tokens", ints),
         ("student_finish_reasons", strs), ("teacher_finish_reasons", strs),
@@ -173,11 +174,16 @@ def teacher_row(ex, s_prompt, t_prompt, s_samples, t_samples, s_rewards, t_rewar
     def trunc(samples):
         return sum(s["finish_reason"] == "length" for s in samples) / len(samples)
 
+    def trunc_correct(samples, rewards):  # cut off at max_new_tokens but already boxed the right answer
+        return sum(s["finish_reason"] == "length" and bool(r) for s, r in zip(samples, rewards)) / len(samples)
+
     return {
         "prompt_id": ex["id"], "source": ex["source"], "level": ex["level"],
         "question": ex["question"], "answer": ex["answer"],
         "student_pass": _mean(s_rewards), "teacher_pass": _mean(t_rewards),
         "student_trunc": trunc(s_samples), "teacher_trunc": trunc(t_samples),
+        "student_trunc_correct": trunc_correct(s_samples, s_rewards),
+        "teacher_trunc_correct": trunc_correct(t_samples, t_rewards),
         "student_rewards": list(s_rewards), "teacher_rewards": list(t_rewards),
         "student_num_tokens": [len(s["token_ids"]) for s in s_samples],
         "teacher_num_tokens": [len(s["token_ids"]) for s in t_samples],
@@ -220,6 +226,9 @@ def summarize_teacher(rows: Sequence[Mapping], gates: Mapping) -> dict:
             "gap_stderr_points": stderr,
             "student_trunc": _mean([r["student_trunc"] for r in rs]),
             "teacher_trunc": _mean([r["teacher_trunc"] for r in rs]),
+            # truncated yet scored 1: how much each pass rate would drop if truncation scored 0
+            "student_trunc_correct": _mean([r["student_trunc_correct"] for r in rs]),
+            "teacher_trunc_correct": _mean([r["teacher_trunc_correct"] for r in rs]),
             "student_mean_tokens": _mean([t for r in rs for t in r["student_num_tokens"]]),
             "teacher_mean_tokens": _mean([t for r in rs for t in r["teacher_num_tokens"]]),
         }
@@ -298,7 +307,11 @@ def stage_teacher(ctx: Ctx) -> dict:
 
 
 def summarize_kl(rollouts: Sequence[Mapping], gates: Mapping) -> dict:
-    """rollouts: dicts with prompt_id, source, reward, D, r, answer (per-token arrays of equal length)."""
+    """rollouts: dicts with prompt_id, source, reward, truncated, D, r, answer (per-token arrays of equal length).
+
+    A truncated rollout often never reaches its final \\boxed, so it has no answer tokens; the truncation counts
+    are reported to read answer_share_of_D against.
+    """
     import numpy as np
 
     if not rollouts:
@@ -346,6 +359,8 @@ def summarize_kl(rollouts: Sequence[Mapping], gates: Mapping) -> dict:
         "n_wrong_rollouts": int(sum(not bool(x["reward"]) for x in rollouts)),
         "mean_r": float(r.mean()),
         "rollouts_without_boxed": int(sum(not any(x["answer"]) for x in rollouts)),
+        "truncated_rollouts": int(sum(bool(x.get("truncated")) for x in rollouts)),
+        "truncated_correct_rollouts": int(sum(bool(x.get("truncated")) and bool(x["reward"]) for x in rollouts)),
         "by_source": by_source,
     }
     gate_results = {
@@ -389,7 +404,7 @@ def stage_kl(ctx: Ctx) -> dict:
     if not src.exists():
         raise SystemExit(f"{src} not found: run the teacher stage first")
     columns = ["prompt_id", "source", "student_prompt_ids", "teacher_prompt_ids", "rollout_token_ids",
-               "rollout_reward"]
+               "rollout_reward", "rollout_finish_reason"]
     rows = pq.read_table(src, columns=columns).to_pylist()
 
     device = chplatform.device()
@@ -397,7 +412,7 @@ def stage_kl(ctx: Ctx) -> dict:
         logger.warning("no GPU visible: scoring on CPU will be very slow")
     logger.info("kl: %d rollouts on %s (%s, %s)", len(rows), device, chplatform.backend(), chplatform.gpu_name())
     model = scoring.load_model(cfg, device)
-    tokenizer = AutoTokenizer.from_pretrained(cfg["model"]["name"], revision=cfg["model"].get("revision"))
+    tokenizer = AutoTokenizer.from_pretrained(cfg["model"]["name"], revision=cfg["model"]["revision"])
     prompts.check_thinking_off(tokenizer.decode(rows[0]["student_prompt_ids"]))
 
     kc = cfg["kl"]
@@ -428,6 +443,7 @@ def stage_kl(ctx: Ctx) -> dict:
     for row, (D, r) in zip(rows, per_rollout):
         rollouts.append({
             "prompt_id": row["prompt_id"], "source": row["source"], "reward": int(row["rollout_reward"]),
+            "truncated": row["rollout_finish_reason"] == "length",
             "token_ids": row["rollout_token_ids"], "D": D, "r": r,
             "answer": scoring.answer_token_mask(row["rollout_token_ids"], tokenizer),
         })
@@ -472,12 +488,15 @@ def stage_eval(ctx: Ctx) -> dict:
         "code_sandbox": sandbox,
         "results_file": str(results_path.relative_to(ctx.run_dir)) if results_path else None,
         "wall_seconds": round(out["wall_seconds"], 1),
+        "model_revision": cfg["model"]["revision"],
+        "dataset_revisions": out.get("dataset_revisions"),
         "evals": out["summary"],
     }
     runmeta.atomic_write_json(ctx.run_dir / SUMMARY_EVAL, summary)
     for name, e in summary["evals"].items():
-        logger.info("eval %s: %s = %.4f (n=%s, stderr %s, truncation %s)", name, e["metric"], e["score"], e["n"],
-                    e.get("stderr"), e.get("truncation_rate"))
+        logger.info("eval %s: %s = %.4f (n=%s, stderr %s, truncation %s, truncated but correct %s)", name,
+                    e["metric"], e["score"], e["n"], e.get("stderr"), e.get("truncation_rate"),
+                    e.get("truncated_correct_rate"))
     tokens = sum(e.get("generated_tokens") or 0 for e in out["summary"].values())
     seconds = sum(e.get("generation_seconds") or 0.0 for e in out["summary"].values())
     return {"new_tokens": tokens, "generation_seconds": round(seconds, 1),
@@ -556,6 +575,8 @@ def summarize_filter(records: Sequence[Mapping], cfg: Mapping, pool_stats: Mappi
         "zero_sample": {"total": len(pools["zero_sample"]), "by_source": by_source(pools["zero_sample"])},
         "final_pool": {"total": len(pools["pool"]), "by_source": by_source(pools["pool"])},
         "truncation_rate": _rate(sum(r["n_truncated"] for r in records), total_samples),
+        # truncated yet scored 1 (kept as correct, README "Decisions"): the mean p_hat drop under an R=0 rule
+        "truncated_correct_rate": _rate(sum(r.get("n_truncated_correct", 0) for r in records), total_samples),
         "mean_tokens": _rate(sum(r["mean_tokens"] * r["n"] for r in records), total_samples),
         "keep_rule": {"p_hat_min": fc["p_hat_min"], "p_hat_max": fc["p_hat_max"],
                       "zero_fraction": fc["zero_fraction"], "zero_sample_seed": zero_seed},
@@ -635,9 +656,10 @@ def stage_filter(ctx: Ctx) -> dict:
     runmeta.atomic_write_json(run_dir / SUMMARY_FILTER, summary)
     layout = summary["recommended_layout"]
     logger.info("filter: kept %d, + %d p_hat=0 -> final pool %d -> layout %s; p_hat=0: %d, p_hat=1: %d, "
-                "truncation %.2f%%", summary["kept"]["total"], summary["zero_sample"]["total"],
-                summary["final_pool"]["total"], layout["layout"], summary["p_hat_0"], summary["p_hat_1"],
-                100 * (summary["truncation_rate"] or 0.0))
+                "truncation %.2f%% (truncated but correct %.2f%%)", summary["kept"]["total"],
+                summary["zero_sample"]["total"], summary["final_pool"]["total"], layout["layout"], summary["p_hat_0"],
+                summary["p_hat_1"], 100 * (summary["truncation_rate"] or 0.0),
+                100 * (summary["truncated_correct_rate"] or 0.0))
     seconds = totals["generation_seconds"]
     totals["generation_seconds"] = round(seconds, 1)
     totals["new_tokens_per_s"] = round(totals["new_tokens"] / seconds, 1) if seconds else 0.0

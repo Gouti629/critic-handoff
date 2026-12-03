@@ -33,6 +33,7 @@ _SRC_LAYOUT_ROOT = Path(__file__).resolve().parents[2]
 _MISSING = object()
 # PyYAML follows YAML 1.1 and reads "1e-4" (no dot) as a string; overrides should get a float.
 _SCI_FLOAT_RE = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)[eE][+-]?\d+$")
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class ConfigError(ValueError):
@@ -121,6 +122,27 @@ def apply_overrides(cfg: Mapping, overrides: Iterable[str]) -> dict:
     return out
 
 
+def pinned_entries(cfg: Mapping) -> dict[str, Mapping]:
+    """Config entries that name a Hub repo and must be pinned: ``model`` and every ``data.<key>`` with a path."""
+    out: dict[str, Mapping] = {}
+    if isinstance(cfg.get("model"), Mapping):
+        out["model"] = cfg["model"]
+    for key, entry in (cfg.get("data") or {}).items():
+        if isinstance(entry, Mapping) and "path" in entry:
+            out[f"data.{key}"] = entry
+    return out
+
+
+def revisions(cfg: Mapping) -> dict[str, str | None]:
+    """{"model": sha, "data.gsm8k": sha, ...}: what a run was made with (recorded and compared by promote)."""
+    return {where: entry.get("revision") for where, entry in pinned_entries(cfg).items()}
+
+
+def dataset_revisions(cfg: Mapping) -> dict[str, str]:
+    """Hub dataset path -> pinned commit, e.g. {"openai/gsm8k": "740312ad..."}."""
+    return {e["path"]: e["revision"] for where, e in pinned_entries(cfg).items() if where.startswith("data.")}
+
+
 def validate(cfg: Mapping) -> None:
     """Cross-checks between the config and code-level invariants."""
     from critic_handoff import prompts
@@ -132,6 +154,14 @@ def validate(cfg: Mapping) -> None:
             f"enable_thinking={prompts.ENABLE_THINKING}. Changing it means new prompts: edit prompts.py and bump "
             f"PROMPT_VERSION instead of overriding the config."
         )
+    for where, entry in pinned_entries(cfg).items():
+        revision = entry.get("revision")
+        if not (isinstance(revision, str) and _COMMIT_RE.match(revision)):
+            raise ConfigError(
+                f"{where}.revision must be a full 40-character Hub commit hash, got {revision!r}. Example IDs are "
+                "row indices, so they only identify the same question at a fixed commit; null or a branch name "
+                "can change under you."
+            )
 
 
 def load_config(path: str | Path = DEFAULT_CONFIG, overrides: Iterable[str] = ()) -> dict:
