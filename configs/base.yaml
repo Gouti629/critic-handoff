@@ -65,7 +65,9 @@ data:                         # every dataset the project reads; evals.yaml data
   mbpp: {path: google-research-datasets/mbpp, revision: 4bb6404fdc6cacfda99d4ac4205087b89d32030c}  # code eval
 
 grading:
-  # Grading processes (0 = in-process). Each worker imports eval-anything and therefore torch: ~0.3 GB per
-  # worker measured with CPU torch, more with CUDA/ROCm builds. Use 4 on small machines.
+  # Grading runs only in killable worker processes (grading.GradingPool), never in the main process: some
+  # answers make math-verify compute huge powers inside C, where nothing but killing the process stops it.
+  # Each worker imports eval-anything and therefore torch: ~0.3 GB per worker measured with CPU torch, more
+  # with CUDA/ROCm builds. At least 1; use 4 on small machines.
   num_workers: 8
-  timeout_s: 10               # per-completion math-verify time limit (Linux/macOS; none on Windows)
+  timeout_s: 10               # per job, from when a worker starts it: then the worker is killed, the job scores 0

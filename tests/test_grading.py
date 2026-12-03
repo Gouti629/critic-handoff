@@ -5,8 +5,20 @@ import time
 
 import pytest
 
+import grading_jobs
 from conftest import needs_math_verify
 from critic_handoff import grading
+from critic_handoff.grading import GradingPool
+
+# ------------------------------------------------------------------------- the real grader, in the pool
+
+
+@pytest.fixture(scope="module")
+def real_pool():
+    """Real math-verify grading in killable workers, as the stages run it (needs math-verify)."""
+    with GradingPool(num_workers=4, timeout_s=3) as pool:
+        pool.grade_many(["\\boxed{1}"], ["1"])  # wait for a warm worker
+        yield pool
 
 
 @needs_math_verify
@@ -25,8 +37,73 @@ from critic_handoff import grading
         ("\\boxed{1000}", "1000", 1),
     ],
 )
-def test_hand_checked_cases(completion, answer, expected):
-    assert grading.grade(completion, {"answer": answer}) == expected
+def test_hand_checked_cases(real_pool, completion, answer, expected):
+    assert real_pool.grade_many([completion], [answer]) == [expected]
+
+
+@needs_math_verify
+@pytest.mark.parametrize(
+    "completion", ["\\boxed{9^{9^{9^{9}}}}", "\\boxed{10^{10^{10^{10}}}}", "\\boxed{(x+1)^{100000}}"]
+)
+def test_answers_that_hang_math_verify_score_zero(real_pool, completion):
+    """math-verify never returns on these (sympy works on huge powers inside C); the pool kills the worker."""
+    start = time.monotonic()
+    assert real_pool.grade_many([completion], ["1"], detail=True) == [(0, "timeout")]
+    assert time.monotonic() - start < real_pool.timeout_s + 5
+    assert real_pool.grade_many(["\\boxed{2}"], ["2"]) == [1]  # the pool still grades
+
+
+@needs_math_verify
+def test_eval_scorer_in_the_pool(real_pool):
+    """GradingPool.score is eval-anything's math_verify, with its kwargs and return shape, run in a worker."""
+    score, info = real_pool.score("so \\boxed{1000}", "Natalia sold ... #### 1,000", delimiter="####")
+    assert score == 1.0 and info["parsed"] == "1000" and info["failure_type"] == "correct"
+    start = time.monotonic()
+    assert real_pool.score("\\boxed{9^{9^{9^{9}}}}", "1") == (
+        0.0, {"parsed": None, "status": "timeout", "failure_type": "timeout"})
+    assert time.monotonic() - start < real_pool.timeout_s + 5
+
+
+# ------------------------------------------------------------------------ pool mechanics (any Python)
+
+
+def test_job_stuck_in_c_is_killed_and_the_pool_recovers():
+    """A job spinning inside C (a huge integer power) cannot be stopped by SIGALRM; the worker is killed."""
+    with GradingPool(num_workers=1, timeout_s=2, job=grading_jobs.scripted) as pool:
+        assert pool.grade_many(["a"], ["a"]) == [1]  # worker up
+        start = time.monotonic()
+        assert pool.grade_many(["spin"], ["x"], detail=True) == [(0, "timeout")]
+        assert time.monotonic() - start < pool.timeout_s + 3
+        assert pool.grade_many(["a", "b", "c"], ["a", "x", "c"]) == [1, 0, 1]  # replacement worker grades
+        assert pool.counts() == {"graded": 5, "timeouts": 1, "crashes": 0}
+
+
+def test_crashes_score_zero_and_other_errors_propagate():
+    with GradingPool(num_workers=2, timeout_s=10, job=grading_jobs.scripted) as pool:
+        assert pool.grade_many(["crash", "a", "oom", "b"], ["x", "a", "x", "b"], detail=True) == [
+            (0, "crash"), (1, "ok"), (0, "crash"), (1, "ok")]
+        assert pool.counts()["crashes"] == 2
+        with pytest.raises(ValueError, match="boom"):  # a bug, not a hard answer: never scored silently
+            pool.grade_many(["boom"], ["x"])
+        with pytest.raises(ValueError, match="answers"):
+            pool.grade_many(["a", "b"], ["a"])
+
+
+def test_pool_must_be_running_and_has_at_least_one_worker(cfg):
+    cfg["grading"]["num_workers"] = 0
+    pool = GradingPool(cfg, job=grading_jobs.scripted)
+    assert pool.num_workers == 1 and pool.timeout_s == cfg["grading"]["timeout_s"]
+    with pytest.raises(RuntimeError, match="not running"):
+        pool.grade_many(["a"], ["a"])
+
+
+def test_pool_refuses_to_start_without_math_verify(cfg, monkeypatch):
+    monkeypatch.setattr(grading, "grader_info", lambda: {"name": "x", "eval_anything": "0.2.0", "math_verify": None})
+    with pytest.raises(ImportError, match="math-verify"):
+        GradingPool(cfg).start()
+
+
+# ----------------------------------------------------------------- in-process grade() (workers run it)
 
 
 def test_no_box_scores_zero_without_calling_the_scorer(monkeypatch):
@@ -46,31 +123,19 @@ def test_grade_wraps_the_eval_anything_scorer_used_by_evals():
     assert grading.GRADER_NAME == "eval_anything.rewards.scorers.math_verify"
 
 
-def _fake_scorer(output, ground_truth, **kwargs):
-    from critic_handoff.data import last_boxed
+def test_grade_in_process_with_a_fake_scorer(monkeypatch):
+    def fake_scorer(output, ground_truth, **kwargs):
+        from critic_handoff.data import last_boxed
 
-    return (1.0 if last_boxed(output) == ground_truth else 0.0), {}
+        return (1.0 if last_boxed(output) == ground_truth else 0.0), {}
 
-
-def test_grade_many_in_process(monkeypatch):
-    monkeypatch.setattr(grading, "_scorer_fn", _fake_scorer)
-    completions = ["\\boxed{1}", "\\boxed{2}", "no box", "\\boxed{4}"]
-    answers = ["1", "3", "3", 4]
-    assert grading.grade_many(completions, answers) == [1, 0, 0, 1]
-    with pytest.raises(ValueError):
-        grading.grade_many(completions, answers[:2])
-
-
-@needs_math_verify
-def test_grade_many_process_pool_matches_in_process():
-    completions = [f"so \\boxed{{{i % 7}}}" for i in range(300)]
-    answers = [str(i % 5) for i in range(300)]
-    expected = [grading.grade(c, {"answer": a}) for c, a in zip(completions, answers)]
-    assert grading.grade_many(completions, answers, num_workers=2, chunksize=32) == expected
+    monkeypatch.setattr(grading, "_scorer_fn", fake_scorer)
+    assert [grading.grade(c, {"answer": a}) for c, a in [("\\boxed{1}", "1"), ("\\boxed{2}", "3"), ("x", 4)]] == [
+        1, 0, 0]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGALRM time limits are POSIX-only")
-def test_timeout_scores_zero(monkeypatch):
+def test_soft_time_limit_stops_slow_python(monkeypatch):
     def slow(output, ground_truth, **kwargs):
         time.sleep(5)
         return 1.0, {}

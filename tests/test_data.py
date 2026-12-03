@@ -186,7 +186,10 @@ def test_pass_rate_records_roundtrip_and_survive_a_cut_line(tmp_path):
     ex = {"id": "gsm8k-train-1", "source": "gsm8k", "level": None}
     rec = data.pass_rate_record(ex, [1, 0, 1, 1], ["stop", "length", "stop", "stop"], [10, 30, 12, 8], shard=2)
     assert rec == {"id": "gsm8k-train-1", "source": "gsm8k", "level": None, "n": 4, "k": 3, "p_hat": 0.75,
-                   "n_truncated": 1, "n_truncated_correct": 0, "mean_tokens": 15.0, "shard": 2}
+                   "n_truncated": 1, "n_truncated_correct": 0, "n_grading_timeouts": 0, "n_grading_crashes": 0,
+                   "mean_tokens": 15.0, "shard": 2}
+    timed_out = data.pass_rate_record(ex, [0, 0, 1, 0], ["stop"] * 4, [5] * 4, 0, ["timeout", "crash", "ok", "ok"])
+    assert (timed_out["k"], timed_out["n_grading_timeouts"], timed_out["n_grading_crashes"]) == (1, 1, 1)
     data.append_jsonl(path, [rec])
     with open(path, "a", encoding="utf-8") as f:
         f.write('{"id": "cut-off-by-a-cra')  # simulated crash mid-write

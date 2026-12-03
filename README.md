@@ -80,7 +80,10 @@ MBPP (see below).
 
 Every stage writes its entry in `run_meta.json`: git commit, resolved config and overrides, platform/GPU,
 package versions, `PROMPT_VERSION` and grader identity. It also writes wall time and new tokens/s to
-`timing.json` (the kl stage reports scored tokens/s instead).
+`timing.json` (the kl stage reports scored tokens/s instead). The stages that grade (teacher, eval, filter)
+also record `grading_timeouts` in their summary: how many grading jobs were killed for running past
+`grading.timeout_s` or lost to a worker crash. Those samples score 0. The teacher and filter outputs also
+mark them per sample with `grade_status`.
 
 **Gates** (configs/base.yaml): the teacher pass rate minus the student pass rate must be >= 10 points; the
 token-mean forward KL D must be >= 0.01 nats; the share of total D that falls on answer tokens must be <= 0.5.
@@ -151,9 +154,16 @@ GSM8K test) finds **0** overlaps. It runs every time the pool is built and fails
 - Grading: `grading.grade` wraps eval-anything's `math_verify` scorer, the scorer `configs/evals.yaml` uses,
   so rewards, filtering and evals share one grader. The grader identity includes the eval-anything and
   math-verify versions. eval-anything is pinned to a commit in `pyproject.toml`; bump that commit on purpose.
-  Large batches are graded in `grading.num_workers` processes (default 8). Each worker imports eval-anything
-  and therefore torch (~0.3 GB each with CPU torch, more with CUDA/ROCm builds), so use
-  `grading.num_workers=4` on small machines.
+- Grading never runs in the main process. eval-anything runs math-verify with its timeouts disabled, and some
+  answers never come back: `\boxed{9^{9^{9^{9}}}}`, `\boxed{(x+1)^{100000}}`. sympy works on those huge
+  powers inside C code, which no in-process limit (SIGALRM included) can interrupt.
+  - Every grading job runs in a `grading.GradingPool` worker (pebble). Past `grading.timeout_s` (10 s,
+    counted from when the worker starts the job), the worker is killed and replaced, and the job scores 0.
+  - A worker crash or `MemoryError` also scores 0. Both are logged with the answer and the start of the
+    completion, and counted. Any other error stops the stage.
+  - Each stage keeps one pool alive across all its grading, because workers import eval-anything, and so
+    torch, when they start (~0.3 GB each with CPU torch, more with CUDA/ROCm builds). The default
+    `grading.num_workers` is 8; use 4 on small machines.
 
 ## Decisions
 
@@ -186,6 +196,17 @@ with `adapter_path=` without a second engine. Parameter names were checked in ev
 `samples_per_prompt`, `seed`, `top_p`, `lora_path`, `batch_size="all"`, `think`, `max_new_tokens`, `limit`.
 `quick_eval` defaults to `limit=50`, so `eval_checkpoint` always passes it explicitly (None = full set).
 Eval configs have no revision key, so the eval datasets are pinned through `pinned_eval_datasets` (see Data).
+
+Two other gaps in `quick_eval` are closed the same way:
+- **Scoring runs in the killable pool.** `quick_eval` would score math evals in the calling process with no
+  timeout. `pooled_math_verify` temporarily replaces eval-anything's `SCORERS["math_verify"]` with the
+  same scorer running in a `GradingPool` worker. A timeout returns `(0.0, {"status": "timeout", ...})`.
+  `eval_checkpoint` fails if any math eval was scored without it, and records timeouts per eval.
+- **Swallowed failures are surfaced.** `quick_eval` prints a generation exception and scores that chunk as
+  empty output, and only counts a scoring exception as `errored`. `eval_checkpoint` raises `EvalError`
+  naming the eval and its counts when any eval has `n == 0`, `generated_tokens == 0` or `errored > 0`.
+  With `batch_size="all"` each eval is a single chunk, so one generation failure always shows up as
+  zero tokens.
 
 **Code evals** (`--with_code_evals`, MBPP from `configs/evals_code.yaml`) execute model-generated code. They
 run only with `--sandbox docker` (probed first) or with bubblewrap that passes eval-anything's probe.

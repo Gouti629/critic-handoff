@@ -255,14 +255,18 @@ def pass_rate_record(
     finish_reasons: Sequence[str | None],
     num_tokens: Sequence[int],
     shard: int,
+    grade_statuses: Sequence[str] | None = None,
 ) -> dict:
     """One line of pass_rates.jsonl: p_hat = k/n over a prompt's n samples.
 
     Truncated samples (finish_reason "length") count like any other: one that boxed the right answer before
     being cut off is correct (README, "Decisions"). n_truncated_correct records how many of those there were.
+    grade_statuses ("ok" | "timeout" | "crash" per sample, from GradingPool) give n_grading_timeouts/crashes;
+    those samples scored 0.
     """
     n, k = len(rewards), int(sum(rewards))
     truncated = [fr == "length" for fr in finish_reasons]
+    statuses = list(grade_statuses) if grade_statuses is not None else ["ok"] * n
     return {
         "id": ex["id"],
         "source": ex["source"],
@@ -272,6 +276,8 @@ def pass_rate_record(
         "p_hat": k / n,
         "n_truncated": int(sum(truncated)),
         "n_truncated_correct": int(sum(bool(r) and t for r, t in zip(rewards, truncated))),
+        "n_grading_timeouts": statuses.count("timeout"),
+        "n_grading_crashes": statuses.count("crash"),
         "mean_tokens": float(sum(num_tokens) / len(num_tokens)),
         "shard": shard,
     }

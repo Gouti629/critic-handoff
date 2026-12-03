@@ -1,16 +1,104 @@
+"""evaluation.py against eval-anything's REAL quick_eval, with a fake vLLM engine and a recording grader (CPU)."""
+
 from __future__ import annotations
 
-import json
 import subprocess
+import sys
+import types
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
+
+from conftest import StubChatTokenizer, needs_math_verify
 
 eval_anything = pytest.importorskip("eval_anything")
 if not hasattr(eval_anything, "__version__"):
     pytest.skip("eval-anything >= 0.2.0 required", allow_module_level=True)
 
 from critic_handoff import evaluation, prompts  # noqa: E402
+from critic_handoff.data import last_boxed  # noqa: E402
+
+ROWS = {  # one example per eval set; the right answer is 2
+    "HuggingFaceH4/MATH-500": [{"problem": "What is 1+1?", "answer": "2", "level": 1}],
+    "openai/gsm8k": [{"question": "What is 1+1?", "answer": "One plus one.\n#### 2"}],
+}
+
+
+@pytest.fixture
+def hub_loads(monkeypatch):
+    """Record every datasets.load_dataset call eval-anything makes (no download)."""
+    from eval_anything.evals import generic
+
+    loads = []
+
+    def recorder(path, *args, **kwargs):
+        loads.append((path, args, kwargs))
+        return [dict(r) for r in ROWS.get(path, [])]
+
+    monkeypatch.setattr(generic, "load_dataset", recorder)
+    return SimpleNamespace(loads=loads, recorder=recorder, generic=generic)
+
+
+class FakeSamplingParams:
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+class FakeEngine:
+    """Just enough of vllm.LLM for eval-anything: sample j of every prompt answers \\boxed{j}; sample 0 is cut off."""
+
+    llm_engine = object()  # eval-anything detects the vLLM backend by this attribute
+
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+        self.calls = []
+
+    def get_tokenizer(self):
+        return StubChatTokenizer()
+
+    def generate(self, prompts_, sampling_params, **kwargs):
+        self.calls.append((prompts_, sampling_params))
+        if self.fail:
+            raise RuntimeError("CUDA error: device-side assert triggered")
+        def sample(j):
+            return SimpleNamespace(text=f"work \\boxed{{{j}}}", token_ids=[1, 2, 3],
+                                   finish_reason="length" if j == 0 else "stop")
+
+        return [SimpleNamespace(outputs=[sample(j) for j in range(sampling_params.n)]) for _ in prompts_]
+
+
+class FakeGrader:
+    """Stands in for GradingPool: records every scorer call quick_eval makes, compares the last box."""
+
+    def __init__(self, fail_on: str | None = None):
+        self.fail_on = fail_on
+        self.calls = []
+
+    def score(self, output, ground_truth, **kwargs):
+        self.calls.append((output, ground_truth, kwargs))
+        if self.fail_on and self.fail_on in output:
+            raise RuntimeError("scorer exploded")
+        gold = ground_truth.split(kwargs["delimiter"])[-1].strip() if kwargs.get("delimiter") else ground_truth
+        correct = last_boxed(output) == gold
+        return (1.0 if correct else 0.0), {"parsed": last_boxed(output), "status": "parsed",
+                                          "failure_type": "correct" if correct else "wrong_answer"}
+
+    def counts(self):
+        return {"graded": len(self.calls), "timeouts": 0, "crashes": 0}
+
+
+@pytest.fixture
+def fake_vllm(monkeypatch, hub_loads):
+    """eval-anything's real quick_eval runs on CPU: fake vllm module, no math-verify import check."""
+    from eval_anything.rewards import scorers
+
+    vllm = types.ModuleType("vllm")
+    vllm.SamplingParams = FakeSamplingParams
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    # quick_eval imports math-verify up front; scoring itself goes to the grader passed to eval_checkpoint.
+    monkeypatch.setattr(scorers, "_load_math_verify", lambda: None)
+    return hub_loads
 
 
 def test_load_eval_configs(cfg):
@@ -30,85 +118,102 @@ def test_check_eval_configs_rejects_drift():
         evaluation.check_eval_configs([{**good, "max_new_tokens": 512}])
 
 
-@pytest.fixture
-def hub_loads(monkeypatch):
-    """Record every datasets.load_dataset call eval-anything makes (no download)."""
-    from eval_anything.evals import generic
-
-    loads = []
-
-    def recorder(path, *args, **kwargs):
-        loads.append((path, args, kwargs))
-        return [{"problem": "What is 1+1?", "question": "What is 1+1?", "answer": "#### 2"}]
-
-    monkeypatch.setattr(generic, "load_dataset", recorder)
-    return SimpleNamespace(loads=loads, recorder=recorder, generic=generic)
+# ------------------------------------------------------------------------------- the real quick_eval
 
 
-def load_like_quick_eval(eval_configs):
-    """What quick_eval does first: GenericEval(...).load_data() for every eval (eval-anything's real code)."""
-    from eval_anything.evals.generic import GenericEval
+def test_quick_eval_scores_through_the_pool_with_config_settings(cfg, tmp_path, monkeypatch, fake_vllm):
+    from eval_anything.rewards import scorers
 
-    for c in eval_configs:
-        GenericEval(c).load_data()
-
-
-def test_eval_checkpoint_passes_config_settings_to_quick_eval(cfg, tmp_path, monkeypatch, hub_loads):
+    original_scorer = scorers.SCORERS["math_verify"]
     seen = {}
+    real_quick_eval = eval_anything.quick_eval
 
-    def fake_quick_eval(model, **kwargs):
+    def spy(model, **kwargs):
         seen.update(kwargs, model=model)
-        load_like_quick_eval(kwargs["eval_configs"])
-        examples = {"math500": [
-            {"example_id": "a", "score": 1.0, "samples": [{"truncated": False, "score": 1.0},
-                                                          {"truncated": True, "score": 1.0}]},
-            {"example_id": "b", "score": 0.0, "samples": [{"truncated": False, "score": 0.0},
-                                                          {"truncated": True, "score": 0.0}]},
-        ]}
-        results = {"math500": {"score": 0.5, "n": 2, "correct": 1, "incorrect": 1, "errored": 0, "metric": "mean@2",
-                               "samples_per_prompt": 2, "failure_types": {},
-                               "timing": {"generated_tokens": 100, "generation_seconds": 2.0,
-                                          "tokens_per_second": 50.0}}}
-        (tmp_path / "quick_eval_2026-12-01_00-00-00.json").write_text(
-            json.dumps({"results": results, "examples": examples}), encoding="utf-8")
-        return results
+        return real_quick_eval(model, **kwargs)
 
-    monkeypatch.setattr(eval_anything, "quick_eval", fake_quick_eval)
-    llm = object()
-    out = evaluation.eval_checkpoint(cfg, llm=llm, output_dir=tmp_path)
-    assert seen["model"] is llm
+    monkeypatch.setattr(eval_anything, "quick_eval", spy)
+    engine, grader = FakeEngine(), FakeGrader()
+    out = evaluation.eval_checkpoint(cfg, llm=engine, grader=grader, output_dir=tmp_path)
+
+    assert seen["model"] is engine
     assert seen["limit"] is None  # quick_eval defaults to 50, so it must be passed explicitly
     assert (seen["batch_size"], seen["max_new_tokens"], seen["temperature"], seen["top_p"], seen["seed"]) == \
         ("all", 1024, 1.0, 1.0, 0)
     assert seen["think"] is False and seen["samples_per_prompt"] == 4 and seen["lora_path"] is None
-    assert seen["output_dir"] == str(tmp_path)
-    assert out["results_path"].endswith("quick_eval_2026-12-01_00-00-00.json")
-    summary = out["summary"]["math500"]
-    assert summary["score"] == 0.5 and summary["truncation_rate"] == 0.5
-    assert summary["truncated_correct_rate"] == 0.25  # truncated but scored 1: kept as correct
-    assert summary["stderr"] == pytest.approx(0.5)
+    assert [sp.n for _, sp in engine.calls] == [4, 4]  # one generate call per eval, mean@4
 
-    # eval-anything's own loader received the pinned revisions, and the wrapper was removed afterwards
+    # quick_eval's math_verify scorer WAS the pool: every sample of both evals went through grader.score,
+    # with eval-anything's own arguments (the GSM8K delimiter included); the original scorer is restored.
+    assert len(grader.calls) == 8
+    assert sum(1 for *_, kw in grader.calls if kw.get("delimiter") == "####") == 4
+    assert scorers.SCORERS["math_verify"] is original_scorer
+    assert out["grading"]["by_eval"] == {"math500": {"scorer_calls": 4, "timeouts": 0, "crashes": 0},
+                                         "gsm8k": {"scorer_calls": 4, "timeouts": 0, "crashes": 0}}
+
+    for name in ("math500", "gsm8k"):  # sample 2 answers \boxed{2}: mean@4 = 0.25
+        assert out["results"][name]["score"] == 0.25 and out["results"][name]["metric"] == "mean@4"
+        assert out["summary"][name]["truncation_rate"] == 0.25
+        assert out["summary"][name]["truncated_correct_rate"] == 0.0  # the cut-off sample 0 is wrong here
+    assert out["results_path"] and out["results_path"].startswith(str(tmp_path))
+
     pins = {"HuggingFaceH4/MATH-500": cfg["data"]["math500"]["revision"],
             "openai/gsm8k": cfg["data"]["gsm8k"]["revision"]}
-    assert [(path, kwargs["revision"]) for path, _, kwargs in hub_loads.loads] == list(pins.items())
-    assert hub_loads.generic.load_dataset is hub_loads.recorder
+    assert [(path, kwargs["revision"]) for path, _, kwargs in fake_vllm.loads] == list(pins.items())
+    assert fake_vllm.generic.load_dataset is fake_vllm.recorder
     assert out["dataset_revisions"] == pins
 
     with pytest.raises(FileNotFoundError):
-        evaluation.eval_checkpoint(cfg, adapter_path=tmp_path / "missing", llm=llm)
+        evaluation.eval_checkpoint(cfg, adapter_path=tmp_path / "missing", llm=engine, grader=grader)
+
+
+def test_swallowed_generation_errors_fail_the_eval(cfg, fake_vllm):
+    """quick_eval prints a generation exception and scores the chunk as empty output; that must not pass."""
+    with pytest.raises(evaluation.EvalError, match=r"math500: n=1, generated_tokens=0, errored=0") as info:
+        evaluation.eval_checkpoint(cfg, llm=FakeEngine(fail=True), grader=FakeGrader())
+    assert "gsm8k: n=1, generated_tokens=0" in str(info.value)
+
+
+def test_swallowed_scoring_errors_fail_the_eval(cfg, fake_vllm):
+    """quick_eval counts a scorer exception as `errored` and moves on; that must not pass either."""
+    with pytest.raises(evaluation.EvalError, match=r"math500: n=1, generated_tokens=12, errored=1"):
+        evaluation.eval_checkpoint(cfg, llm=FakeEngine(), grader=FakeGrader(fail_on="\\boxed{3}"))
+
+
+def test_an_empty_eval_set_fails_the_eval(cfg, fake_vllm, monkeypatch):
+    monkeypatch.setitem(ROWS, "HuggingFaceH4/MATH-500", [])
+    with pytest.raises(evaluation.EvalError, match=r"math500: n=0, generated_tokens=0, errored=0"):
+        evaluation.eval_checkpoint(cfg, llm=FakeEngine(), grader=FakeGrader())
+
+
+def test_scoring_outside_the_pool_fails_the_eval(cfg, monkeypatch, fake_vllm):
+    """A quick_eval that loads the data but scores without the pooled scorer is caught per eval."""
+    from eval_anything.evals.generic import GenericEval
+
+    def scores_nothing(model, eval_configs, callback, **kwargs):
+        results = {}
+        for c in eval_configs:
+            n = len(GenericEval(c).load_data())
+            callback({"eval": c["name"], "done": n, "total": n, "score_so_far": 0.0})
+            results[c["name"]] = {"n": n, "errored": 0, "score": 0.0, "timing": {"generated_tokens": 5}}
+        return results
+
+    monkeypatch.setattr(eval_anything, "quick_eval", scores_nothing)
+    with pytest.raises(evaluation.EvalError, match="math500: eval-anything never called the pooled math_verify"):
+        evaluation.eval_checkpoint(cfg, llm=FakeEngine(), grader=FakeGrader())
 
 
 def test_eval_checkpoint_fails_if_eval_anything_bypasses_the_pin(cfg, monkeypatch, hub_loads):
     monkeypatch.setattr(eval_anything, "quick_eval", lambda model, **kwargs: {})  # never loads through the wrapper
-    with pytest.raises(RuntimeError, match="without the pinned revision"):
-        evaluation.eval_checkpoint(cfg, llm=object())
+    with pytest.raises(evaluation.EvalError, match="without the pinned revision"):
+        evaluation.eval_checkpoint(cfg, llm=object(), grader=FakeGrader())
 
 
-def test_unpinned_eval_dataset_is_rejected_before_the_engine_starts(cfg, monkeypatch):
-    from critic_handoff import rollout
+def test_unpinned_eval_dataset_is_rejected_before_anything_starts(cfg, monkeypatch):
+    from critic_handoff import grading, rollout
 
     monkeypatch.setattr(rollout, "make_llm", lambda *a, **k: pytest.fail("engine must not start"))
+    monkeypatch.setattr(grading, "GradingPool", lambda *a, **k: pytest.fail("grading pool must not start"))
     configs = [{"name": "x", "dataset": "someone/unpinned", "question_field": "q", "answer_field": "a"}]
     with pytest.raises(ValueError, match="without a pinned revision"):
         evaluation.eval_checkpoint(cfg, eval_configs=configs)
@@ -122,9 +227,34 @@ def test_pin_wrapper_refuses_a_conflicting_revision(hub_loads):
         generic.load_dataset("not/pinned", split="test")  # passes through untouched, not counted
         with pytest.raises(ValueError, match="conflicts"):
             generic.load_dataset("openai/gsm8k", "main", split="test", revision="main")
-    assert calls == {"openai/gsm8k": 1}
+    assert calls == Counter({"openai/gsm8k": 1})
     assert hub_loads.loads[0][2]["revision"] == "a" * 40
     assert "revision" not in hub_loads.loads[1][2]
+
+
+@needs_math_verify
+def test_real_pool_turns_a_hanging_answer_into_a_counted_timeout(cfg, tmp_path, fake_vllm):
+    """End to end with real math-verify in killable workers: the eval finishes, the hanging sample scores 0."""
+    from critic_handoff.grading import GradingPool
+
+    class HangingEngine(FakeEngine):
+        def generate(self, prompts_, sampling_params, **kwargs):
+            out = super().generate(prompts_, sampling_params, **kwargs)
+            out[0].outputs[1].text = "\\boxed{9^{9^{9^{9}}}}"
+            return out
+
+    cfg["grading"].update(num_workers=2, timeout_s=3)
+    with GradingPool(cfg) as pool:
+        out = evaluation.eval_checkpoint(cfg, llm=HangingEngine(), grader=pool, output_dir=tmp_path)
+    assert out["grading"]["timeouts"] == 2  # sample 1 of the one MATH-500 and the one GSM8K example
+    assert out["results"]["math500"]["score"] == 0.25  # only sample 2 is right; the hanging one scored 0
+    import json
+
+    samples = json.loads(open(out["results_path"], encoding="utf-8").read())["examples"]["math500"][0]["samples"]
+    assert samples[1]["failure_type"] == "timeout" and samples[1]["score"] == 0.0
+
+
+# ------------------------------------------------------------------------------- code-eval sandboxing
 
 
 @pytest.fixture

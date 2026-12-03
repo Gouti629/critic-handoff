@@ -61,8 +61,37 @@ class FakeEngine:
         return outputs
 
 
-def fake_grade_many(completions, answers, num_workers=0, timeout_s=None, chunksize=64):
-    return [int(data.last_boxed(c) == str(a)) for c, a in zip(completions, answers)]
+class FakeGradingPool:
+    """Stands in for grading.GradingPool: compares the last box; texts in ``hang_texts`` 'time out' (score 0)."""
+
+    hang_texts: set = set()
+    instances: list = []
+
+    def __init__(self, cfg=None, **kwargs):
+        self.grade_calls = 0
+        self._counts = {"graded": 0, "timeouts": 0, "crashes": 0}
+        FakeGradingPool.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+    def grade_many(self, completions, answers, detail=False):
+        self.grade_calls += 1
+        out = []
+        for completion, answer in zip(completions, answers):
+            self._counts["graded"] += 1
+            if completion in self.hang_texts:
+                self._counts["timeouts"] += 1
+                out.append((0, "timeout"))
+            else:
+                out.append((int(data.last_boxed(completion) == str(answer)), "ok"))
+        return out if detail else [score for score, _ in out]
+
+    def counts(self):
+        return dict(self._counts)
 
 
 def make_pool(n=7, long_solution_for=None):
@@ -82,8 +111,9 @@ def env(cfg, tmp_path, monkeypatch):
     vllm = types.ModuleType("vllm")
     vllm.SamplingParams = FakeSamplingParams
     monkeypatch.setitem(sys.modules, "vllm", vllm)
-    monkeypatch.setattr(grading, "grade_many", fake_grade_many)
-    cfg["grading"]["num_workers"] = 0
+    monkeypatch.setattr(grading, "GradingPool", FakeGradingPool)
+    monkeypatch.setattr(FakeGradingPool, "hang_texts", set())
+    monkeypatch.setattr(FakeGradingPool, "instances", [])
     cfg["teacher_check"]["num_prompts"] = 5
     cfg["filter"]["shard_size"] = 3
     pool = make_pool()
@@ -134,6 +164,10 @@ def test_teacher_stage(env):
     student_seeds = [sp.seed for sp in engine.calls[0]]
     assert student_seeds == [derive_seed(0, "teacher_check", "student", r["prompt_id"]) for r in rows]
     assert timing["new_tokens"] == sum(sum(r["student_num_tokens"]) + sum(r["teacher_num_tokens"]) for r in rows)
+    # one grading pool graded both the student and the teacher samples; its counts land in the summary
+    assert len(FakeGradingPool.instances) == 1 and FakeGradingPool.instances[0].grade_calls == 2
+    assert summary["grading_timeouts"] == {"graded": 5 * 8 * 2, "timeouts": 0, "crashes": 0}
+    assert row["student_grade_status"] == ["ok"] * 8 and row["teacher_grade_status"] == ["ok"] * 8
 
 
 def test_summarize_teacher_gate():
@@ -245,9 +279,12 @@ def test_filter_shards_resume_after_crash_and_reconcile(env):
     assert len(data.read_pass_rates(run_dir / phase0.PASS_RATES)) == 3
 
     engine = use_engine(env, FakeEngine())
+    FakeGradingPool.instances.clear()
     timing = phase0.stage_filter(env.ctx)
     assert timing["prompts_done_before"] == 3 and timing["prompts_sampled"] == 4
     assert sum(len(c) for c in engine.calls) == 4
+    # one long-lived grading pool served every shard of the run
+    assert len(FakeGradingPool.instances) == 1 and FakeGradingPool.instances[0].grade_calls == 2
     shards = sorted(p.name for p in (run_dir / phase0.ROLLOUT_DIR).iterdir())
     assert shards == ["shard_000.parquet", "shard_001.parquet", "shard_002.parquet"]
     records = data.read_pass_rates(run_dir / phase0.PASS_RATES)
@@ -259,8 +296,8 @@ def test_filter_shards_resume_after_crash_and_reconcile(env):
         assert rec["k"] == i % 9 and rec["n_truncated"] == 1 and rec["n_truncated_correct"] == int(i % 9 >= 1)
     rollouts = pq.read_table(run_dir / phase0.ROLLOUT_DIR / "shard_001.parquet").to_pylist()
     assert set(rollouts[0]) == {"prompt_id", "sample_idx", "completion_token_ids", "text", "reward",
-                                "finish_reason", "num_tokens"}
-    assert len(rollouts) == 3 * 8
+                                "finish_reason", "num_tokens", "grade_status"}
+    assert len(rollouts) == 3 * 8 and {r["grade_status"] for r in rollouts} == {"ok"}
 
     summary = json.loads((run_dir / phase0.SUMMARY_FILTER).read_text(encoding="utf-8"))
     assert summary["n_prompts"] == 7
@@ -270,6 +307,7 @@ def test_filter_shards_resume_after_crash_and_reconcile(env):
     assert summary["recommended_layout"]["layout"] == "32x4"
     assert summary["truncation_rate"] == pytest.approx(1 / 8)
     assert summary["truncated_correct_rate"] == pytest.approx(6 / 56)  # Q1..Q6: one truncated-but-correct each
+    assert summary["grading_timeouts"] == {"graded": 56, "timeouts": 0, "crashes": 0}
 
     # crash between the parquet write and the pass_rates append: the records are rebuilt from the shard
     lines = (run_dir / phase0.PASS_RATES).read_text(encoding="utf-8").splitlines()
@@ -277,6 +315,30 @@ def test_filter_shards_resume_after_crash_and_reconcile(env):
     engine = use_engine(env, FakeEngine())
     timing = phase0.stage_filter(env.ctx)
     assert timing["recovered_from_shards"] == 1 and engine.calls == []
+    assert data.read_pass_rates(run_dir / phase0.PASS_RATES) == records
+
+
+def test_grading_timeouts_flow_into_records_shards_and_summary(env):
+    """Samples whose grading timed out score 0 and are counted per prompt, per sample and in the summary,
+    including when pass rates are rebuilt from a shard after a crash."""
+    run_dir = env.ctx.run_dir
+    FakeGradingPool.hang_texts = {"work \\boxed{-1}"}  # every wrong answer 'hangs' (so k is unchanged)
+    use_engine(env, FakeEngine())
+    phase0.stage_filter(env.ctx)
+    records = data.read_pass_rates(run_dir / phase0.PASS_RATES)
+    for ex in env.pool:
+        i = int(ex["answer"])
+        assert records[ex["id"]]["k"] == i % 9
+        assert records[ex["id"]]["n_grading_timeouts"] == 8 - i % 9
+    statuses = [r["grade_status"] for p in sorted((run_dir / phase0.ROLLOUT_DIR).iterdir())
+                for r in pq.read_table(p).to_pylist()]
+    assert statuses.count("timeout") == sum(8 - i for i in range(7)) == 35
+    summary = json.loads((run_dir / phase0.SUMMARY_FILTER).read_text(encoding="utf-8"))
+    assert summary["grading_timeouts"] == {"graded": 56, "timeouts": 35, "crashes": 0}
+
+    lines = (run_dir / phase0.PASS_RATES).read_text(encoding="utf-8").splitlines()
+    (run_dir / phase0.PASS_RATES).write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+    phase0.stage_filter(env.ctx)  # reconcile rebuilds the last record, timeouts included
     assert data.read_pass_rates(run_dir / phase0.PASS_RATES) == records
 
 
@@ -297,9 +359,12 @@ def test_eval_stage_writes_summary(env):
     calls = []
     results_file = env.ctx.run_dir / phase0.EVAL_DIR / "quick_eval_x.json"
 
+    grading_info = {"scorer_calls": 2000, "timeouts": 1, "crashes": 0,
+                    "by_eval": {"math500": {"scorer_calls": 2000, "timeouts": 1, "crashes": 0}}}
+
     def fake_eval_checkpoint(cfg, adapter_path=None, **kwargs):
         calls.append(("eval", adapter_path, kwargs))
-        return {"results": {}, "results_path": str(results_file), "wall_seconds": 3.0,
+        return {"results": {}, "results_path": str(results_file), "wall_seconds": 3.0, "grading": grading_info,
                 "summary": {"math500": {"metric": "mean@4", "score": 0.6, "n": 500, "generated_tokens": 1000,
                                         "generation_seconds": 4.0}}}
 
@@ -313,6 +378,7 @@ def test_eval_stage_writes_summary(env):
     summary = json.loads((env.ctx.run_dir / phase0.SUMMARY_EVAL).read_text(encoding="utf-8"))
     assert summary["step"] == 0 and summary["adapter"] is None and summary["code_sandbox"] == "bwrap"
     assert summary["model_revision"] == env.ctx.cfg["model"]["revision"]
+    assert summary["grading_timeouts"] == grading_info
     assert summary["results_file"].replace("\\", "/") == "eval_step0/quick_eval_x.json"
     assert timing["new_tokens_per_s"] == 250.0
 

@@ -16,10 +16,15 @@ eval-anything 0.2 API, read from its source (runner.py), not assumed:
   - with output_dir set it writes quick_eval_<timestamp>.json holding results and every sample's text.
   - eval configs have no revision key: GenericEval.load_data calls datasets.load_dataset without one, which
     reads the Hub's default branch. pinned_eval_datasets() closes that gap (see its docstring).
+  - it scores math_verify evals in the calling process with no timeout, which can hang forever on answers such
+    as \\boxed{9^{9^{9^{9}}}}. pooled_math_verify() sends that scorer to a killable GradingPool instead.
+  - it swallows failures: a generation exception is printed and the chunk scored as empty output, and a scoring
+    exception only increments `errored`. eval_checkpoint() turns both into errors (eval_failures()).
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -33,7 +38,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from critic_handoff import prompts, rollout
+from critic_handoff import grading, prompts, rollout
 from critic_handoff.config import dataset_revisions, resolve_path
 
 logger = logging.getLogger(__name__)
@@ -46,6 +51,10 @@ _DOCKER_IMAGE = "python:3.11-slim"  # the image eval-anything's docker sandbox r
 
 class SandboxError(RuntimeError):
     """No usable sandbox for model-generated code."""
+
+
+class EvalError(RuntimeError):
+    """eval-anything finished, but its results cannot be trusted (failures it swallowed, or a bypassed pin)."""
 
 
 def _require_eval_anything() -> None:
@@ -115,6 +124,75 @@ def pinned_eval_datasets(revisions: Mapping[str, str]) -> Iterator[Counter]:
         yield calls
     finally:
         generic.load_dataset = original
+
+
+@contextmanager
+def pooled_math_verify(pool) -> Iterator[Counter]:
+    """While active, eval-anything's math_verify scorer runs in ``pool``'s killable worker processes.
+
+    ``pool`` is a grading.GradingPool (anything with ``score(output, ground_truth, **kwargs)``). GenericEval copies
+    ``SCORERS[scorer_name]`` when it is constructed, and quick_eval constructs its GenericEval objects inside, so
+    this must be entered before quick_eval. Restores the original scorer on exit. Yields a Counter of calls.
+    """
+    from eval_anything.rewards import scorers
+
+    original = scorers.SCORERS["math_verify"]
+    calls: Counter = Counter()
+
+    def math_verify_in_pool(output, ground_truth, **kwargs):
+        calls["calls"] += 1
+        return pool.score(output, ground_truth, **kwargs)
+
+    scorers.SCORERS["math_verify"] = math_verify_in_pool
+    try:
+        yield calls
+    finally:
+        scorers.SCORERS["math_verify"] = original
+
+
+class _PerEvalGrading:
+    """quick_eval callback: attributes pooled scorer calls, timeouts and crashes to the eval just scored.
+
+    quick_eval calls it after scoring each chunk with {"eval": name, ...} (one chunk per eval with batch_size
+    "all"), so the deltas since the previous call belong to that eval.
+    """
+
+    def __init__(self, pool, calls: Counter):
+        self.pool, self.calls = pool, calls
+        self.by_eval: dict[str, dict[str, int]] = {}
+        self._last = self._snapshot()
+
+    def _snapshot(self) -> dict[str, int]:
+        counts = self.pool.counts()
+        return {"scorer_calls": self.calls["calls"], "timeouts": counts["timeouts"], "crashes": counts["crashes"]}
+
+    def __call__(self, info: Mapping) -> None:
+        now = self._snapshot()
+        entry = self.by_eval.setdefault(info["eval"], {"scorer_calls": 0, "timeouts": 0, "crashes": 0})
+        for key in entry:
+            entry[key] += now[key] - self._last[key]
+        self._last = now
+
+    def totals(self) -> dict[str, int]:
+        return {key: sum(e[key] for e in self.by_eval.values()) for key in ("scorer_calls", "timeouts", "crashes")}
+
+
+def eval_failures(results: Mapping, configs: Sequence[Mapping]) -> list[str]:
+    """Failures eval-anything reported but did not raise, one line per eval: no examples, no generated tokens
+    (a generation exception: quick_eval prints it and scores the chunk as empty output), or scoring errors."""
+    problems = []
+    for c in configs:
+        name = c["name"]
+        result = results.get(name)
+        if result is None:
+            problems.append(f"{name}: eval-anything returned no result")
+            continue
+        n = result.get("n", 0)
+        tokens = (result.get("timing") or {}).get("generated_tokens", 0)
+        errored = result.get("errored", 0)
+        if n == 0 or not tokens or errored:
+            problems.append(f"{name}: n={n}, generated_tokens={tokens}, errored={errored}")
+    return problems
 
 
 def ensure_code_sandbox(mode: str | None) -> str:
@@ -198,12 +276,16 @@ def eval_checkpoint(
     eval_configs: Sequence[Mapping] | None = None,
     output_dir: str | os.PathLike | None = None,
     limit: int | None = None,
+    grader=None,
 ) -> dict:
     """Evaluate the base model (adapter_path=None) or a LoRA checkpoint with eval-anything.
 
     Sampling comes from cfg: temperature, top_p, seed, max_new_tokens, samples_per_prompt (mean@k),
-    batch_size and thinking OFF. Eval datasets load at their pinned revisions (pinned_eval_datasets).
-    Returns {"results", "results_path", "summary", "wall_seconds", "dataset_revisions"}.
+    batch_size and thinking OFF. Eval datasets load at their pinned revisions (pinned_eval_datasets), and
+    math_verify scoring runs in a killable GradingPool (``grader``, or one started here for the call).
+    Raises EvalError if eval-anything reported failures it did not raise, if a math_verify eval was scored
+    without the pool, or if an eval dataset was loaded without its pin.
+    Returns {"results", "results_path", "summary", "wall_seconds", "dataset_revisions", "grading"}.
     """
     import eval_anything
 
@@ -213,8 +295,6 @@ def eval_checkpoint(
     check_eval_revisions(cfg, configs)
     if adapter_path is not None and not os.path.isdir(adapter_path):
         raise FileNotFoundError(f"LoRA adapter directory not found: {adapter_path}")
-    if llm is None:
-        llm = rollout.make_llm(cfg, enable_lora=adapter_path is not None)
 
     out_dir = Path(output_dir) if output_dir is not None else None
     before: set[Path] = set()
@@ -224,27 +304,41 @@ def eval_checkpoint(
 
     revisions = dataset_revisions(cfg)
     sampling = cfg["sampling"]
-    start = time.perf_counter()
-    with pinned_eval_datasets(revisions) as calls:
-        results = eval_anything.quick_eval(
-            llm,
-            eval_configs=configs,
-            limit=limit,
-            batch_size=cfg["eval"]["batch_size"],
-            max_new_tokens=sampling["max_new_tokens"],
-            temperature=sampling["temperature"],
-            top_p=sampling["top_p"],
-            seed=sampling["seed"],
-            think=bool(cfg["model"]["enable_thinking"]),
-            samples_per_prompt=cfg["eval"]["samples_per_prompt"],
-            output_dir=str(out_dir) if out_dir is not None else None,
-            lora_path=str(adapter_path) if adapter_path is not None else None,
-        )
-    wall = time.perf_counter() - start
-    bypassed = sorted({c["dataset"] for c in configs} - set(calls))
+    with contextlib.ExitStack() as stack:
+        # Grading workers start first, so their slow start-up (eval-anything imports torch) overlaps engine load.
+        pool = grader if grader is not None else stack.enter_context(grading.GradingPool(cfg))
+        if llm is None:
+            llm = rollout.make_llm(cfg, enable_lora=adapter_path is not None)
+        start = time.perf_counter()
+        with pinned_eval_datasets(revisions) as dataset_calls, pooled_math_verify(pool) as scorer_calls:
+            per_eval = _PerEvalGrading(pool, scorer_calls)
+            results = eval_anything.quick_eval(
+                llm,
+                eval_configs=configs,
+                limit=limit,
+                batch_size=cfg["eval"]["batch_size"],
+                max_new_tokens=sampling["max_new_tokens"],
+                temperature=sampling["temperature"],
+                top_p=sampling["top_p"],
+                seed=sampling["seed"],
+                think=bool(cfg["model"]["enable_thinking"]),
+                samples_per_prompt=cfg["eval"]["samples_per_prompt"],
+                output_dir=str(out_dir) if out_dir is not None else None,
+                lora_path=str(adapter_path) if adapter_path is not None else None,
+                callback=per_eval,
+            )
+        wall = time.perf_counter() - start
+
+    problems = eval_failures(results, configs)
+    for c in configs:
+        if c.get("scorer") == "math_verify" and not per_eval.by_eval.get(c["name"], {}).get("scorer_calls"):
+            problems.append(f"{c['name']}: eval-anything never called the pooled math_verify scorer "
+                            "(its scores did not come from the killable grading pool)")
+    bypassed = sorted({c["dataset"] for c in configs} - set(dataset_calls))
     if bypassed:
-        raise RuntimeError(f"eval-anything loaded {bypassed} without the pinned revision (did its data loading "
-                           "change?); the eval results cannot be trusted to use the pinned datasets")
+        problems.append(f"eval-anything loaded {bypassed} without the pinned revision (did its data loading change?)")
+    if problems:
+        raise EvalError("eval results cannot be trusted:\n  - " + "\n  - ".join(problems))
 
     results_path, examples = None, None
     if out_dir is not None:
@@ -258,4 +352,5 @@ def eval_checkpoint(
         "summary": summarize_eval(results, examples),
         "wall_seconds": wall,
         "dataset_revisions": {c["dataset"]: revisions[c["dataset"]] for c in configs},
+        "grading": {**per_eval.totals(), "by_eval": per_eval.by_eval},
     }

@@ -12,7 +12,7 @@ and in the private Hugging Face dataset repo (`scripts/hub_sync.py`).
 | `phase0/summary_kl.json` | Step 0a: per-token forward KL(teacher \|\| student) statistics and gates |
 | `phase0/summary_eval_step0.json` | Step-0 baseline: MATH-500 and GSM8K test, mean@4 |
 | `phase0/summary_filter.json` | Step 0b: p_hat histogram, kept counts by source, truncation, recommended layout |
-| `phase0/pass_rates.jsonl` | Step 0b: per-prompt `{id, source, level, n, k, p_hat, n_truncated, n_truncated_correct, mean_tokens, shard}` (truncated samples are graded like any other; see the README's "Decisions") |
+| `phase0/pass_rates.jsonl` | Step 0b: per-prompt `{id, source, level, n, k, p_hat, n_truncated, n_truncated_correct, n_grading_timeouts, n_grading_crashes, mean_tokens, shard}`. Truncated samples are graded like any other (see the README's "Decisions"). Grading timeouts and crashes scored 0 |
 | `phase0/timing.json` | Wall time and new tokens/s per stage |
 | `phase0/run_meta.json` | Per stage: git commit, resolved config, platform, package versions, PROMPT_VERSION, grader |
 

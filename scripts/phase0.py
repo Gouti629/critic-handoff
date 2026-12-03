@@ -91,18 +91,20 @@ def _gate(value: float | None, threshold: float, op: str) -> dict:
     return {"value": value, "threshold": threshold, "op": op, "passed": bool(passed)}
 
 
-def grade_nested(outputs: Sequence[Sequence[Mapping]], examples: Sequence[Mapping], cfg: Mapping) -> list[list[int]]:
-    """Grade every sample of every prompt; returns rewards shaped like ``outputs``."""
+def grade_nested(
+    pool, outputs: Sequence[Sequence[Mapping]], examples: Sequence[Mapping]
+) -> tuple[list[list[int]], list[list[str]]]:
+    """Grade every sample of every prompt in the GradingPool; (rewards, statuses) shaped like ``outputs``."""
     texts = [s["text"] for samples in outputs for s in samples]
     answers = [ex["answer"] for ex, samples in zip(examples, outputs) for _ in samples]
-    flat = grading.grade_many(
-        texts, answers, num_workers=cfg["grading"]["num_workers"], timeout_s=cfg["grading"]["timeout_s"]
-    )
-    nested, i = [], 0
+    flat = pool.grade_many(texts, answers, detail=True)
+    rewards, statuses, i = [], [], 0
     for samples in outputs:
-        nested.append(flat[i : i + len(samples)])
+        chunk = flat[i : i + len(samples)]
+        rewards.append([score for score, _ in chunk])
+        statuses.append([status for _, status in chunk])
         i += len(samples)
-    return nested
+    return rewards, statuses
 
 
 def prompt_fits(prompt_len: int, cfg: Mapping) -> bool:
@@ -164,13 +166,14 @@ def _teacher_schema():
         ("student_rewards", pa.list_(pa.int8())), ("teacher_rewards", pa.list_(pa.int8())),
         ("student_num_tokens", ints), ("teacher_num_tokens", ints),
         ("student_finish_reasons", strs), ("teacher_finish_reasons", strs),
+        ("student_grade_status", strs), ("teacher_grade_status", strs),
         ("student_texts", strs), ("teacher_texts", strs),
         ("student_prompt_ids", ints), ("teacher_prompt_ids", ints),
         ("rollout_token_ids", ints), ("rollout_reward", pa.int8()), ("rollout_finish_reason", pa.string()),
     ])
 
 
-def teacher_row(ex, s_prompt, t_prompt, s_samples, t_samples, s_rewards, t_rewards) -> dict:
+def teacher_row(ex, s_prompt, t_prompt, s_samples, t_samples, s_rewards, t_rewards, s_status, t_status) -> dict:
     def trunc(samples):
         return sum(s["finish_reason"] == "length" for s in samples) / len(samples)
 
@@ -189,6 +192,8 @@ def teacher_row(ex, s_prompt, t_prompt, s_samples, t_samples, s_rewards, t_rewar
         "teacher_num_tokens": [len(s["token_ids"]) for s in t_samples],
         "student_finish_reasons": [s["finish_reason"] for s in s_samples],
         "teacher_finish_reasons": [s["finish_reason"] for s in t_samples],
+        "student_grade_status": list(s_status),  # "ok" | "timeout" | "crash" (the latter two scored 0)
+        "teacher_grade_status": list(t_status),
         "student_texts": [s["text"] for s in s_samples],
         "teacher_texts": [s["text"] for s in t_samples],
         "student_prompt_ids": list(s_prompt), "teacher_prompt_ids": list(t_prompt),
@@ -247,39 +252,44 @@ def stage_teacher(ctx: Ctx) -> dict:
     pool, pool_stats = data.load_train_pool(cfg)
     n_prompts = min(tc["num_prompts"], len(pool), ctx.limit or len(pool))
 
-    llm = rollout.make_llm(cfg)
-    tok = llm.get_tokenizer()
-    # Seeded order over the pool; take prompts whose teacher prompt leaves a full max_new_tokens budget,
-    # so student and teacher are compared at the same generation length.
-    candidates = list(pool)
-    random.Random(derive_seed(seed, "teacher_check", "prompts")).shuffle(candidates)
-    examples, s_ids, t_ids, skipped_long = [], [], [], []
-    for ex in candidates:
-        if len(examples) == n_prompts:
-            break
-        t = prompts.encode(prompts.teacher_messages(ex["question"], ex["solution"]), tok)
-        if not prompt_fits(len(t), cfg):
-            skipped_long.append(ex["id"])
-            continue
-        examples.append(ex)
-        t_ids.append(t)
-        s_ids.append(prompts.encode(prompts.student_messages(ex["question"]), tok))
-    if skipped_long:
-        logger.warning("skipped %d prompts whose teacher prompt is too long: %s", len(skipped_long), skipped_long)
-    if not examples:
-        raise SystemExit("teacher check: no prompt leaves room for max_new_tokens within max_model_len")
-    prompts.check_thinking_off(tok.decode(s_ids[0]))
-    prompts.check_thinking_off(tok.decode(t_ids[0]))
+    # The grading workers start first; their start-up overlaps engine loading. One pool for both gradings.
+    with grading.GradingPool(cfg) as grader:
+        llm = rollout.make_llm(cfg)
+        tok = llm.get_tokenizer()
+        # Seeded order over the pool; take prompts whose teacher prompt leaves a full max_new_tokens budget,
+        # so student and teacher are compared at the same generation length.
+        candidates = list(pool)
+        random.Random(derive_seed(seed, "teacher_check", "prompts")).shuffle(candidates)
+        examples, s_ids, t_ids, skipped_long = [], [], [], []
+        for ex in candidates:
+            if len(examples) == n_prompts:
+                break
+            t = prompts.encode(prompts.teacher_messages(ex["question"], ex["solution"]), tok)
+            if not prompt_fits(len(t), cfg):
+                skipped_long.append(ex["id"])
+                continue
+            examples.append(ex)
+            t_ids.append(t)
+            s_ids.append(prompts.encode(prompts.student_messages(ex["question"]), tok))
+        if skipped_long:
+            logger.warning("skipped %d prompts whose teacher prompt is too long: %s", len(skipped_long),
+                           skipped_long)
+        if not examples:
+            raise SystemExit("teacher check: no prompt leaves room for max_new_tokens within max_model_len")
+        prompts.check_thinking_off(tok.decode(s_ids[0]))
+        prompts.check_thinking_off(tok.decode(t_ids[0]))
 
-    k = tc["samples_per_prompt"]
-    s_out = rollout.sample(llm, s_ids, cfg, n=k,
-                           seed=[derive_seed(seed, "teacher_check", "student", ex["id"]) for ex in examples])
-    t_out = rollout.sample(llm, t_ids, cfg, n=k,
-                           seed=[derive_seed(seed, "teacher_check", "teacher", ex["id"]) for ex in examples])
-    s_rewards = grade_nested(s_out, examples, cfg)
-    t_rewards = grade_nested(t_out, examples, cfg)
+        k = tc["samples_per_prompt"]
+        s_out = rollout.sample(llm, s_ids, cfg, n=k,
+                               seed=[derive_seed(seed, "teacher_check", "student", ex["id"]) for ex in examples])
+        t_out = rollout.sample(llm, t_ids, cfg, n=k,
+                               seed=[derive_seed(seed, "teacher_check", "teacher", ex["id"]) for ex in examples])
+        s_rewards, s_status = grade_nested(grader, s_out, examples)
+        t_rewards, t_status = grade_nested(grader, t_out, examples)
+        grading_counts = grader.counts()
 
-    rows = [teacher_row(*args) for args in zip(examples, s_ids, t_ids, s_out, t_out, s_rewards, t_rewards)]
+    rows = [teacher_row(*args) for args in zip(examples, s_ids, t_ids, s_out, t_out, s_rewards, t_rewards,
+                                                s_status, t_status)]
     write_parquet_atomic(pa.Table.from_pylist(rows, schema=_teacher_schema()), ctx.run_dir / TEACHER_CHECK)
 
     summary = summarize_teacher(rows, cfg["gates"])
@@ -288,6 +298,7 @@ def stage_teacher(ctx: Ctx) -> dict:
         "skipped_long_teacher_prompts": skipped_long,
         "train_pool": pool_stats,
         "generation": {"student": s_out.stats, "teacher": t_out.stats},
+        "grading_timeouts": grading_counts,  # {"graded", "timeouts", "crashes"}; those samples scored 0
     })
     runmeta.atomic_write_json(ctx.run_dir / SUMMARY_TEACHER, summary)
     for name, s in summary["by_source"].items():
@@ -295,6 +306,7 @@ def stage_teacher(ctx: Ctx) -> dict:
             logger.info("teacher check [%s] n=%d student %.1f%% teacher %.1f%% gap %+.1f pts "
                         "(trunc %.1f%% / %.1f%%)", name, s["n_prompts"], 100 * s["student_pass"],
                         100 * s["teacher_pass"], s["gap_points"], 100 * s["student_trunc"], 100 * s["teacher_trunc"])
+    logger.info("grading: %(graded)d graded, %(timeouts)d timeouts, %(crashes)d crashes", grading_counts)
     logger.info("pass-gap gate: %s", "PASS" if summary["passed"] else "FAIL")
 
     new_tokens = s_out.stats["new_tokens"] + t_out.stats["new_tokens"]
@@ -490,6 +502,8 @@ def stage_eval(ctx: Ctx) -> dict:
         "wall_seconds": round(out["wall_seconds"], 1),
         "model_revision": cfg["model"]["revision"],
         "dataset_revisions": out.get("dataset_revisions"),
+        # math_verify scoring in the killable pool: {"scorer_calls", "timeouts", "crashes", "by_eval": {...}}
+        "grading_timeouts": out.get("grading"),
         "evals": out["summary"],
     }
     runmeta.atomic_write_json(ctx.run_dir / SUMMARY_EVAL, summary)
@@ -497,6 +511,7 @@ def stage_eval(ctx: Ctx) -> dict:
         logger.info("eval %s: %s = %.4f (n=%s, stderr %s, truncation %s, truncated but correct %s)", name,
                     e["metric"], e["score"], e["n"], e.get("stderr"), e.get("truncation_rate"),
                     e.get("truncated_correct_rate"))
+    logger.info("eval grading: %s", out.get("grading"))
     tokens = sum(e.get("generated_tokens") or 0 for e in out["summary"].values())
     seconds = sum(e.get("generation_seconds") or 0.0 for e in out["summary"].values())
     return {"new_tokens": tokens, "generation_seconds": round(seconds, 1),
@@ -513,6 +528,7 @@ def _rollout_schema():
         ("prompt_id", pa.string()), ("sample_idx", pa.int32()),
         ("completion_token_ids", pa.list_(pa.int32())), ("text", pa.string()),
         ("reward", pa.int8()), ("finish_reason", pa.string()), ("num_tokens", pa.int32()),
+        ("grade_status", pa.string()),  # "ok" | "timeout" | "crash" (the latter two scored 0)
     ])
 
 
@@ -532,7 +548,7 @@ def reconcile_pass_rates(pass_path: Path, rollout_dir: Path, by_id: Mapping[str,
         match = _SHARD_RE.fullmatch(path.name)
         if not match:
             continue
-        cols = ["prompt_id", "sample_idx", "reward", "finish_reason", "num_tokens"]
+        cols = ["prompt_id", "sample_idx", "reward", "finish_reason", "num_tokens", "grade_status"]
         groups: dict[str, list[dict]] = {}
         for row in pq.read_table(path, columns=cols).to_pylist():
             groups.setdefault(row["prompt_id"], []).append(row)
@@ -542,7 +558,7 @@ def reconcile_pass_rates(pass_path: Path, rollout_dir: Path, by_id: Mapping[str,
             rows.sort(key=lambda r: r["sample_idx"])
             record = data.pass_rate_record(by_id[pid], [r["reward"] for r in rows],
                                            [r["finish_reason"] for r in rows], [r["num_tokens"] for r in rows],
-                                           int(match.group(1)))
+                                           int(match.group(1)), [r["grade_status"] for r in rows])
             recovered.append(record)
             done[pid] = record
     if recovered:
@@ -577,6 +593,10 @@ def summarize_filter(records: Sequence[Mapping], cfg: Mapping, pool_stats: Mappi
         "truncation_rate": _rate(sum(r["n_truncated"] for r in records), total_samples),
         # truncated yet scored 1 (kept as correct, README "Decisions"): the mean p_hat drop under an R=0 rule
         "truncated_correct_rate": _rate(sum(r.get("n_truncated_correct", 0) for r in records), total_samples),
+        # grading jobs killed after grading.timeout_s or lost to a worker crash; those samples scored 0
+        "grading_timeouts": {"graded": total_samples,
+                             "timeouts": sum(r.get("n_grading_timeouts", 0) for r in records),
+                             "crashes": sum(r.get("n_grading_crashes", 0) for r in records)},
         "mean_tokens": _rate(sum(r["mean_tokens"] * r["n"] for r in records), total_samples),
         "keep_rule": {"p_hat_min": fc["p_hat_min"], "p_hat_max": fc["p_hat_max"],
                       "zero_fraction": fc["zero_fraction"], "zero_sample_seed": zero_seed},
@@ -610,44 +630,46 @@ def stage_filter(ctx: Ctx) -> dict:
     totals = {"new_tokens": 0, "generation_seconds": 0.0, "prompts_sampled": 0, "shards_written": 0,
               "prompts_done_before": len(order) - len(todo), "recovered_from_shards": recovered}
     if todo:
-        llm = rollout.make_llm(cfg)
-        tok = llm.get_tokenizer()
-        k = fc["samples_per_prompt"]
-        size = fc["shard_size"]
-        shard_idx = next_shard_index(rollout_dir)
-        n_shards = math.ceil(len(todo) / size)
-        for j, begin in enumerate(range(0, len(todo), size), 1):
-            shard = todo[begin : begin + size]
-            ids = [prompts.encode(prompts.student_messages(ex["question"]), tok) for ex in shard]
-            if j == 1:
-                prompts.check_thinking_off(tok.decode(ids[0]))
-            check_prompt_lengths(ids, shard, cfg)
-            outs = rollout.sample(llm, ids, cfg, n=k,
-                                  seed=[derive_seed(seed, "filter", "sample", ex["id"]) for ex in shard])
-            rewards = grade_nested(outs, shard, cfg)
+        # One grading pool for every shard; its workers start while the engine loads.
+        with grading.GradingPool(cfg) as grader:
+            llm = rollout.make_llm(cfg)
+            tok = llm.get_tokenizer()
+            k = fc["samples_per_prompt"]
+            size = fc["shard_size"]
+            shard_idx = next_shard_index(rollout_dir)
+            n_shards = math.ceil(len(todo) / size)
+            for j, begin in enumerate(range(0, len(todo), size), 1):
+                shard = todo[begin : begin + size]
+                ids = [prompts.encode(prompts.student_messages(ex["question"]), tok) for ex in shard]
+                if j == 1:
+                    prompts.check_thinking_off(tok.decode(ids[0]))
+                check_prompt_lengths(ids, shard, cfg)
+                outs = rollout.sample(llm, ids, cfg, n=k,
+                                      seed=[derive_seed(seed, "filter", "sample", ex["id"]) for ex in shard])
+                rewards, statuses = grade_nested(grader, outs, shard)
 
-            rows, records = [], []
-            for ex, samples, rs in zip(shard, outs, rewards):
-                for i, (s, reward) in enumerate(zip(samples, rs)):
-                    rows.append({"prompt_id": ex["id"], "sample_idx": i, "completion_token_ids": s["token_ids"],
-                                 "text": s["text"], "reward": reward, "finish_reason": s["finish_reason"],
-                                 "num_tokens": len(s["token_ids"])})
-                records.append(data.pass_rate_record(ex, rs, [s["finish_reason"] for s in samples],
-                                                     [len(s["token_ids"]) for s in samples], shard_idx))
-            # Rollouts first, then pass rates: a crash in between is repaired by reconcile_pass_rates.
-            write_parquet_atomic(pa.Table.from_pylist(rows, schema=_rollout_schema()),
-                                 rollout_dir / f"shard_{shard_idx:03d}.parquet")
-            data.append_jsonl(pass_path, records)
+                rows, records = [], []
+                for ex, samples, rs, sts in zip(shard, outs, rewards, statuses):
+                    for i, (s, reward, status) in enumerate(zip(samples, rs, sts)):
+                        rows.append({"prompt_id": ex["id"], "sample_idx": i, "completion_token_ids": s["token_ids"],
+                                     "text": s["text"], "reward": reward, "finish_reason": s["finish_reason"],
+                                     "num_tokens": len(s["token_ids"]), "grade_status": status})
+                    records.append(data.pass_rate_record(ex, rs, [s["finish_reason"] for s in samples],
+                                                         [len(s["token_ids"]) for s in samples], shard_idx, sts))
+                # Rollouts first, then pass rates: a crash in between is repaired by reconcile_pass_rates.
+                write_parquet_atomic(pa.Table.from_pylist(rows, schema=_rollout_schema()),
+                                     rollout_dir / f"shard_{shard_idx:03d}.parquet")
+                data.append_jsonl(pass_path, records)
 
-            totals["new_tokens"] += outs.stats["new_tokens"]
-            totals["generation_seconds"] += outs.stats["seconds"]
-            totals["prompts_sampled"] += len(shard)
-            totals["shards_written"] += 1
-            logger.info("filter: shard %03d (%d/%d) %d prompts, mean p_hat %.3f, %.0f new tokens/s",
-                        shard_idx, j, n_shards, len(shard), _mean([r["p_hat"] for r in records]),
-                        outs.stats["new_tokens_per_s"])
-            hub_push(ctx, f"phase0 filter shard {shard_idx:03d}")
-            shard_idx += 1
+                totals["new_tokens"] += outs.stats["new_tokens"]
+                totals["generation_seconds"] += outs.stats["seconds"]
+                totals["prompts_sampled"] += len(shard)
+                totals["shards_written"] += 1
+                logger.info("filter: shard %03d (%d/%d) %d prompts, mean p_hat %.3f, %.0f new tokens/s, "
+                            "grading so far %s", shard_idx, j, n_shards, len(shard),
+                            _mean([r["p_hat"] for r in records]), outs.stats["new_tokens_per_s"], grader.counts())
+                hub_push(ctx, f"phase0 filter shard {shard_idx:03d}")
+                shard_idx += 1
 
     records = [rec for pid, rec in data.read_pass_rates(pass_path).items() if pid in by_id]
     if len(records) != len(by_id):
@@ -660,6 +682,8 @@ def stage_filter(ctx: Ctx) -> dict:
                 summary["zero_sample"]["total"], summary["final_pool"]["total"], layout["layout"], summary["p_hat_0"],
                 summary["p_hat_1"], 100 * (summary["truncation_rate"] or 0.0),
                 100 * (summary["truncated_correct_rate"] or 0.0))
+    logger.info("filter grading: %(graded)d graded, %(timeouts)d timeouts, %(crashes)d crashes",
+                summary["grading_timeouts"])
     seconds = totals["generation_seconds"]
     totals["generation_seconds"] = round(seconds, 1)
     totals["new_tokens_per_s"] = round(totals["new_tokens"] / seconds, 1) if seconds else 0.0

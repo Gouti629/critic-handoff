@@ -19,6 +19,7 @@ dependencies = [
     "pyyaml>=6.0",
     "huggingface_hub>=0.25",
     "numpy",
+    "pebble>=5.1",  # killable worker processes for grading (grading.GradingPool)
     "math-verify>=0.8.0",
     # eval-anything 0.2.0 (pinned commit). Bump the commit deliberately: the grader identity is recorded in
     # run_meta.json and scripts/promote_phase0.py refuses results graded by a different version.
