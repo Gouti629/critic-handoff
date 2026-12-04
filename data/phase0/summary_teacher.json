@@ -1,0 +1,93 @@
+{
+  "by_source": {
+    "all": {
+      "n_prompts": 500,
+      "student_pass": 0.70475,
+      "teacher_pass": 0.858,
+      "gap_points": 15.325,
+      "gap_stderr_points": 1.1932146799906083,
+      "student_trunc": 0.15825,
+      "teacher_trunc": 0.09625,
+      "student_trunc_correct": 0.00075,
+      "teacher_trunc_correct": 0.00425,
+      "student_mean_tokens": 469.368,
+      "teacher_mean_tokens": 441.95225
+    },
+    "gsm8k": {
+      "n_prompts": 276,
+      "student_pass": 0.8532608695652174,
+      "teacher_pass": 0.9615036231884058,
+      "gap_points": 10.824275362318836,
+      "gap_stderr_points": 1.3822049337874835,
+      "student_trunc": 0.004981884057971014,
+      "teacher_trunc": 0.0,
+      "student_trunc_correct": 0.0,
+      "teacher_trunc_correct": 0.0,
+      "student_mean_tokens": 279.41440217391306,
+      "teacher_mean_tokens": 269.57744565217394
+    },
+    "math": {
+      "n_prompts": 224,
+      "student_pass": 0.5217633928571429,
+      "teacher_pass": 0.73046875,
+      "gap_points": 20.870535714285708,
+      "gap_stderr_points": 1.989636956765033,
+      "student_trunc": 0.3470982142857143,
+      "teacher_trunc": 0.21484375,
+      "student_trunc_correct": 0.0016741071428571428,
+      "teacher_trunc_correct": 0.009486607142857142,
+      "student_mean_tokens": 703.41796875,
+      "teacher_mean_tokens": 654.3426339285714
+    }
+  },
+  "gates": {
+    "pass_gap_points": {
+      "value": 15.325,
+      "threshold": 10.0,
+      "op": ">=",
+      "passed": true
+    }
+  },
+  "passed": true,
+  "samples_per_prompt": 8,
+  "skipped_long_teacher_prompts": [],
+  "train_pool": {
+    "n_prompts": 13054,
+    "by_source": {
+      "gsm8k": 7473,
+      "math": 5581
+    },
+    "math_rows_skipped": {
+      "level_out_of_range": 1912,
+      "no_boxed_answer": 2,
+      "unparsable_level": 2,
+      "empty_boxed_answer": 2
+    },
+    "duplicates_dropped": [
+      "math-train-algebra-959"
+    ],
+    "contaminated": 0,
+    "fingerprint": "b464c8590082bac0"
+  },
+  "generation": {
+    "student": {
+      "prompts": 500,
+      "samples": 4000,
+      "new_tokens": 1877472,
+      "seconds": 138.61753228299995,
+      "new_tokens_per_s": 13544.260737285202
+    },
+    "teacher": {
+      "prompts": 500,
+      "samples": 4000,
+      "new_tokens": 1767809,
+      "seconds": 156.8528414670002,
+      "new_tokens_per_s": 11270.49394493707
+    }
+  },
+  "grading_timeouts": {
+    "graded": 8000,
+    "timeouts": 0,
+    "crashes": 0
+  }
+}

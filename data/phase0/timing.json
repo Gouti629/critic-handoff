@@ -1,0 +1,35 @@
+{
+  "teacher": {
+    "wall_seconds": 358.1,
+    "new_tokens": 3645281,
+    "generation_seconds": 295.5,
+    "new_tokens_per_s": 12337.2,
+    "finished_at": "2026-12-04T00:23:58+00:00"
+  },
+  "kl": {
+    "wall_seconds": 38.4,
+    "new_tokens": 0,
+    "scored_tokens": 235844,
+    "forward_seconds": 26.2,
+    "scored_tokens_per_s": 9015.1,
+    "finished_at": "2026-12-04T00:24:43+00:00"
+  },
+  "eval": {
+    "wall_seconds": 257.9,
+    "new_tokens": 2713576,
+    "generation_seconds": 185.0,
+    "new_tokens_per_s": 14668.0,
+    "finished_at": "2026-12-04T00:29:07+00:00"
+  },
+  "filter": {
+    "wall_seconds": 3580.6,
+    "new_tokens": 47270475,
+    "generation_seconds": 3424.6,
+    "prompts_sampled": 13054,
+    "shards_written": 7,
+    "prompts_done_before": 0,
+    "recovered_from_shards": 0,
+    "new_tokens_per_s": 13803.3,
+    "finished_at": "2026-12-04T01:28:54+00:00"
+  }
+}

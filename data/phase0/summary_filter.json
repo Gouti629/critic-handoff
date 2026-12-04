@@ -1,0 +1,81 @@
+{
+  "n_prompts": 13054,
+  "samples_per_prompt": 8,
+  "p_hat_histogram": {
+    "0/8": 1888,
+    "1/8": 521,
+    "2/8": 398,
+    "3/8": 402,
+    "4/8": 416,
+    "5/8": 472,
+    "6/8": 614,
+    "7/8": 1157,
+    "8/8": 7186
+  },
+  "p_hat_0": 1888,
+  "p_hat_1": 7186,
+  "prompts_by_source": {
+    "gsm8k": 7473,
+    "math": 5581
+  },
+  "kept": {
+    "total": 3980,
+    "by_source": {
+      "gsm8k": 1948,
+      "math": 2032
+    }
+  },
+  "zero_sample": {
+    "total": 796,
+    "by_source": {
+      "gsm8k": 127,
+      "math": 669
+    }
+  },
+  "final_pool": {
+    "total": 4776,
+    "by_source": {
+      "gsm8k": 2075,
+      "math": 2701
+    }
+  },
+  "truncation_rate": 0.1423797303508503,
+  "truncated_correct_rate": 0.0010341657729431592,
+  "grading_timeouts": {
+    "graded": 104432,
+    "timeouts": 3,
+    "crashes": 0
+  },
+  "mean_tokens": 452.64358625708593,
+  "keep_rule": {
+    "p_hat_min": 0.125,
+    "p_hat_max": 0.875,
+    "zero_fraction": 0.2,
+    "zero_sample_seed": 2135435516
+  },
+  "recommended_layout": {
+    "layout": "32x4",
+    "prompts_per_step": 32,
+    "rollouts_per_prompt": 4,
+    "sequences_per_step": 128,
+    "pool_size": 4776
+  },
+  "train_pool": {
+    "n_prompts": 13054,
+    "by_source": {
+      "gsm8k": 7473,
+      "math": 5581
+    },
+    "math_rows_skipped": {
+      "level_out_of_range": 1912,
+      "no_boxed_answer": 2,
+      "unparsable_level": 2,
+      "empty_boxed_answer": 2
+    },
+    "duplicates_dropped": [
+      "math-train-algebra-959"
+    ],
+    "contaminated": 0,
+    "fingerprint": "b464c8590082bac0"
+  }
+}

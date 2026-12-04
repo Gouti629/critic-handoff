@@ -1,0 +1,660 @@
+{
+  "stages": {
+    "teacher": {
+      "stage": "teacher",
+      "started_at": "2026-12-04T00:18:00+00:00",
+      "argv": [
+        "/content/critic-handoff/scripts/phase0.py",
+        "teacher",
+        "--config",
+        "configs/phase0.yaml",
+        "--hf_repo",
+        "gouti3190/critic-handoff-runs"
+      ],
+      "git": {
+        "commit": "cc0477ad1f790156ac5cf12b174d697d7da6655d",
+        "dirty": true,
+        "branch": "main"
+      },
+      "config_path": "configs/phase0.yaml",
+      "overrides": [],
+      "config": {
+        "model": {
+          "name": "Qwen/Qwen3-1.7B",
+          "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+          "dtype": "bfloat16",
+          "attn_implementation": "sdpa",
+          "enable_thinking": false
+        },
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 1.0,
+          "max_new_tokens": 1024,
+          "seed": 0
+        },
+        "engine": {
+          "max_model_len": 4096,
+          "gpu_memory_utilization": 0.85,
+          "enable_prefix_caching": true,
+          "max_lora_rank": 64,
+          "extra_kwargs": {}
+        },
+        "eval": {
+          "config": "configs/evals.yaml",
+          "code_config": "configs/evals_code.yaml",
+          "samples_per_prompt": 4,
+          "batch_size": "all"
+        },
+        "filter": {
+          "samples_per_prompt": 8,
+          "p_hat_min": 0.125,
+          "p_hat_max": 0.875,
+          "zero_fraction": 0.2,
+          "sequences_per_step": 128,
+          "layouts": [
+            {
+              "min_pool_size": 12800,
+              "prompts_per_step": 128
+            },
+            {
+              "min_pool_size": 6400,
+              "prompts_per_step": 64
+            },
+            {
+              "min_pool_size": 0,
+              "prompts_per_step": 32
+            }
+          ],
+          "shard_size": 2000
+        },
+        "teacher_check": {
+          "num_prompts": 500,
+          "samples_per_prompt": 8
+        },
+        "gates": {
+          "min_pass_gap_points": 10.0,
+          "min_mean_token_kl": 0.01,
+          "max_answer_kl_share": 0.5
+        },
+        "data": {
+          "gsm8k": {
+            "path": "openai/gsm8k",
+            "name": "main",
+            "revision": "740312add88f781978c0658806c59bc2815b9866"
+          },
+          "math_train": {
+            "path": "EleutherAI/hendrycks_math",
+            "subjects": [
+              "algebra",
+              "counting_and_probability",
+              "geometry",
+              "intermediate_algebra",
+              "number_theory",
+              "prealgebra",
+              "precalculus"
+            ],
+            "split": "train",
+            "levels": [
+              3,
+              4,
+              5
+            ],
+            "revision": "21a5633873b6a120296cce3e2df9d5550074f4a3"
+          },
+          "math500": {
+            "path": "HuggingFaceH4/MATH-500",
+            "split": "test",
+            "revision": "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be"
+          },
+          "mbpp": {
+            "path": "google-research-datasets/mbpp",
+            "revision": "4bb6404fdc6cacfda99d4ac4205087b89d32030c"
+          }
+        },
+        "grading": {
+          "num_workers": 8,
+          "timeout_s": 10
+        },
+        "run_dir": "runs/phase0",
+        "limit": null,
+        "kl": {
+          "max_tokens_per_batch": 16384,
+          "max_batch_size": 16,
+          "chunk_size": 64
+        },
+        "promote": {
+          "critic_heldout_size": 200
+        }
+      },
+      "platform": {
+        "backend": "cuda",
+        "device": "cuda",
+        "gpu_name": "NVIDIA A100-SXM4-40GB",
+        "gpu_count": 1,
+        "torch": "2.14.0+cu130",
+        "cuda_version": "13.0",
+        "hip_version": null,
+        "python": "3.13.16",
+        "os": "Linux-6.6.159+-x86_64-with-glibc2.39"
+      },
+      "packages": {
+        "critic-handoff": "0.1.0",
+        "torch": "2.14.0",
+        "transformers": "5.20.2",
+        "vllm": "0.33.0",
+        "peft": "0.22.0",
+        "datasets": "4.8.5",
+        "pyarrow": "23.0.1",
+        "numpy": "2.4.6",
+        "eval-anything": "0.2.0",
+        "math-verify": "0.9.0",
+        "huggingface_hub": "1.33.0",
+        "lm_eval": null,
+        "eval-anything_commit": "3a13bdb37328ed1173830e0d4d903ce5bd94ad45"
+      },
+      "prompt_version": "v1",
+      "prompt_fingerprint": "f534a01511952cdd",
+      "grader": {
+        "name": "eval_anything.rewards.scorers.math_verify",
+        "eval_anything": "0.2.0",
+        "math_verify": "0.9.0"
+      },
+      "grader_id": "eval_anything.rewards.scorers.math_verify|eval-anything==0.2.0|math-verify==0.9.0",
+      "status": "done",
+      "finished_at": "2026-12-04T00:23:58+00:00",
+      "wall_seconds": 358.1
+    },
+    "kl": {
+      "stage": "kl",
+      "started_at": "2026-12-04T00:24:05+00:00",
+      "argv": [
+        "/content/critic-handoff/scripts/phase0.py",
+        "kl",
+        "--config",
+        "configs/phase0.yaml",
+        "--hf_repo",
+        "gouti3190/critic-handoff-runs"
+      ],
+      "git": {
+        "commit": "cc0477ad1f790156ac5cf12b174d697d7da6655d",
+        "dirty": true,
+        "branch": "main"
+      },
+      "config_path": "configs/phase0.yaml",
+      "overrides": [],
+      "config": {
+        "model": {
+          "name": "Qwen/Qwen3-1.7B",
+          "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+          "dtype": "bfloat16",
+          "attn_implementation": "sdpa",
+          "enable_thinking": false
+        },
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 1.0,
+          "max_new_tokens": 1024,
+          "seed": 0
+        },
+        "engine": {
+          "max_model_len": 4096,
+          "gpu_memory_utilization": 0.85,
+          "enable_prefix_caching": true,
+          "max_lora_rank": 64,
+          "extra_kwargs": {}
+        },
+        "eval": {
+          "config": "configs/evals.yaml",
+          "code_config": "configs/evals_code.yaml",
+          "samples_per_prompt": 4,
+          "batch_size": "all"
+        },
+        "filter": {
+          "samples_per_prompt": 8,
+          "p_hat_min": 0.125,
+          "p_hat_max": 0.875,
+          "zero_fraction": 0.2,
+          "sequences_per_step": 128,
+          "layouts": [
+            {
+              "min_pool_size": 12800,
+              "prompts_per_step": 128
+            },
+            {
+              "min_pool_size": 6400,
+              "prompts_per_step": 64
+            },
+            {
+              "min_pool_size": 0,
+              "prompts_per_step": 32
+            }
+          ],
+          "shard_size": 2000
+        },
+        "teacher_check": {
+          "num_prompts": 500,
+          "samples_per_prompt": 8
+        },
+        "gates": {
+          "min_pass_gap_points": 10.0,
+          "min_mean_token_kl": 0.01,
+          "max_answer_kl_share": 0.5
+        },
+        "data": {
+          "gsm8k": {
+            "path": "openai/gsm8k",
+            "name": "main",
+            "revision": "740312add88f781978c0658806c59bc2815b9866"
+          },
+          "math_train": {
+            "path": "EleutherAI/hendrycks_math",
+            "subjects": [
+              "algebra",
+              "counting_and_probability",
+              "geometry",
+              "intermediate_algebra",
+              "number_theory",
+              "prealgebra",
+              "precalculus"
+            ],
+            "split": "train",
+            "levels": [
+              3,
+              4,
+              5
+            ],
+            "revision": "21a5633873b6a120296cce3e2df9d5550074f4a3"
+          },
+          "math500": {
+            "path": "HuggingFaceH4/MATH-500",
+            "split": "test",
+            "revision": "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be"
+          },
+          "mbpp": {
+            "path": "google-research-datasets/mbpp",
+            "revision": "4bb6404fdc6cacfda99d4ac4205087b89d32030c"
+          }
+        },
+        "grading": {
+          "num_workers": 8,
+          "timeout_s": 10
+        },
+        "run_dir": "runs/phase0",
+        "limit": null,
+        "kl": {
+          "max_tokens_per_batch": 16384,
+          "max_batch_size": 16,
+          "chunk_size": 64
+        },
+        "promote": {
+          "critic_heldout_size": 200
+        }
+      },
+      "platform": {
+        "backend": "cuda",
+        "device": "cuda",
+        "gpu_name": "NVIDIA A100-SXM4-40GB",
+        "gpu_count": 1,
+        "torch": "2.14.0+cu130",
+        "cuda_version": "13.0",
+        "hip_version": null,
+        "python": "3.13.16",
+        "os": "Linux-6.6.159+-x86_64-with-glibc2.39"
+      },
+      "packages": {
+        "critic-handoff": "0.1.0",
+        "torch": "2.14.0",
+        "transformers": "5.20.2",
+        "vllm": "0.33.0",
+        "peft": "0.22.0",
+        "datasets": "4.8.5",
+        "pyarrow": "23.0.1",
+        "numpy": "2.4.6",
+        "eval-anything": "0.2.0",
+        "math-verify": "0.9.0",
+        "huggingface_hub": "1.33.0",
+        "lm_eval": null,
+        "eval-anything_commit": "3a13bdb37328ed1173830e0d4d903ce5bd94ad45"
+      },
+      "prompt_version": "v1",
+      "prompt_fingerprint": "f534a01511952cdd",
+      "grader": {
+        "name": "eval_anything.rewards.scorers.math_verify",
+        "eval_anything": "0.2.0",
+        "math_verify": "0.9.0"
+      },
+      "grader_id": "eval_anything.rewards.scorers.math_verify|eval-anything==0.2.0|math-verify==0.9.0",
+      "status": "done",
+      "finished_at": "2026-12-04T00:24:43+00:00",
+      "wall_seconds": 38.4
+    },
+    "eval": {
+      "stage": "eval",
+      "started_at": "2026-12-04T00:24:49+00:00",
+      "argv": [
+        "/content/critic-handoff/scripts/phase0.py",
+        "eval",
+        "--config",
+        "configs/phase0.yaml",
+        "--hf_repo",
+        "gouti3190/critic-handoff-runs"
+      ],
+      "git": {
+        "commit": "cc0477ad1f790156ac5cf12b174d697d7da6655d",
+        "dirty": true,
+        "branch": "main"
+      },
+      "config_path": "configs/phase0.yaml",
+      "overrides": [],
+      "config": {
+        "model": {
+          "name": "Qwen/Qwen3-1.7B",
+          "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+          "dtype": "bfloat16",
+          "attn_implementation": "sdpa",
+          "enable_thinking": false
+        },
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 1.0,
+          "max_new_tokens": 1024,
+          "seed": 0
+        },
+        "engine": {
+          "max_model_len": 4096,
+          "gpu_memory_utilization": 0.85,
+          "enable_prefix_caching": true,
+          "max_lora_rank": 64,
+          "extra_kwargs": {}
+        },
+        "eval": {
+          "config": "configs/evals.yaml",
+          "code_config": "configs/evals_code.yaml",
+          "samples_per_prompt": 4,
+          "batch_size": "all"
+        },
+        "filter": {
+          "samples_per_prompt": 8,
+          "p_hat_min": 0.125,
+          "p_hat_max": 0.875,
+          "zero_fraction": 0.2,
+          "sequences_per_step": 128,
+          "layouts": [
+            {
+              "min_pool_size": 12800,
+              "prompts_per_step": 128
+            },
+            {
+              "min_pool_size": 6400,
+              "prompts_per_step": 64
+            },
+            {
+              "min_pool_size": 0,
+              "prompts_per_step": 32
+            }
+          ],
+          "shard_size": 2000
+        },
+        "teacher_check": {
+          "num_prompts": 500,
+          "samples_per_prompt": 8
+        },
+        "gates": {
+          "min_pass_gap_points": 10.0,
+          "min_mean_token_kl": 0.01,
+          "max_answer_kl_share": 0.5
+        },
+        "data": {
+          "gsm8k": {
+            "path": "openai/gsm8k",
+            "name": "main",
+            "revision": "740312add88f781978c0658806c59bc2815b9866"
+          },
+          "math_train": {
+            "path": "EleutherAI/hendrycks_math",
+            "subjects": [
+              "algebra",
+              "counting_and_probability",
+              "geometry",
+              "intermediate_algebra",
+              "number_theory",
+              "prealgebra",
+              "precalculus"
+            ],
+            "split": "train",
+            "levels": [
+              3,
+              4,
+              5
+            ],
+            "revision": "21a5633873b6a120296cce3e2df9d5550074f4a3"
+          },
+          "math500": {
+            "path": "HuggingFaceH4/MATH-500",
+            "split": "test",
+            "revision": "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be"
+          },
+          "mbpp": {
+            "path": "google-research-datasets/mbpp",
+            "revision": "4bb6404fdc6cacfda99d4ac4205087b89d32030c"
+          }
+        },
+        "grading": {
+          "num_workers": 8,
+          "timeout_s": 10
+        },
+        "run_dir": "runs/phase0",
+        "limit": null,
+        "kl": {
+          "max_tokens_per_batch": 16384,
+          "max_batch_size": 16,
+          "chunk_size": 64
+        },
+        "promote": {
+          "critic_heldout_size": 200
+        }
+      },
+      "platform": {
+        "backend": "cuda",
+        "device": "cuda",
+        "gpu_name": "NVIDIA A100-SXM4-40GB",
+        "gpu_count": 1,
+        "torch": "2.14.0+cu130",
+        "cuda_version": "13.0",
+        "hip_version": null,
+        "python": "3.13.16",
+        "os": "Linux-6.6.159+-x86_64-with-glibc2.39"
+      },
+      "packages": {
+        "critic-handoff": "0.1.0",
+        "torch": "2.14.0",
+        "transformers": "5.20.2",
+        "vllm": "0.33.0",
+        "peft": "0.22.0",
+        "datasets": "4.8.5",
+        "pyarrow": "23.0.1",
+        "numpy": "2.4.6",
+        "eval-anything": "0.2.0",
+        "math-verify": "0.9.0",
+        "huggingface_hub": "1.33.0",
+        "lm_eval": null,
+        "eval-anything_commit": "3a13bdb37328ed1173830e0d4d903ce5bd94ad45"
+      },
+      "prompt_version": "v1",
+      "prompt_fingerprint": "f534a01511952cdd",
+      "grader": {
+        "name": "eval_anything.rewards.scorers.math_verify",
+        "eval_anything": "0.2.0",
+        "math_verify": "0.9.0"
+      },
+      "grader_id": "eval_anything.rewards.scorers.math_verify|eval-anything==0.2.0|math-verify==0.9.0",
+      "status": "done",
+      "finished_at": "2026-12-04T00:29:07+00:00",
+      "wall_seconds": 257.9
+    },
+    "filter": {
+      "stage": "filter",
+      "started_at": "2026-12-04T00:29:13+00:00",
+      "argv": [
+        "/content/critic-handoff/scripts/phase0.py",
+        "filter",
+        "--config",
+        "configs/phase0.yaml",
+        "--hf_repo",
+        "gouti3190/critic-handoff-runs"
+      ],
+      "git": {
+        "commit": "cc0477ad1f790156ac5cf12b174d697d7da6655d",
+        "dirty": true,
+        "branch": "main"
+      },
+      "config_path": "configs/phase0.yaml",
+      "overrides": [],
+      "config": {
+        "model": {
+          "name": "Qwen/Qwen3-1.7B",
+          "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+          "dtype": "bfloat16",
+          "attn_implementation": "sdpa",
+          "enable_thinking": false
+        },
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 1.0,
+          "max_new_tokens": 1024,
+          "seed": 0
+        },
+        "engine": {
+          "max_model_len": 4096,
+          "gpu_memory_utilization": 0.85,
+          "enable_prefix_caching": true,
+          "max_lora_rank": 64,
+          "extra_kwargs": {}
+        },
+        "eval": {
+          "config": "configs/evals.yaml",
+          "code_config": "configs/evals_code.yaml",
+          "samples_per_prompt": 4,
+          "batch_size": "all"
+        },
+        "filter": {
+          "samples_per_prompt": 8,
+          "p_hat_min": 0.125,
+          "p_hat_max": 0.875,
+          "zero_fraction": 0.2,
+          "sequences_per_step": 128,
+          "layouts": [
+            {
+              "min_pool_size": 12800,
+              "prompts_per_step": 128
+            },
+            {
+              "min_pool_size": 6400,
+              "prompts_per_step": 64
+            },
+            {
+              "min_pool_size": 0,
+              "prompts_per_step": 32
+            }
+          ],
+          "shard_size": 2000
+        },
+        "teacher_check": {
+          "num_prompts": 500,
+          "samples_per_prompt": 8
+        },
+        "gates": {
+          "min_pass_gap_points": 10.0,
+          "min_mean_token_kl": 0.01,
+          "max_answer_kl_share": 0.5
+        },
+        "data": {
+          "gsm8k": {
+            "path": "openai/gsm8k",
+            "name": "main",
+            "revision": "740312add88f781978c0658806c59bc2815b9866"
+          },
+          "math_train": {
+            "path": "EleutherAI/hendrycks_math",
+            "subjects": [
+              "algebra",
+              "counting_and_probability",
+              "geometry",
+              "intermediate_algebra",
+              "number_theory",
+              "prealgebra",
+              "precalculus"
+            ],
+            "split": "train",
+            "levels": [
+              3,
+              4,
+              5
+            ],
+            "revision": "21a5633873b6a120296cce3e2df9d5550074f4a3"
+          },
+          "math500": {
+            "path": "HuggingFaceH4/MATH-500",
+            "split": "test",
+            "revision": "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be"
+          },
+          "mbpp": {
+            "path": "google-research-datasets/mbpp",
+            "revision": "4bb6404fdc6cacfda99d4ac4205087b89d32030c"
+          }
+        },
+        "grading": {
+          "num_workers": 8,
+          "timeout_s": 10
+        },
+        "run_dir": "runs/phase0",
+        "limit": null,
+        "kl": {
+          "max_tokens_per_batch": 16384,
+          "max_batch_size": 16,
+          "chunk_size": 64
+        },
+        "promote": {
+          "critic_heldout_size": 200
+        }
+      },
+      "platform": {
+        "backend": "cuda",
+        "device": "cuda",
+        "gpu_name": "NVIDIA A100-SXM4-40GB",
+        "gpu_count": 1,
+        "torch": "2.14.0+cu130",
+        "cuda_version": "13.0",
+        "hip_version": null,
+        "python": "3.13.16",
+        "os": "Linux-6.6.159+-x86_64-with-glibc2.39"
+      },
+      "packages": {
+        "critic-handoff": "0.1.0",
+        "torch": "2.14.0",
+        "transformers": "5.20.2",
+        "vllm": "0.33.0",
+        "peft": "0.22.0",
+        "datasets": "4.8.5",
+        "pyarrow": "23.0.1",
+        "numpy": "2.4.6",
+        "eval-anything": "0.2.0",
+        "math-verify": "0.9.0",
+        "huggingface_hub": "1.33.0",
+        "lm_eval": null,
+        "eval-anything_commit": "3a13bdb37328ed1173830e0d4d903ce5bd94ad45"
+      },
+      "prompt_version": "v1",
+      "prompt_fingerprint": "f534a01511952cdd",
+      "grader": {
+        "name": "eval_anything.rewards.scorers.math_verify",
+        "eval_anything": "0.2.0",
+        "math_verify": "0.9.0"
+      },
+      "grader_id": "eval_anything.rewards.scorers.math_verify|eval-anything==0.2.0|math-verify==0.9.0",
+      "status": "done",
+      "finished_at": "2026-12-04T01:28:54+00:00",
+      "wall_seconds": 3580.6
+    }
+  }
+}
