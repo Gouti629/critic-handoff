@@ -16,7 +16,7 @@ model:
 sampling:
   temperature: 1.0
   top_p: 1.0
-  max_new_tokens: 1024        # truncation rule: a completion cut off here is graded like any other (README,
+  max_new_tokens: 2048        # truncation rule: a completion cut off here is graded like any other (README,
   seed: 0                     # "Decisions"); every stage logs the truncation rate instead of penalising it
 
 engine:                       # vLLM (rollout.make_llm)

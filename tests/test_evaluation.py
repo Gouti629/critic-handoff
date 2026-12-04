@@ -139,7 +139,7 @@ def test_quick_eval_scores_through_the_pool_with_config_settings(cfg, tmp_path, 
     assert seen["model"] is engine
     assert seen["limit"] is None  # quick_eval defaults to 50, so it must be passed explicitly
     assert (seen["batch_size"], seen["max_new_tokens"], seen["temperature"], seen["top_p"], seen["seed"]) == \
-        ("all", 1024, 1.0, 1.0, 0)
+        ("all", cfg["sampling"]["max_new_tokens"], 1.0, 1.0, 0)
     assert seen["think"] is False and seen["samples_per_prompt"] == 4 and seen["lora_path"] is None
     assert [sp.n for _, sp in engine.calls] == [4, 4]  # one generate call per eval, mean@4
 
