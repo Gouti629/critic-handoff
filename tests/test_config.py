@@ -11,7 +11,7 @@ def test_fixed_settings_live_in_base_yaml(cfg):
     assert cfg["model"]["enable_thinking"] is False
     assert cfg["model"]["dtype"] == "bfloat16"
     assert cfg["model"]["attn_implementation"] == "sdpa"
-    assert cfg["sampling"] == {"temperature": 1.0, "top_p": 1.0, "max_new_tokens": 1024, "seed": 0}
+    assert cfg["sampling"] == {"temperature": 1.0, "top_p": 1.0, "max_new_tokens": 2048, "seed": 0}
     assert cfg["engine"]["max_model_len"] == 4096
     assert cfg["eval"]["samples_per_prompt"] == 4
     assert cfg["eval"]["batch_size"] == "all"

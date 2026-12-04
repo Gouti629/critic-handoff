@@ -120,4 +120,5 @@ def test_sample_takes_sampling_settings_from_config(cfg, fake_vllm):
     llm = FakeLLM()
     rollout.sample(llm, [[1, 2]], cfg, n=8, seed=[5])
     sp = llm.calls[-1][1][0]
-    assert (sp.n, sp.temperature, sp.top_p, sp.max_tokens, sp.seed) == (8, 1.0, 1.0, 1024, 5)
+    assert (sp.n, sp.temperature, sp.top_p, sp.max_tokens, sp.seed) == (
+        8, 1.0, 1.0, cfg["sampling"]["max_new_tokens"], 5)

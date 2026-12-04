@@ -75,7 +75,7 @@ MBPP (see below).
 |---|---|---|
 | `teacher` | 0a | 500 seeded train prompts x (8 student + 8 teacher samples), graded. `teacher_check.parquet` holds, per prompt: pass rates, truncation rates, all texts, the prompt token ids and the first student rollout's token ids and reward. `summary_teacher.json` holds student/teacher pass rate and gap by source (all/gsm8k/math) with a paired standard error, truncation rates and the gate. |
 | `kl` | 0a | HF model (bf16, SDPA) scores each saved student rollout under the student prompt and the teacher prompt, over the *same* completion tokens. Per token: `D_t = sum_v p_T (log p_T - log p_S)`, `r_t = log p_T(y_t) - log p_S(y_t)`, and an answer mask (tokens at or after the final `\boxed`). Written long-format to `kl_tokens.parquet`. `summary_kl.json` holds token-mean D, p50/p90/p99/max, the answer-token and top-1% shares of D, mean D for correct vs wrong rollouts, mean r_t and the gates. |
-| `eval` | step 0 | MATH-500 + GSM8K test, mean@4 (T=1.0, top_p=1.0, 1024 new tokens, seed 0), via eval-anything. Full results (every sample's text and score) go to `eval_step0/quick_eval_*.json`; `summary_eval_step0.json` holds score, standard error, truncation rate and throughput per eval. |
+| `eval` | step 0 | MATH-500 + GSM8K test, mean@4 (T=1.0, top_p=1.0, 2048 new tokens, seed 0), via eval-anything. Full results (every sample's text and score) go to `eval_step0/quick_eval_*.json`; `summary_eval_step0.json` holds score, standard error, truncation rate and throughput per eval. |
 | `filter` | 0b | The whole train pool, shuffled with the seed, 8 samples each, in shards of 2000. After each shard: a line per prompt appended to `pass_rates.jsonl`, and `filter_rollouts/shard_XXX.parquet` written (prompt_id, sample_idx, completion_token_ids, text, reward, finish_reason, num_tokens). `summary_filter.json` holds the p_hat histogram, kept counts by source, p_hat==0/1 counts, truncation rate and `recommended_layout`. |
 
 Every stage writes its entry in `run_meta.json`: git commit, resolved config and overrides, platform/GPU,
@@ -167,7 +167,7 @@ GSM8K test) finds **0** overlaps. It runs every time the pool is built and fails
 
 ## Decisions
 
-**Truncation: tracked, not penalised (settled 2026-12-02).** A completion that hits `max_new_tokens` (1024)
+**Truncation: tracked, not penalised (settled 2026-12-02).** A completion that hits `max_new_tokens` (2048)
 is graded like any other. The grader only looks for a correct final `\boxed{}`, so:
 - a completion that boxed the right answer before being cut off scores 1;
 - one that never reached a box scores 0.
@@ -186,6 +186,10 @@ logs the truncation rate:
 The `*_correct` fields are the share of samples that were truncated but still scored 1. That is exactly how
 much a pass rate, p_hat or mean@4 score would drop under the rejected R = 0 rule. If it turns out large,
 revisit the rule or `max_new_tokens` for all stages together, never in one stage only.
+
+**`max_new_tokens` raised from 1024 to 2048 (2026-12-04).** Phase 0 ran at 1024, and 14.24% of its filter
+samples hit the cap; the truncated completions were real reasoning. The 1024 run is kept for reference: its
+promoted results are in git at commit `fb9b22b`.
 
 ## eval-anything 0.2: how it is called
 
