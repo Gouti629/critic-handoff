@@ -2,47 +2,47 @@
   "by_source": {
     "all": {
       "n_prompts": 500,
-      "student_pass": 0.70475,
-      "teacher_pass": 0.858,
-      "gap_points": 15.325,
-      "gap_stderr_points": 1.1932146799906083,
-      "student_trunc": 0.15825,
-      "teacher_trunc": 0.09625,
-      "student_trunc_correct": 0.00075,
-      "teacher_trunc_correct": 0.00425,
-      "student_mean_tokens": 469.368,
-      "teacher_mean_tokens": 441.95225
+      "student_pass": 0.74625,
+      "teacher_pass": 0.9175,
+      "gap_points": 17.125,
+      "gap_stderr_points": 1.297578965745318,
+      "student_trunc": 0.05625,
+      "teacher_trunc": 0.00925,
+      "student_trunc_correct": 0.00025,
+      "teacher_trunc_correct": 0.001,
+      "student_mean_tokens": 573.89875,
+      "teacher_mean_tokens": 478.7575
     },
     "gsm8k": {
       "n_prompts": 276,
-      "student_pass": 0.8532608695652174,
-      "teacher_pass": 0.9615036231884058,
-      "gap_points": 10.824275362318836,
-      "gap_stderr_points": 1.3822049337874835,
-      "student_trunc": 0.004981884057971014,
+      "student_pass": 0.8654891304347826,
+      "teacher_pass": 0.9633152173913043,
+      "gap_points": 9.782608695652172,
+      "gap_stderr_points": 1.267951240951334,
+      "student_trunc": 0.0009057971014492754,
       "teacher_trunc": 0.0,
       "student_trunc_correct": 0.0,
       "teacher_trunc_correct": 0.0,
-      "student_mean_tokens": 279.41440217391306,
-      "teacher_mean_tokens": 269.57744565217394
+      "student_mean_tokens": 281.93795289855075,
+      "teacher_mean_tokens": 269.2001811594203
     },
     "math": {
       "n_prompts": 224,
-      "student_pass": 0.5217633928571429,
-      "teacher_pass": 0.73046875,
-      "gap_points": 20.870535714285708,
-      "gap_stderr_points": 1.989636956765033,
-      "student_trunc": 0.3470982142857143,
-      "teacher_trunc": 0.21484375,
-      "student_trunc_correct": 0.0016741071428571428,
-      "teacher_trunc_correct": 0.009486607142857142,
-      "student_mean_tokens": 703.41796875,
-      "teacher_mean_tokens": 654.3426339285714
+      "student_pass": 0.5993303571428571,
+      "teacher_pass": 0.8610491071428571,
+      "gap_points": 26.171875,
+      "gap_stderr_points": 2.302620819062688,
+      "student_trunc": 0.12444196428571429,
+      "teacher_trunc": 0.020647321428571428,
+      "student_trunc_correct": 0.0005580357142857143,
+      "teacher_trunc_correct": 0.002232142857142857,
+      "student_mean_tokens": 933.6361607142857,
+      "teacher_mean_tokens": 736.9620535714286
     }
   },
   "gates": {
     "pass_gap_points": {
-      "value": 15.325,
+      "value": 17.125,
       "threshold": 10.0,
       "op": ">=",
       "passed": true
@@ -73,16 +73,16 @@
     "student": {
       "prompts": 500,
       "samples": 4000,
-      "new_tokens": 1877472,
-      "seconds": 138.61753228299995,
-      "new_tokens_per_s": 13544.260737285202
+      "new_tokens": 2295595,
+      "seconds": 1033.4562360650002,
+      "new_tokens_per_s": 2221.279353580306
     },
     "teacher": {
       "prompts": 500,
       "samples": 4000,
-      "new_tokens": 1767809,
-      "seconds": 156.8528414670002,
-      "new_tokens_per_s": 11270.49394493707
+      "new_tokens": 1915030,
+      "seconds": 842.0184560529999,
+      "new_tokens_per_s": 2274.332571018444
     }
   },
   "grading_timeouts": {

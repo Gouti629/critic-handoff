@@ -1824,34 +1824,46 @@
   ],
   "critic_heldout": [
     {
-      "id": "gsm8k-train-1066",
+      "id": "gsm8k-train-1060",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.375
     },
     {
-      "id": "gsm8k-train-1120",
+      "id": "gsm8k-train-1102",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.0
+    },
+    {
+      "id": "gsm8k-train-1237",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.875
     },
     {
-      "id": "gsm8k-train-1270",
+      "id": "gsm8k-train-1636",
       "source": "gsm8k",
       "level": null,
-      "p_hat": 0.75
+      "p_hat": 0.875
     },
     {
-      "id": "gsm8k-train-1673",
+      "id": "gsm8k-train-1662",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-1762",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.625
     },
     {
-      "id": "gsm8k-train-1699",
+      "id": "gsm8k-train-177",
       "source": "gsm8k",
       "level": null,
-      "p_hat": 0.75
+      "p_hat": 0.875
     },
     {
       "id": "gsm8k-train-1796",
@@ -1860,139 +1872,115 @@
       "p_hat": 0.875
     },
     {
-      "id": "gsm8k-train-1800",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.0
-    },
-    {
-      "id": "gsm8k-train-1819",
+      "id": "gsm8k-train-1803",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.375
     },
     {
-      "id": "gsm8k-train-1826",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-1835",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.125
-    },
-    {
-      "id": "gsm8k-train-1894",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.25
-    },
-    {
-      "id": "gsm8k-train-201",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
-    },
-    {
-      "id": "gsm8k-train-2058",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-22",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
-    },
-    {
-      "id": "gsm8k-train-2272",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
-    },
-    {
-      "id": "gsm8k-train-232",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.25
-    },
-    {
-      "id": "gsm8k-train-2428",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-2520",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.25
-    },
-    {
-      "id": "gsm8k-train-2576",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.375
-    },
-    {
-      "id": "gsm8k-train-262",
+      "id": "gsm8k-train-1817",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.5
     },
     {
-      "id": "gsm8k-train-264",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.375
-    },
-    {
-      "id": "gsm8k-train-270",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-2777",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-2827",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-2891",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.0
-    },
-    {
-      "id": "gsm8k-train-2940",
+      "id": "gsm8k-train-1849",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.25
     },
     {
-      "id": "gsm8k-train-2970",
+      "id": "gsm8k-train-1943",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.125
+    },
+    {
+      "id": "gsm8k-train-2000",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.375
+    },
+    {
+      "id": "gsm8k-train-2134",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.875
     },
     {
-      "id": "gsm8k-train-2997",
+      "id": "gsm8k-train-2172",
       "source": "gsm8k",
       "level": null,
-      "p_hat": 0.625
+      "p_hat": 0.375
     },
     {
-      "id": "gsm8k-train-3015",
+      "id": "gsm8k-train-2234",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.125
+    },
+    {
+      "id": "gsm8k-train-2403",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.5
+    },
+    {
+      "id": "gsm8k-train-2434",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-2491",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.75
+    },
+    {
+      "id": "gsm8k-train-2513",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.0
+    },
+    {
+      "id": "gsm8k-train-2591",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.125
+    },
+    {
+      "id": "gsm8k-train-2796",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-2846",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.75
+    },
+    {
+      "id": "gsm8k-train-2867",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.5
+    },
+    {
+      "id": "gsm8k-train-2891",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.125
+    },
+    {
+      "id": "gsm8k-train-2928",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.375
+    },
+    {
+      "id": "gsm8k-train-3065",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.75
@@ -2004,64 +1992,76 @@
       "p_hat": 0.125
     },
     {
-      "id": "gsm8k-train-3263",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.0
-    },
-    {
-      "id": "gsm8k-train-3272",
+      "id": "gsm8k-train-3153",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.75
     },
     {
-      "id": "gsm8k-train-3309",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
-    },
-    {
-      "id": "gsm8k-train-331",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.625
-    },
-    {
-      "id": "gsm8k-train-3368",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-3432",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.375
-    },
-    {
-      "id": "gsm8k-train-3645",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.0
-    },
-    {
-      "id": "gsm8k-train-3773",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.25
-    },
-    {
-      "id": "gsm8k-train-3809",
+      "id": "gsm8k-train-3199",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.125
     },
     {
-      "id": "gsm8k-train-389",
+      "id": "gsm8k-train-32",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-3240",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.375
+    },
+    {
+      "id": "gsm8k-train-3302",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.0
+    },
+    {
+      "id": "gsm8k-train-349",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.625
+    },
+    {
+      "id": "gsm8k-train-3631",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.625
+    },
+    {
+      "id": "gsm8k-train-3662",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-374",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-4016",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.75
+    },
+    {
+      "id": "gsm8k-train-4128",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.0
+    },
+    {
+      "id": "gsm8k-train-4145",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.75
     },
     {
       "id": "gsm8k-train-4153",
@@ -2070,70 +2070,46 @@
       "p_hat": 0.75
     },
     {
-      "id": "gsm8k-train-4246",
+      "id": "gsm8k-train-4209",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.875
     },
     {
-      "id": "gsm8k-train-4258",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-4269",
+      "id": "gsm8k-train-4213",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.75
     },
     {
-      "id": "gsm8k-train-4271",
+      "id": "gsm8k-train-4325",
       "source": "gsm8k",
       "level": null,
-      "p_hat": 0.5
+      "p_hat": 0.75
     },
     {
-      "id": "gsm8k-train-4349",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.5
-    },
-    {
-      "id": "gsm8k-train-4353",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.25
-    },
-    {
-      "id": "gsm8k-train-4451",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-4478",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-4630",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-4668",
+      "id": "gsm8k-train-4513",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.625
     },
     {
-      "id": "gsm8k-train-480",
+      "id": "gsm8k-train-4556",
       "source": "gsm8k",
       "level": null,
-      "p_hat": 0.375
+      "p_hat": 0.0
+    },
+    {
+      "id": "gsm8k-train-4672",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-4751",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.0
     },
     {
       "id": "gsm8k-train-4864",
@@ -2142,388 +2118,328 @@
       "p_hat": 0.75
     },
     {
-      "id": "gsm8k-train-4868",
+      "id": "gsm8k-train-4979",
       "source": "gsm8k",
       "level": null,
-      "p_hat": 0.25
-    },
-    {
-      "id": "gsm8k-train-4910",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
+      "p_hat": 0.0
     },
     {
       "id": "gsm8k-train-4993",
       "source": "gsm8k",
       "level": null,
-      "p_hat": 0.625
-    },
-    {
-      "id": "gsm8k-train-5116",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.375
-    },
-    {
-      "id": "gsm8k-train-512",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.625
-    },
-    {
-      "id": "gsm8k-train-5314",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
-    },
-    {
-      "id": "gsm8k-train-5452",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.625
-    },
-    {
-      "id": "gsm8k-train-5469",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-567",
-      "source": "gsm8k",
-      "level": null,
       "p_hat": 0.25
     },
     {
-      "id": "gsm8k-train-568",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.375
-    },
-    {
-      "id": "gsm8k-train-5701",
+      "id": "gsm8k-train-5169",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.875
     },
     {
-      "id": "gsm8k-train-5715",
+      "id": "gsm8k-train-5293",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.125
     },
     {
-      "id": "gsm8k-train-5751",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.625
-    },
-    {
-      "id": "gsm8k-train-5767",
+      "id": "gsm8k-train-5480",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.875
     },
     {
-      "id": "gsm8k-train-5811",
+      "id": "gsm8k-train-5496",
       "source": "gsm8k",
       "level": null,
-      "p_hat": 0.375
+      "p_hat": 0.0
     },
     {
-      "id": "gsm8k-train-5825",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
-    },
-    {
-      "id": "gsm8k-train-5837",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
-    },
-    {
-      "id": "gsm8k-train-5935",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.25
-    },
-    {
-      "id": "gsm8k-train-6050",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.125
-    },
-    {
-      "id": "gsm8k-train-6100",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
-    },
-    {
-      "id": "gsm8k-train-6142",
+      "id": "gsm8k-train-5524",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.875
     },
     {
-      "id": "gsm8k-train-6303",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
-    },
-    {
-      "id": "gsm8k-train-6376",
+      "id": "gsm8k-train-5548",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.875
     },
     {
-      "id": "gsm8k-train-6377",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-6391",
+      "id": "gsm8k-train-5564",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.5
     },
     {
-      "id": "gsm8k-train-6407",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-6464",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-648",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
-    },
-    {
-      "id": "gsm8k-train-6621",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.375
-    },
-    {
-      "id": "gsm8k-train-6629",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.75
-    },
-    {
-      "id": "gsm8k-train-6670",
+      "id": "gsm8k-train-5618",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.125
     },
     {
-      "id": "gsm8k-train-6713",
+      "id": "gsm8k-train-562",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.625
     },
     {
-      "id": "gsm8k-train-6736",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.125
-    },
-    {
-      "id": "gsm8k-train-7193",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.0
-    },
-    {
-      "id": "gsm8k-train-7207",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.625
-    },
-    {
-      "id": "gsm8k-train-7356",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.375
-    },
-    {
-      "id": "gsm8k-train-7371",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.625
-    },
-    {
-      "id": "gsm8k-train-770",
-      "source": "gsm8k",
-      "level": null,
-      "p_hat": 0.875
-    },
-    {
-      "id": "gsm8k-train-87",
+      "id": "gsm8k-train-5647",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.75
     },
     {
-      "id": "gsm8k-train-893",
+      "id": "gsm8k-train-5889",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-5949",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.125
+    },
+    {
+      "id": "gsm8k-train-6115",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-6175",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.125
+    },
+    {
+      "id": "gsm8k-train-6205",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.75
+    },
+    {
+      "id": "gsm8k-train-6224",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.5
     },
     {
-      "id": "gsm8k-train-915",
+      "id": "gsm8k-train-6296",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-6419",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.5
+    },
+    {
+      "id": "gsm8k-train-6429",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.75
+    },
+    {
+      "id": "gsm8k-train-6473",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-6536",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.75
+    },
+    {
+      "id": "gsm8k-train-6552",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-6995",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.25
+    },
+    {
+      "id": "gsm8k-train-7103",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.875
+    },
+    {
+      "id": "gsm8k-train-7110",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.5
+    },
+    {
+      "id": "gsm8k-train-7261",
       "source": "gsm8k",
       "level": null,
       "p_hat": 0.625
     },
     {
-      "id": "math-train-algebra-1124",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.125
-    },
-    {
-      "id": "math-train-algebra-1236",
-      "source": "math",
-      "level": 3,
+      "id": "gsm8k-train-7393",
+      "source": "gsm8k",
+      "level": null,
       "p_hat": 0.875
     },
     {
-      "id": "math-train-algebra-1259",
-      "source": "math",
-      "level": 4,
+      "id": "gsm8k-train-7427",
+      "source": "gsm8k",
+      "level": null,
       "p_hat": 0.875
     },
     {
-      "id": "math-train-algebra-1458",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.75
-    },
-    {
-      "id": "math-train-algebra-1495",
-      "source": "math",
-      "level": 5,
+      "id": "gsm8k-train-901",
+      "source": "gsm8k",
+      "level": null,
       "p_hat": 0.875
     },
     {
-      "id": "math-train-algebra-1506",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.875
+      "id": "gsm8k-train-986",
+      "source": "gsm8k",
+      "level": null,
+      "p_hat": 0.25
     },
     {
-      "id": "math-train-algebra-218",
+      "id": "math-train-algebra-1",
       "source": "math",
       "level": 5,
       "p_hat": 0.75
     },
     {
-      "id": "math-train-algebra-299",
+      "id": "math-train-algebra-1120",
       "source": "math",
-      "level": 3,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-algebra-318",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-algebra-359",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-algebra-41",
-      "source": "math",
-      "level": 3,
+      "level": 4,
       "p_hat": 0.75
     },
     {
-      "id": "math-train-algebra-469",
+      "id": "math-train-algebra-1166",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-algebra-1444",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-algebra-1558",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.125
+    },
+    {
+      "id": "math-train-algebra-1571",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.625
+    },
+    {
+      "id": "math-train-algebra-1638",
       "source": "math",
       "level": 4,
       "p_hat": 0.875
     },
     {
-      "id": "math-train-algebra-631",
+      "id": "math-train-algebra-1731",
       "source": "math",
-      "level": 4,
-      "p_hat": 0.25
+      "level": 5,
+      "p_hat": 0.375
     },
     {
-      "id": "math-train-counting_and_probability-126",
+      "id": "math-train-algebra-231",
       "source": "math",
       "level": 4,
-      "p_hat": 0.0
+      "p_hat": 0.125
     },
     {
-      "id": "math-train-counting_and_probability-333",
+      "id": "math-train-algebra-404",
       "source": "math",
       "level": 5,
       "p_hat": 0.125
     },
     {
-      "id": "math-train-counting_and_probability-339",
+      "id": "math-train-algebra-804",
       "source": "math",
       "level": 5,
       "p_hat": 0.0
     },
     {
-      "id": "math-train-counting_and_probability-408",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-counting_and_probability-44",
+      "id": "math-train-counting_and_probability-188",
       "source": "math",
       "level": 4,
-      "p_hat": 0.25
+      "p_hat": 0.875
     },
     {
-      "id": "math-train-counting_and_probability-541",
+      "id": "math-train-counting_and_probability-195",
       "source": "math",
-      "level": 3,
+      "level": 4,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-counting_and_probability-312",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.625
+    },
+    {
+      "id": "math-train-counting_and_probability-371",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-counting_and_probability-398",
+      "source": "math",
+      "level": 5,
       "p_hat": 0.125
     },
     {
-      "id": "math-train-counting_and_probability-592",
+      "id": "math-train-counting_and_probability-421",
       "source": "math",
       "level": 5,
-      "p_hat": 0.5
-    },
-    {
-      "id": "math-train-counting_and_probability-633",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.25
-    },
-    {
-      "id": "math-train-counting_and_probability-642",
-      "source": "math",
-      "level": 4,
       "p_hat": 0.0
     },
     {
-      "id": "math-train-counting_and_probability-675",
+      "id": "math-train-counting_and_probability-430",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.125
+    },
+    {
+      "id": "math-train-counting_and_probability-445",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.125
+    },
+    {
+      "id": "math-train-counting_and_probability-516",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.375
+    },
+    {
+      "id": "math-train-counting_and_probability-671",
       "source": "math",
       "level": 3,
-      "p_hat": 0.25
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-counting_and_probability-690",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.625
     },
     {
       "id": "math-train-counting_and_probability-728",
@@ -2532,496 +2448,580 @@
       "p_hat": 0.625
     },
     {
-      "id": "math-train-geometry-192",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-geometry-226",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-geometry-276",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.25
-    },
-    {
-      "id": "math-train-geometry-366",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-geometry-41",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.625
-    },
-    {
-      "id": "math-train-geometry-483",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-geometry-505",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-geometry-510",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-geometry-558",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-geometry-677",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-geometry-715",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-geometry-781",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-geometry-834",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.375
-    },
-    {
-      "id": "math-train-geometry-99",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-intermediate_algebra-1005",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.375
-    },
-    {
-      "id": "math-train-intermediate_algebra-1006",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.25
-    },
-    {
-      "id": "math-train-intermediate_algebra-1045",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-1079",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-1086",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.125
-    },
-    {
-      "id": "math-train-intermediate_algebra-1091",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-1153",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-1174",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-1187",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.625
-    },
-    {
-      "id": "math-train-intermediate_algebra-1199",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-121",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.375
-    },
-    {
-      "id": "math-train-intermediate_algebra-160",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.125
-    },
-    {
-      "id": "math-train-intermediate_algebra-204",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-intermediate_algebra-320",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.5
-    },
-    {
-      "id": "math-train-intermediate_algebra-398",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-intermediate_algebra-403",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.375
-    },
-    {
-      "id": "math-train-intermediate_algebra-423",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-433",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-499",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.625
-    },
-    {
-      "id": "math-train-intermediate_algebra-51",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.125
-    },
-    {
-      "id": "math-train-intermediate_algebra-510",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.75
-    },
-    {
-      "id": "math-train-intermediate_algebra-521",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.25
-    },
-    {
-      "id": "math-train-intermediate_algebra-565",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-582",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-intermediate_algebra-601",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.375
-    },
-    {
-      "id": "math-train-intermediate_algebra-645",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-70",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-intermediate_algebra-735",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.25
-    },
-    {
-      "id": "math-train-intermediate_algebra-739",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.125
-    },
-    {
-      "id": "math-train-intermediate_algebra-78",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-787",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.375
-    },
-    {
-      "id": "math-train-intermediate_algebra-815",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-intermediate_algebra-827",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-87",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-intermediate_algebra-891",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.5
-    },
-    {
-      "id": "math-train-intermediate_algebra-977",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-number_theory-145",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-number_theory-296",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.5
-    },
-    {
-      "id": "math-train-number_theory-383",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.375
-    },
-    {
-      "id": "math-train-number_theory-484",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-number_theory-535",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.375
-    },
-    {
-      "id": "math-train-number_theory-656",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.25
-    },
-    {
-      "id": "math-train-number_theory-668",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-number_theory-671",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-number_theory-701",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-number_theory-800",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.0
-    },
-    {
-      "id": "math-train-number_theory-812",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-number_theory-833",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.5
-    },
-    {
-      "id": "math-train-number_theory-96",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.625
-    },
-    {
-      "id": "math-train-prealgebra-1069",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.125
-    },
-    {
-      "id": "math-train-prealgebra-156",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.875
-    },
-    {
-      "id": "math-train-prealgebra-380",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.625
-    },
-    {
-      "id": "math-train-prealgebra-970",
+      "id": "math-train-geometry-127",
       "source": "math",
       "level": 5,
       "p_hat": 0.75
     },
     {
-      "id": "math-train-prealgebra-979",
+      "id": "math-train-geometry-176",
       "source": "math",
       "level": 5,
-      "p_hat": 0.375
-    },
-    {
-      "id": "math-train-precalculus-122",
-      "source": "math",
-      "level": 5,
-      "p_hat": 0.375
-    },
-    {
-      "id": "math-train-precalculus-235",
-      "source": "math",
-      "level": 3,
-      "p_hat": 0.625
-    },
-    {
-      "id": "math-train-precalculus-307",
-      "source": "math",
-      "level": 4,
-      "p_hat": 0.25
-    },
-    {
-      "id": "math-train-precalculus-341",
-      "source": "math",
-      "level": 4,
       "p_hat": 0.0
     },
     {
-      "id": "math-train-precalculus-343",
+      "id": "math-train-geometry-267",
       "source": "math",
       "level": 3,
-      "p_hat": 0.375
+      "p_hat": 0.75
     },
     {
-      "id": "math-train-precalculus-38",
+      "id": "math-train-geometry-286",
       "source": "math",
       "level": 4,
-      "p_hat": 0.625
+      "p_hat": 0.5
     },
     {
-      "id": "math-train-precalculus-468",
+      "id": "math-train-geometry-290",
       "source": "math",
-      "level": 4,
+      "level": 5,
       "p_hat": 0.0
     },
     {
-      "id": "math-train-precalculus-534",
+      "id": "math-train-geometry-331",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-geometry-436",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-geometry-449",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-geometry-481",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-geometry-546",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-geometry-552",
       "source": "math",
       "level": 5,
       "p_hat": 0.125
     },
     {
-      "id": "math-train-precalculus-565",
+      "id": "math-train-geometry-553",
       "source": "math",
       "level": 5,
       "p_hat": 0.0
     },
     {
-      "id": "math-train-precalculus-580",
+      "id": "math-train-geometry-572",
       "source": "math",
       "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-geometry-593",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.375
+    },
+    {
+      "id": "math-train-geometry-598",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-geometry-601",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-geometry-640",
+      "source": "math",
+      "level": 4,
       "p_hat": 0.25
     },
     {
-      "id": "math-train-precalculus-611",
+      "id": "math-train-geometry-666",
       "source": "math",
-      "level": 4,
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-geometry-675",
+      "source": "math",
+      "level": 3,
       "p_hat": 0.875
     },
     {
-      "id": "math-train-precalculus-687",
+      "id": "math-train-geometry-691",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.75
+    },
+    {
+      "id": "math-train-geometry-707",
       "source": "math",
       "level": 3,
       "p_hat": 0.0
     },
     {
-      "id": "math-train-precalculus-711",
+      "id": "math-train-geometry-835",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.25
+    },
+    {
+      "id": "math-train-geometry-89",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.625
+    },
+    {
+      "id": "math-train-intermediate_algebra-109",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.375
+    },
+    {
+      "id": "math-train-intermediate_algebra-1155",
       "source": "math",
       "level": 5,
       "p_hat": 0.0
     },
     {
-      "id": "math-train-precalculus-716",
+      "id": "math-train-intermediate_algebra-118",
+      "source": "math",
+      "level": 3,
+      "p_hat": 0.75
+    },
+    {
+      "id": "math-train-intermediate_algebra-1183",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-intermediate_algebra-1226",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-intermediate_algebra-1233",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-intermediate_algebra-1240",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.125
+    },
+    {
+      "id": "math-train-intermediate_algebra-1264",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.125
+    },
+    {
+      "id": "math-train-intermediate_algebra-1276",
+      "source": "math",
+      "level": 3,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-intermediate_algebra-157",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-intermediate_algebra-207",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-intermediate_algebra-23",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.25
+    },
+    {
+      "id": "math-train-intermediate_algebra-232",
       "source": "math",
       "level": 4,
       "p_hat": 0.0
+    },
+    {
+      "id": "math-train-intermediate_algebra-269",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-intermediate_algebra-275",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-intermediate_algebra-334",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-intermediate_algebra-353",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.375
+    },
+    {
+      "id": "math-train-intermediate_algebra-415",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-intermediate_algebra-466",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-intermediate_algebra-549",
+      "source": "math",
+      "level": 3,
+      "p_hat": 0.375
+    },
+    {
+      "id": "math-train-intermediate_algebra-606",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-intermediate_algebra-673",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-intermediate_algebra-706",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-intermediate_algebra-8",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.125
+    },
+    {
+      "id": "math-train-intermediate_algebra-800",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.625
+    },
+    {
+      "id": "math-train-intermediate_algebra-819",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.25
+    },
+    {
+      "id": "math-train-intermediate_algebra-912",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-intermediate_algebra-925",
+      "source": "math",
+      "level": 3,
+      "p_hat": 0.625
+    },
+    {
+      "id": "math-train-intermediate_algebra-966",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-intermediate_algebra-998",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-number_theory-151",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.75
+    },
+    {
+      "id": "math-train-number_theory-298",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.25
+    },
+    {
+      "id": "math-train-number_theory-577",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.25
+    },
+    {
+      "id": "math-train-number_theory-581",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-number_theory-602",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-number_theory-657",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.125
+    },
+    {
+      "id": "math-train-number_theory-72",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.25
+    },
+    {
+      "id": "math-train-number_theory-757",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.25
+    },
+    {
+      "id": "math-train-number_theory-78",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.625
+    },
+    {
+      "id": "math-train-number_theory-85",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-prealgebra-1187",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-prealgebra-170",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-prealgebra-287",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.75
+    },
+    {
+      "id": "math-train-prealgebra-317",
+      "source": "math",
+      "level": 3,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-prealgebra-319",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-prealgebra-420",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-prealgebra-453",
+      "source": "math",
+      "level": 3,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-prealgebra-566",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.25
+    },
+    {
+      "id": "math-train-prealgebra-773",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.25
+    },
+    {
+      "id": "math-train-prealgebra-97",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-prealgebra-976",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-precalculus-104",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-precalculus-148",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.75
+    },
+    {
+      "id": "math-train-precalculus-192",
+      "source": "math",
+      "level": 3,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-precalculus-197",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.125
+    },
+    {
+      "id": "math-train-precalculus-267",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.125
+    },
+    {
+      "id": "math-train-precalculus-314",
+      "source": "math",
+      "level": 3,
+      "p_hat": 0.375
+    },
+    {
+      "id": "math-train-precalculus-325",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.75
+    },
+    {
+      "id": "math-train-precalculus-360",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.125
+    },
+    {
+      "id": "math-train-precalculus-40",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.25
+    },
+    {
+      "id": "math-train-precalculus-418",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.125
+    },
+    {
+      "id": "math-train-precalculus-431",
+      "source": "math",
+      "level": 3,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-precalculus-504",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-precalculus-508",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-precalculus-575",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-precalculus-579",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.625
+    },
+    {
+      "id": "math-train-precalculus-581",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.375
+    },
+    {
+      "id": "math-train-precalculus-582",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.875
+    },
+    {
+      "id": "math-train-precalculus-596",
+      "source": "math",
+      "level": 3,
+      "p_hat": 0.25
+    },
+    {
+      "id": "math-train-precalculus-64",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.5
+    },
+    {
+      "id": "math-train-precalculus-83",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-precalculus-95",
+      "source": "math",
+      "level": 4,
+      "p_hat": 0.0
+    },
+    {
+      "id": "math-train-precalculus-98",
+      "source": "math",
+      "level": 5,
+      "p_hat": 0.375
     }
   ],
   "critic_heldout_seed": 84824705,

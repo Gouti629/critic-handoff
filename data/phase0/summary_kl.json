@@ -1,43 +1,43 @@
 {
   "n_rollouts": 500,
-  "n_tokens": 235844,
-  "token_mean_D": 0.07695958194791261,
-  "D_p50": 8.659742718464258e-07,
-  "D_p90": 0.07891654074192059,
-  "D_p99": 1.5575495719909669,
-  "D_max": 36.280860900878906,
-  "answer_token_fraction": 0.028319567171520156,
-  "answer_share_of_D": 0.062397340147944146,
-  "top1pct_share_of_D": 0.5462154034276188,
-  "mean_D_correct": 0.08147728243240329,
-  "mean_D_wrong": 0.07229692267827421,
-  "n_correct_rollouts": 353,
-  "n_wrong_rollouts": 147,
-  "mean_r": -0.071099991134522,
-  "rollouts_without_boxed": 80,
-  "truncated_rollouts": 80,
-  "truncated_correct_rollouts": 1,
+  "n_tokens": 278601,
+  "token_mean_D": 0.07037614337799741,
+  "D_p50": 8.386448939745605e-07,
+  "D_p90": 0.06872322410345078,
+  "D_p99": 1.3794567584991455,
+  "D_max": 36.339439392089844,
+  "answer_token_fraction": 0.0280006173703612,
+  "answer_share_of_D": 0.06874263290653934,
+  "top1pct_share_of_D": 0.5625952637798685,
+  "mean_D_correct": 0.07416041102559616,
+  "mean_D_wrong": 0.06610394973075069,
+  "n_correct_rollouts": 380,
+  "n_wrong_rollouts": 120,
+  "mean_r": -0.06368932540069729,
+  "rollouts_without_boxed": 17,
+  "truncated_rollouts": 19,
+  "truncated_correct_rollouts": 0,
   "by_source": {
     "gsm8k": {
-      "n_tokens": 77732,
-      "token_mean_D": 0.11726063452901536,
-      "answer_share_of_D": 0.110032350597351
+      "n_tokens": 75661,
+      "token_mean_D": 0.11780363972059935,
+      "answer_share_of_D": 0.126424703812521
     },
     "math": {
-      "n_tokens": 158112,
-      "token_mean_D": 0.05714652905354484,
-      "answer_share_of_D": 0.014343991530477261
+      "n_tokens": 202940,
+      "token_mean_D": 0.05269401170963433,
+      "answer_share_of_D": 0.020665040612635084
     }
   },
   "gates": {
     "mean_token_kl": {
-      "value": 0.07695958194791261,
+      "value": 0.07037614337799741,
       "threshold": 0.01,
       "op": ">=",
       "passed": true
     },
     "answer_kl_share": {
-      "value": 0.062397340147944146,
+      "value": 0.06874263290653934,
       "threshold": 0.5,
       "op": "<=",
       "passed": true
@@ -45,8 +45,8 @@
   },
   "passed": true,
   "scoring": {
-    "forward_seconds": 26.2,
-    "batches": 39,
+    "forward_seconds": 119.1,
+    "batches": 72,
     "device": "cuda",
     "backend": "cuda"
   }

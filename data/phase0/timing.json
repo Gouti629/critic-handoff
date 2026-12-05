@@ -1,35 +1,35 @@
 {
   "teacher": {
-    "wall_seconds": 358.1,
-    "new_tokens": 3645281,
-    "generation_seconds": 295.5,
-    "new_tokens_per_s": 12337.2,
-    "finished_at": "2026-12-04T00:23:58+00:00"
+    "wall_seconds": 2129.6,
+    "new_tokens": 4210625,
+    "generation_seconds": 1875.5,
+    "new_tokens_per_s": 2245.1,
+    "finished_at": "2026-12-04T19:47:34+00:00"
   },
   "kl": {
-    "wall_seconds": 38.4,
+    "wall_seconds": 132.0,
     "new_tokens": 0,
-    "scored_tokens": 235844,
-    "forward_seconds": 26.2,
-    "scored_tokens_per_s": 9015.1,
-    "finished_at": "2026-12-04T00:24:43+00:00"
+    "scored_tokens": 278601,
+    "forward_seconds": 119.1,
+    "scored_tokens_per_s": 2338.6,
+    "finished_at": "2026-12-04T19:49:52+00:00"
   },
   "eval": {
-    "wall_seconds": 257.9,
-    "new_tokens": 2713576,
-    "generation_seconds": 185.0,
-    "new_tokens_per_s": 14668.0,
-    "finished_at": "2026-12-04T00:29:07+00:00"
+    "wall_seconds": 1181.1,
+    "new_tokens": 3025800,
+    "generation_seconds": 1103.7,
+    "new_tokens_per_s": 2741.5,
+    "finished_at": "2026-12-04T20:09:39+00:00"
   },
   "filter": {
-    "wall_seconds": 3580.6,
-    "new_tokens": 47270475,
-    "generation_seconds": 3424.6,
-    "prompts_sampled": 13054,
-    "shards_written": 7,
-    "prompts_done_before": 0,
+    "wall_seconds": 3638.2,
+    "new_tokens": 34885764,
+    "generation_seconds": 3219.5,
+    "prompts_sampled": 8054,
+    "shards_written": 9,
+    "prompts_done_before": 5000,
     "recovered_from_shards": 0,
-    "new_tokens_per_s": 13803.3,
-    "finished_at": "2026-12-04T01:28:54+00:00"
+    "new_tokens_per_s": 10835.6,
+    "finished_at": "2026-12-05T00:27:46+00:00"
   }
 }

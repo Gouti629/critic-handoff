@@ -5,14 +5,14 @@
   "sampling": {
     "temperature": 1.0,
     "top_p": 1.0,
-    "max_new_tokens": 1024,
+    "max_new_tokens": 2048,
     "seed": 0
   },
   "samples_per_prompt": 4,
   "limit": null,
   "code_sandbox": null,
-  "results_file": "eval_step0/quick_eval_2026-12-04_00-29-05.json",
-  "wall_seconds": 209.7,
+  "results_file": "eval_step0/quick_eval_2026-12-04_20-09-37.json",
+  "wall_seconds": 1129.4,
   "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
   "dataset_revisions": {
     "HuggingFaceH4/MATH-500": "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be",
@@ -38,38 +38,38 @@
   "evals": {
     "math500": {
       "metric": "mean@4",
-      "score": 0.6405,
+      "score": 0.715,
       "n": 500,
       "samples_per_prompt": 4,
       "errored": 0,
       "failure_types": {
-        "correct": 320,
-        "format_error": 120,
-        "wrong_answer": 60
+        "correct": 362,
+        "wrong_answer": 95,
+        "format_error": 43
       },
-      "generated_tokens": 1218575,
-      "generation_seconds": 93.3,
-      "tokens_per_second": 13056.5,
-      "stderr": 0.019104960062716593,
-      "truncation_rate": 0.248,
-      "truncated_correct_rate": 0.0025
+      "generated_tokens": 1513538,
+      "generation_seconds": 721.2,
+      "tokens_per_second": 2098.7,
+      "stderr": 0.017281414716080926,
+      "truncation_rate": 0.0835,
+      "truncated_correct_rate": 0.0
     },
     "gsm8k": {
       "metric": "mean@4",
-      "score": 0.823,
+      "score": 0.8203,
       "n": 1319,
       "samples_per_prompt": 4,
       "errored": 0,
       "failure_types": {
-        "correct": 1084,
-        "wrong_answer": 229,
-        "format_error": 6
+        "wrong_answer": 226,
+        "correct": 1091,
+        "format_error": 2
       },
-      "generated_tokens": 1495001,
-      "generation_seconds": 91.7,
-      "tokens_per_second": 16308.6,
-      "stderr": 0.008582048193452634,
-      "truncation_rate": 0.0018953752843062926,
+      "generated_tokens": 1512262,
+      "generation_seconds": 382.5,
+      "tokens_per_second": 3953.7,
+      "stderr": 0.008603019279739584,
+      "truncation_rate": 0.0003790750568612585,
       "truncated_correct_rate": 0.0
     }
   }

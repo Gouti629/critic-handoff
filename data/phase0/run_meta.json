@@ -2,22 +2,29 @@
   "stages": {
     "teacher": {
       "stage": "teacher",
-      "started_at": "2026-12-04T00:18:00+00:00",
+      "started_at": "2026-12-04T19:12:04+00:00",
       "argv": [
         "/content/critic-handoff/scripts/phase0.py",
         "teacher",
         "--config",
         "configs/phase0.yaml",
+        "run_dir=runs/phase0_2048",
+        "kl.max_tokens_per_batch=8192",
+        "filter.shard_size=1000",
         "--hf_repo",
         "gouti3190/critic-handoff-runs"
       ],
       "git": {
-        "commit": "cc0477ad1f790156ac5cf12b174d697d7da6655d",
+        "commit": "1550e56987eac96718dffd97eed8dfa80d11ee49",
         "dirty": true,
         "branch": "main"
       },
       "config_path": "configs/phase0.yaml",
-      "overrides": [],
+      "overrides": [
+        "run_dir=runs/phase0_2048",
+        "kl.max_tokens_per_batch=8192",
+        "filter.shard_size=1000"
+      ],
       "config": {
         "model": {
           "name": "Qwen/Qwen3-1.7B",
@@ -29,7 +36,7 @@
         "sampling": {
           "temperature": 1.0,
           "top_p": 1.0,
-          "max_new_tokens": 1024,
+          "max_new_tokens": 2048,
           "seed": 0
         },
         "engine": {
@@ -65,7 +72,7 @@
               "prompts_per_step": 32
             }
           ],
-          "shard_size": 2000
+          "shard_size": 1000
         },
         "teacher_check": {
           "num_prompts": 500,
@@ -115,10 +122,10 @@
           "num_workers": 8,
           "timeout_s": 10
         },
-        "run_dir": "runs/phase0",
+        "run_dir": "runs/phase0_2048",
         "limit": null,
         "kl": {
-          "max_tokens_per_batch": 16384,
+          "max_tokens_per_batch": 8192,
           "max_batch_size": 16,
           "chunk_size": 64
         },
@@ -129,7 +136,7 @@
       "platform": {
         "backend": "cuda",
         "device": "cuda",
-        "gpu_name": "NVIDIA A100-SXM4-40GB",
+        "gpu_name": "NVIDIA L4",
         "gpu_count": 1,
         "torch": "2.14.0+cu130",
         "cuda_version": "13.0",
@@ -161,27 +168,34 @@
       },
       "grader_id": "eval_anything.rewards.scorers.math_verify|eval-anything==0.2.0|math-verify==0.9.0",
       "status": "done",
-      "finished_at": "2026-12-04T00:23:58+00:00",
-      "wall_seconds": 358.1
+      "finished_at": "2026-12-04T19:47:34+00:00",
+      "wall_seconds": 2129.6
     },
     "kl": {
       "stage": "kl",
-      "started_at": "2026-12-04T00:24:05+00:00",
+      "started_at": "2026-12-04T19:47:40+00:00",
       "argv": [
         "/content/critic-handoff/scripts/phase0.py",
         "kl",
         "--config",
         "configs/phase0.yaml",
+        "run_dir=runs/phase0_2048",
+        "kl.max_tokens_per_batch=8192",
+        "filter.shard_size=1000",
         "--hf_repo",
         "gouti3190/critic-handoff-runs"
       ],
       "git": {
-        "commit": "cc0477ad1f790156ac5cf12b174d697d7da6655d",
+        "commit": "1550e56987eac96718dffd97eed8dfa80d11ee49",
         "dirty": true,
         "branch": "main"
       },
       "config_path": "configs/phase0.yaml",
-      "overrides": [],
+      "overrides": [
+        "run_dir=runs/phase0_2048",
+        "kl.max_tokens_per_batch=8192",
+        "filter.shard_size=1000"
+      ],
       "config": {
         "model": {
           "name": "Qwen/Qwen3-1.7B",
@@ -193,7 +207,7 @@
         "sampling": {
           "temperature": 1.0,
           "top_p": 1.0,
-          "max_new_tokens": 1024,
+          "max_new_tokens": 2048,
           "seed": 0
         },
         "engine": {
@@ -229,7 +243,7 @@
               "prompts_per_step": 32
             }
           ],
-          "shard_size": 2000
+          "shard_size": 1000
         },
         "teacher_check": {
           "num_prompts": 500,
@@ -279,10 +293,10 @@
           "num_workers": 8,
           "timeout_s": 10
         },
-        "run_dir": "runs/phase0",
+        "run_dir": "runs/phase0_2048",
         "limit": null,
         "kl": {
-          "max_tokens_per_batch": 16384,
+          "max_tokens_per_batch": 8192,
           "max_batch_size": 16,
           "chunk_size": 64
         },
@@ -293,7 +307,7 @@
       "platform": {
         "backend": "cuda",
         "device": "cuda",
-        "gpu_name": "NVIDIA A100-SXM4-40GB",
+        "gpu_name": "NVIDIA L4",
         "gpu_count": 1,
         "torch": "2.14.0+cu130",
         "cuda_version": "13.0",
@@ -325,27 +339,34 @@
       },
       "grader_id": "eval_anything.rewards.scorers.math_verify|eval-anything==0.2.0|math-verify==0.9.0",
       "status": "done",
-      "finished_at": "2026-12-04T00:24:43+00:00",
-      "wall_seconds": 38.4
+      "finished_at": "2026-12-04T19:49:52+00:00",
+      "wall_seconds": 132.0
     },
     "eval": {
       "stage": "eval",
-      "started_at": "2026-12-04T00:24:49+00:00",
+      "started_at": "2026-12-04T19:49:58+00:00",
       "argv": [
         "/content/critic-handoff/scripts/phase0.py",
         "eval",
         "--config",
         "configs/phase0.yaml",
+        "run_dir=runs/phase0_2048",
+        "kl.max_tokens_per_batch=8192",
+        "filter.shard_size=1000",
         "--hf_repo",
         "gouti3190/critic-handoff-runs"
       ],
       "git": {
-        "commit": "cc0477ad1f790156ac5cf12b174d697d7da6655d",
+        "commit": "1550e56987eac96718dffd97eed8dfa80d11ee49",
         "dirty": true,
         "branch": "main"
       },
       "config_path": "configs/phase0.yaml",
-      "overrides": [],
+      "overrides": [
+        "run_dir=runs/phase0_2048",
+        "kl.max_tokens_per_batch=8192",
+        "filter.shard_size=1000"
+      ],
       "config": {
         "model": {
           "name": "Qwen/Qwen3-1.7B",
@@ -357,7 +378,7 @@
         "sampling": {
           "temperature": 1.0,
           "top_p": 1.0,
-          "max_new_tokens": 1024,
+          "max_new_tokens": 2048,
           "seed": 0
         },
         "engine": {
@@ -393,7 +414,7 @@
               "prompts_per_step": 32
             }
           ],
-          "shard_size": 2000
+          "shard_size": 1000
         },
         "teacher_check": {
           "num_prompts": 500,
@@ -443,10 +464,10 @@
           "num_workers": 8,
           "timeout_s": 10
         },
-        "run_dir": "runs/phase0",
+        "run_dir": "runs/phase0_2048",
         "limit": null,
         "kl": {
-          "max_tokens_per_batch": 16384,
+          "max_tokens_per_batch": 8192,
           "max_batch_size": 16,
           "chunk_size": 64
         },
@@ -457,7 +478,7 @@
       "platform": {
         "backend": "cuda",
         "device": "cuda",
-        "gpu_name": "NVIDIA A100-SXM4-40GB",
+        "gpu_name": "NVIDIA L4",
         "gpu_count": 1,
         "torch": "2.14.0+cu130",
         "cuda_version": "13.0",
@@ -489,27 +510,32 @@
       },
       "grader_id": "eval_anything.rewards.scorers.math_verify|eval-anything==0.2.0|math-verify==0.9.0",
       "status": "done",
-      "finished_at": "2026-12-04T00:29:07+00:00",
-      "wall_seconds": 257.9
+      "finished_at": "2026-12-04T20:09:39+00:00",
+      "wall_seconds": 1181.1
     },
     "filter": {
       "stage": "filter",
-      "started_at": "2026-12-04T00:29:13+00:00",
+      "started_at": "2026-12-04T23:27:07+00:00",
       "argv": [
-        "/content/critic-handoff/scripts/phase0.py",
+        "scripts/phase0.py",
         "filter",
-        "--config",
-        "configs/phase0.yaml",
+        "run_dir=runs/phase0_2048",
+        "kl.max_tokens_per_batch=8192",
+        "filter.shard_size=1000",
         "--hf_repo",
         "gouti3190/critic-handoff-runs"
       ],
       "git": {
-        "commit": "cc0477ad1f790156ac5cf12b174d697d7da6655d",
+        "commit": "1550e56987eac96718dffd97eed8dfa80d11ee49",
         "dirty": true,
         "branch": "main"
       },
       "config_path": "configs/phase0.yaml",
-      "overrides": [],
+      "overrides": [
+        "run_dir=runs/phase0_2048",
+        "kl.max_tokens_per_batch=8192",
+        "filter.shard_size=1000"
+      ],
       "config": {
         "model": {
           "name": "Qwen/Qwen3-1.7B",
@@ -521,7 +547,7 @@
         "sampling": {
           "temperature": 1.0,
           "top_p": 1.0,
-          "max_new_tokens": 1024,
+          "max_new_tokens": 2048,
           "seed": 0
         },
         "engine": {
@@ -557,7 +583,7 @@
               "prompts_per_step": 32
             }
           ],
-          "shard_size": 2000
+          "shard_size": 1000
         },
         "teacher_check": {
           "num_prompts": 500,
@@ -607,10 +633,10 @@
           "num_workers": 8,
           "timeout_s": 10
         },
-        "run_dir": "runs/phase0",
+        "run_dir": "runs/phase0_2048",
         "limit": null,
         "kl": {
-          "max_tokens_per_batch": 16384,
+          "max_tokens_per_batch": 8192,
           "max_batch_size": 16,
           "chunk_size": 64
         },
@@ -653,8 +679,8 @@
       },
       "grader_id": "eval_anything.rewards.scorers.math_verify|eval-anything==0.2.0|math-verify==0.9.0",
       "status": "done",
-      "finished_at": "2026-12-04T01:28:54+00:00",
-      "wall_seconds": 3580.6
+      "finished_at": "2026-12-05T00:27:46+00:00",
+      "wall_seconds": 3638.2
     }
   }
 }
