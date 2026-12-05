@@ -138,8 +138,10 @@ def env(phase_a_cfg, tmp_path, monkeypatch):
     files.mkdir()
     (files / "pool.jsonl").write_text("".join(json.dumps({"id": ex["id"], "source": ex["source"], "level": ex["level"],
                                                           "p_hat": 0.5}) + "\n" for ex in pool), encoding="utf-8")
+    # promote_phase0.py's format: id strings, except critic_heldout, which holds {id, source, level, p_hat} records
     (files / "heldout.json").write_text(json.dumps({"math500": ["math500-0"], "gsm8k_test": ["gsm8k-test-0"],
-                                                    "critic_heldout": ["gsm8k-train-99"],
+                                                    "critic_heldout": [{"id": "gsm8k-train-99", "source": "gsm8k",
+                                                                        "level": None, "p_hat": 0.375}],
                                                     "revisions": revisions(cfg)}), encoding="utf-8")
     (files / "step0.json").write_text(json.dumps({
         "step": 0, "adapter": None, "model": cfg["model"]["name"], "model_revision": cfg["model"]["revision"],
@@ -301,6 +303,15 @@ def test_the_shipped_exclusions_are_in_the_committed_pool(phase_a_cfg):
     """A misspelt id in configs/phaseA.yaml would stop the GPU run at start (load_pool); catch it here."""
     tc = phase_a_cfg["train"]
     assert set(tc["exclude_ids"]) <= {row["id"] for row in read_rows(resolve_path(tc["pool_file"]))}
+
+
+def test_heldout_ids_reads_the_committed_heldout_file():
+    """promote_phase0.py writes math500 and gsm8k_test as id strings, critic_heldout as records."""
+    heldout = json.loads(resolve_path("data/heldout.json").read_text(encoding="utf-8"))
+    ids = {key: train_opsd.heldout_ids(heldout.get(key)) for key in ("math500", "gsm8k_test", "critic_heldout")}
+    for key, values in ids.items():
+        assert values and all(isinstance(i, str) for i in values), key
+    assert len(ids["critic_heldout"]) == 200
 
 
 def test_refuses_to_resume_another_run_but_accepts_operational_changes(env):
@@ -499,7 +510,7 @@ def test_load_pool_joins_by_id_and_guards_the_ids(env):
     env.cfg["train"]["exclude_ids"] = ["gsm8k-train-1"]
     heldout_path = env.files / "heldout.json"
     heldout = json.loads(heldout_path.read_text(encoding="utf-8"))
-    heldout["critic_heldout"].append("gsm8k-train-1")
+    heldout["critic_heldout"].append({"id": "gsm8k-train-1", "source": "gsm8k", "level": None, "p_hat": 0.5})
     heldout_path.write_text(json.dumps(heldout), encoding="utf-8")
     with pytest.raises(ValueError, match="held-out"):
         train_opsd.load_pool(env.cfg)

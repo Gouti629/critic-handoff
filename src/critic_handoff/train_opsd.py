@@ -220,6 +220,12 @@ def keep_rows(path: str | os.PathLike, keep: Callable[[Mapping], bool]) -> None:
         _rewrite_rows(path, kept)
 
 
+def heldout_ids(entries) -> list[str]:
+    """IDs from a data/heldout.json list: math500/gsm8k_test hold id strings, critic_heldout holds
+    {id, source, level, p_hat} records (promote_phase0.py)."""
+    return [e["id"] if isinstance(e, Mapping) else e for e in entries or []]
+
+
 def load_pool(cfg: Mapping) -> tuple[list[dict], dict]:
     """train.pool_file ({id, source, level, p_hat}) joined by id with the train pool, minus train.exclude_ids,
     sorted by id; the prompt order is built from it. The checks cover every id the file lists, excluded ones
@@ -241,7 +247,7 @@ def load_pool(cfg: Mapping) -> tuple[list[dict], dict]:
     if heldout.get("revisions") is not None and heldout["revisions"] != config_revisions(cfg):
         raise ValueError(f"{heldout_path} was made at revisions {heldout['revisions']}, but the config pins "
                          f"{config_revisions(cfg)}: its row-index ids would name other questions")
-    held = {i for key in ("math500", "gsm8k_test", "critic_heldout") for i in heldout.get(key) or []}
+    held = {i for key in ("math500", "gsm8k_test", "critic_heldout") for i in heldout_ids(heldout.get(key))}
     leaked = sorted(set(ids) & held)
     if leaked:
         raise ValueError(f"{len(leaked)} held-out ids ({heldout_path.name}) are in {pool_path.name}: {leaked[:5]}")
