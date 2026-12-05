@@ -109,6 +109,21 @@ def test_load_eval_configs(cfg):
     assert with_code[-1]["scorer"] == "code_exec"
 
 
+def test_summarize_eval_reports_accuracy_on_finished_samples():
+    results = {"m": {"metric": "mean@2", "score": 0.75, "n": 2}, "cut": {"metric": "mean@1", "score": 1.0, "n": 1}}
+    examples = {
+        "m": [{"score": 0.5, "samples": [{"truncated": True, "score": 1.0}, {"truncated": False, "score": 0.0}]},
+              {"score": 1.0, "samples": [{"truncated": False, "score": 1.0}, {"truncated": False, "score": 1.0}]}],
+        "cut": [{"score": 1.0, "samples": [{"truncated": True, "score": 1.0}]}],
+    }
+    summary = evaluation.summarize_eval(results, examples)
+    m = summary["m"]
+    assert m["finished_accuracy"] == pytest.approx(2 / 3)  # correct among the 3 samples that were not cut off
+    assert (m["truncation_rate"], m["truncated_correct_rate"]) == (0.25, 0.25)
+    assert summary["cut"]["finished_accuracy"] is None  # every sample truncated
+    assert "finished_accuracy" not in evaluation.summarize_eval(results)["m"]  # needs per-example results
+
+
 def test_check_eval_configs_rejects_drift():
     good = {"name": "m", "scorer": "math_verify", "system_prompt": prompts.SYSTEM_PROMPT}
     evaluation.check_eval_configs([good])

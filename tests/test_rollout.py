@@ -101,6 +101,35 @@ def test_generate_seed_forms(fake_vllm):
         rollout.generate(llm, ["a", "b"], 2, [1], 8, temperature=0.5, top_p=0.9)
 
 
+class LogprobLLM(FakeLLM):
+    """Returns vLLM-style log-probs when SamplingParams asks for them: one {token_id: Logprob} per token."""
+
+    def __init__(self, broken=False, **kwargs):
+        super().__init__(**kwargs)
+        self.broken = broken
+
+    def generate(self, inputs, sampling, **kwargs):
+        outputs = super().generate(inputs, sampling, **kwargs)
+        for out in outputs:
+            for c in out.outputs:
+                c.logprobs = [{t: SimpleNamespace(logprob=-0.1 * (k + 1), rank=1)} for k, t in enumerate(c.token_ids)]
+                if self.broken:
+                    c.logprobs = c.logprobs[:-1]
+        return outputs
+
+
+def test_generate_can_return_the_samplers_log_probs(fake_vllm):
+    llm = LogprobLLM()
+    out = rollout.generate(llm, [[1, 2]], 3, [5], 16, temperature=1.0, top_p=1.0, return_logprobs=True)
+    assert all(sp.logprobs == 0 for sp in llm.calls[-1][1])  # only the sampled token's log-prob
+    assert [s["logprobs"] for s in out[0]] == [pytest.approx([-0.1 * (k + 1) for k in range(j + 1)]) for j in range(3)]
+    plain = rollout.generate(llm, [[1, 2]], 3, [5], 16, temperature=1.0, top_p=1.0)
+    assert not hasattr(llm.calls[-1][1][0], "logprobs") and "logprobs" not in plain[0][0]  # Phase 0 unchanged
+    with pytest.raises(RuntimeError, match="log-prob entries"):
+        rollout.generate(LogprobLLM(broken=True), [[1, 2]], 2, [5], 16, temperature=1.0, top_p=1.0,
+                         return_logprobs=True)
+
+
 def test_lora_request_is_stable_and_tracks_weights(fake_vllm, tmp_path):
     llm = FakeLLM()
     adapter = tmp_path / "adapter"

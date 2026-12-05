@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from critic_handoff import data, grading, prompts, runmeta
+from critic_handoff.batching import token_budget_batches
 from critic_handoff.config import DEFAULT_CONFIG, ConfigError, derive_seed, load_config, resolve_path
 
 logger = logging.getLogger("phase0")
@@ -121,25 +122,6 @@ def check_prompt_lengths(prompt_ids: Sequence[Sequence[int]], examples: Sequence
     if short_budget:
         logger.warning("%d prompts leave less than max_new_tokens before max_model_len (generation will be cut "
                        "at max_model_len): %s", len(short_budget), short_budget[:10])
-
-
-def token_budget_batches(lengths: Sequence[tuple[int, int]], max_tokens: int, max_batch: int) -> list[list[int]]:
-    """Group item indices, shortest first, so batch_size * (max prompt + max completion) <= max_tokens."""
-    order = sorted(range(len(lengths)), key=lambda i: (lengths[i][0] + lengths[i][1], i))
-    batches: list[list[int]] = []
-    current: list[int] = []
-    cur_p = cur_c = 0
-    for i in order:
-        p, c = lengths[i]
-        new_p, new_c = max(cur_p, p), max(cur_c, c)
-        if current and ((len(current) + 1) * (new_p + new_c) > max_tokens or len(current) >= max_batch):
-            batches.append(current)
-            current, new_p, new_c = [], p, c
-        current.append(i)
-        cur_p, cur_c = new_p, new_c
-    if current:
-        batches.append(current)
-    return batches
 
 
 def write_parquet_atomic(table, path: Path) -> None:

@@ -233,7 +233,12 @@ def ensure_code_sandbox(mode: str | None) -> str:
 
 
 def summarize_eval(results: Mapping, examples: Mapping | None = None) -> dict:
-    """Per eval: metric, score, n, standard error over prompts, truncation rate, throughput."""
+    """Per eval: metric, score, n, standard error over prompts, truncation rate, throughput.
+
+    With the per-example results (``examples``) it adds the standard error, truncation_rate,
+    truncated_correct_rate and finished_accuracy: the share of correct samples among those that were not
+    truncated (None if every sample was).
+    """
     out = {}
     for name, r in results.items():
         timing = r.get("timing") or {}
@@ -263,6 +268,10 @@ def summarize_eval(results: Mapping, examples: Mapping | None = None) -> dict:
             entry["truncated_correct_rate"] = (
                 sum(bool(s["truncated"]) and float(s.get("score") or 0.0) >= 1.0 for s in samples) / len(samples)
                 if samples else None
+            )
+            finished = [s for s in samples if not s["truncated"]]
+            entry["finished_accuracy"] = (
+                sum(float(s.get("score") or 0.0) >= 1.0 for s in finished) / len(finished) if finished else None
             )
         out[name] = entry
     return out

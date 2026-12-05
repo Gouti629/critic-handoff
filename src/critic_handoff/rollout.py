@@ -48,10 +48,8 @@ def make_llm(cfg: Mapping, enable_lora: bool = False):
     return LLM(**kwargs)
 
 
-def lora_request(adapter_path: str | os.PathLike):
-    """LoRARequest whose int id is stable for a given path + weights, and changes when weights change."""
-    from vllm.lora.request import LoRARequest
-
+def adapter_sha256(adapter_path: str | os.PathLike) -> str:
+    """sha256 of a LoRA adapter directory's weights file (identifies the exact weights vLLM is given)."""
     path = os.path.abspath(adapter_path)
     weights = next(
         (os.path.join(path, f) for f in _ADAPTER_WEIGHT_FILES if os.path.isfile(os.path.join(path, f))), None
@@ -62,9 +60,38 @@ def lora_request(adapter_path: str | os.PathLike):
     with open(weights, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
-    digest = h.hexdigest()
+    return h.hexdigest()
+
+
+def lora_request(adapter_path: str | os.PathLike):
+    """LoRARequest whose int id is stable for a given path + weights, and changes when weights change."""
+    from vllm.lora.request import LoRARequest
+
+    path = os.path.abspath(adapter_path)
+    digest = adapter_sha256(path)
     lora_id = int(hashlib.sha256(f"{path}|{digest}".encode()).hexdigest()[:8], 16) % (2**31 - 1) + 1
     return LoRARequest(f"{os.path.basename(path) or 'adapter'}-{digest[:8]}", lora_id, path)
+
+
+def _sampled_logprobs(completion) -> list[float]:
+    """Log-prob of each sampled token, from a completion generated with SamplingParams(logprobs=0).
+
+    vLLM returns one {token_id: Logprob} mapping per generated token; with logprobs=0 it holds just the sampled
+    token. (vLLM computes these from the raw logits; at temperature 1 and top_p 1 they are the sampling
+    distribution's.)
+    """
+    token_ids, entries = list(completion.token_ids), completion.logprobs
+    if entries is None or len(entries) != len(token_ids):
+        got = None if entries is None else len(entries)
+        raise RuntimeError(f"vLLM returned {got} log-prob entries for {len(token_ids)} sampled tokens")
+    out = []
+    for token, entry in zip(token_ids, entries):
+        try:
+            value = entry[token]
+        except (KeyError, IndexError, TypeError):
+            raise RuntimeError(f"vLLM log-probs have no entry for the sampled token {token}") from None
+        out.append(float(getattr(value, "logprob", value)))
+    return out
 
 
 def generate(
@@ -78,17 +105,22 @@ def generate(
     temperature: float,
     top_p: float,
     use_tqdm: bool = True,
+    return_logprobs: bool = False,
 ) -> Rollouts:
     """Sample ``n`` completions per prompt in ONE ``llm.generate`` call.
 
     prompts: strings, or token-id lists (sent as TokensPrompt, so scoring later sees identical tokens).
     seed: one int for all prompts, one int per prompt, or None (engine seed only).
     Returns, per prompt, a list of ``{"text", "token_ids", "finish_reason"}`` (``.stats`` has throughput).
+    return_logprobs=True samples with SamplingParams(logprobs=0) and adds ``"logprobs"``: the sampler's
+    log-prob of each sampled token.
     """
     from vllm import SamplingParams
 
+    extra = {"logprobs": 0} if return_logprobs else {}
+
     def params(s: int | None) -> SamplingParams:
-        return SamplingParams(n=n, temperature=temperature, top_p=top_p, max_tokens=max_tokens, seed=s)
+        return SamplingParams(n=n, temperature=temperature, top_p=top_p, max_tokens=max_tokens, seed=s, **extra)
 
     if seed is None or isinstance(seed, numbers.Integral):
         sampling = params(None if seed is None else int(seed))
@@ -114,9 +146,10 @@ def generate(
         for completion in sorted(out.outputs, key=lambda c: c.index):
             token_ids = list(completion.token_ids)
             new_tokens += len(token_ids)
-            samples.append(
-                {"text": completion.text, "token_ids": token_ids, "finish_reason": completion.finish_reason}
-            )
+            sample_out = {"text": completion.text, "token_ids": token_ids, "finish_reason": completion.finish_reason}
+            if return_logprobs:
+                sample_out["logprobs"] = _sampled_logprobs(completion)
+            samples.append(sample_out)
         result.append(samples)
     if len(result) != len(prompts):
         raise RuntimeError(f"vLLM returned {len(result)} outputs for {len(prompts)} prompts")
@@ -142,9 +175,12 @@ def sample(
     n: int,
     seed: int | Sequence[int] | None,
     lora_path: str | os.PathLike | None = None,
+    *,
+    return_logprobs: bool = False,
 ) -> Rollouts:
     """generate() with temperature, top_p and max_new_tokens taken from cfg["sampling"]."""
     s = cfg["sampling"]
     return generate(
-        llm, prompts, n, seed, s["max_new_tokens"], lora_path, temperature=s["temperature"], top_p=s["top_p"]
+        llm, prompts, n, seed, s["max_new_tokens"], lora_path, temperature=s["temperature"], top_p=s["top_p"],
+        return_logprobs=return_logprobs,
     )

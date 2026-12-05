@@ -12,7 +12,7 @@ dependencies = [
     # On ROCm, install the ROCm builds of torch and vLLM first (see README); these loose pins then accept them.
     "torch>=2.4",
     "transformers>=4.51",  # first release with Qwen3
-    "peft>=0.13",
+    "peft>=0.13",  # Phase A LoRA: disable_adapter() for the teacher, safetensors save_pretrained for vLLM
     "vllm>=0.8.5; sys_platform == 'linux'",  # vLLM is Linux-only; tests never import it
     "datasets>=3.0",
     "pyarrow>=15",

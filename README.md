@@ -3,12 +3,14 @@
 Compares on-policy self-distillation (OPSD) with a PPO handoff on **Qwen3-1.7B** (thinking off everywhere).
 In OPSD the teacher is the same model, given the reference solution in its prompt.
 
-**Status: Phase 0 (inference only) is implemented.** It checks that the experiment is worth running, builds
-the training set and records step-0 baselines. The training phases (A: OPSD, B: PPO handoff) are TODO stubs.
+**Status.** Phase 0 (inference only) is done: it checked that the experiment is worth running, built the
+training set and recorded step-0 baselines (`data/`). Phase A (OPSD training, arms van and sq) is implemented
+and tested on CPU but has not run on a GPU yet: start with its pilot (see "Phase A"). Phase B (PPO handoff) and
+the critic are TODO stubs.
 
 ## Setup
 
-Requirements: Python >= 3.10 (math-verify needs it) and Linux with one GPU for the Phase 0 stages. Tests run
+Requirements: Python >= 3.10 (math-verify needs it) and Linux with one GPU for Phase 0 and Phase A. Tests run
 anywhere on CPU.
 
 ```bash
@@ -105,6 +107,105 @@ It refuses to run if any stage used a different `PROMPT_VERSION`, grader or mode
 current code and configs, if teacher/kl/filter are missing or unfinished, or if the run was a smoke run.
 `heldout.json` and the provenance block record the revisions the IDs refer to.
 
+## Phase A: OPSD training
+
+On-policy self-distillation of Qwen3-1.7B with a LoRA policy. Two arms, each run for 100 steps with seeds 0
+and 1: **van** (forward-KL OPSD) and **sq** (squared-KL OPSD: the same per-token KL, weighted by its normalized
+size). Every setting is in `configs/phaseA.yaml`; the loop is `src/critic_handoff/train_opsd.py`, the loss
+`losses.py`.
+
+One frozen bf16 base model on one GPU plays both roles:
+- **student/policy** = base + LoRA adapter (r 64, alpha 128, dropout 0, the q/k/v/o and MLP projections, fp32
+  LoRA weights), prompted with the question;
+- **teacher** = the same model with the adapter disabled, prompted with the question and its reference solution.
+  It never generates; it only scores the student's tokens, under `no_grad`;
+- **rollouts** come from vLLM in the same process (`engine.gpu_memory_utilization: 0.40`), sampling with the
+  adapter being trained.
+
+Each step takes 32 prompts x 4 rollouts (T=1.0, top_p=1.0, up to 2048 new tokens, thinking off) from
+`data/filtered_pool.jsonl` (5,117 prompts, selected by Phase 0 at the 2048-token cap) minus `train.exclude_ids`
+(one prompt; see Decisions). That leaves 5,116 prompts, more than the 3,200 a 100-step run uses, so no prompt
+repeats.
+The rollouts are graded, then scored by the teacher and the student in micro-batches of at most 8192 padded
+tokens, followed by one AdamW update on the LoRA weights (lr 5.0e-6, 10 warmup steps then constant, gradient
+clip 1.0). The loss, per completion position t over the whole vocabulary:
+
+```
+D_t = KL(p_T(. | x, y*, y_<t) || p_S(. | x, y_<t))
+van: L = sum_t D_t / N                          N = completion tokens in the step
+sq:  L = sum_t sg(D_t) D_t / sum_t sg(D_t)      = sum_t w_t D_t / N with w_t = sg(D_t) / mean(sg(D))
+```
+
+Prompt order and rollout seeds come from `train.seed` alone, so van and sq with the same seed see the same
+prompts with the same random streams (common random numbers).
+
+### Commands
+
+The GPU pilot first: 5 steps, with a 50-example eval at step 5.
+
+```bash
+python scripts/train_opsd.py train.arm=van train.seed=0 train.steps=5 train.eval_steps=[5] train.eval_limit=50 run_dir=runs/pilot
+python -c "import json; [print(r['step'], r['wall_seconds'], r['peak_gpu_mem_gb'], r['gpu_mem_used_gb'], r['sampler_gap'], r['n_micro_batches'], r['timings']) for r in map(json.loads, open('runs/pilot/metrics.jsonl'))]"
+```
+
+Read these from `runs/pilot/metrics.jsonl`:
+- **Step time** (`wall_seconds`, split in `timings`). 100 x the step time plus 4 full evals estimates a run;
+  `timings.eval` at step 5 is a 50-example eval.
+- **Peak memory.** `peak_gpu_mem_gb` is training alone; `gpu_mem_used_gb` is the whole GPU, vLLM included. Near
+  40 GB, lower `train.micro_batch_tokens`. Far below, raise it, or set `train.gradient_checkpointing=false` for
+  speed.
+- **`sampler_gap`**: mean |vLLM log-prob - trainer log-prob| over the sampled tokens. A few hundredths of a nat
+  is bf16 noise. Above `train.sampler_gap_warn` (0.1) the log warns: vLLM is probably sampling with a stale or
+  base adapter.
+- **`n_micro_batches`** per step.
+
+The full runs, each into its own run dir and Hub folder:
+
+```bash
+for arm in van sq; do for seed in 0 1; do
+  python scripts/train_opsd.py train.arm=$arm train.seed=$seed --hf_repo <hf-user>/critic-handoff-runs
+done; done
+```
+
+**Resume.** Rerun the same command. The run continues from `resume/`, which is written every 10 steps; steps
+after it are redone and their metrics rows and parquet files replaced. It refuses to resume if the arm, seed,
+pool or any setting that shapes the trajectory differs (a config hash). Settings that don't shape it may change,
+e.g. more `train.steps`, or a smaller `train.micro_batch_tokens` after an out-of-memory error
+(`train_opsd.OPERATIONAL_KEYS`). After losing the machine, run
+`python scripts/hub_sync.py pull --repo <hf-user>/critic-handoff-runs --path phaseA/van-s0 --dest runs`, then
+the same command.
+
+**The step-0 eval row.** `evals.jsonl` copies its step-0 row from `train.step0_eval` (default
+`data/phase0/summary_eval_step0.json`), but only if that eval used this run's model and revision, sampling (cap
+included), samples per prompt, eval limit and dataset pins; otherwise the run warns and goes on without one.
+The committed Phase 0 eval (2048-token cap, full sets) matches the full runs. The pilot's 50-example eval does
+not, so the pilot has no step-0 row.
+
+### Outputs
+
+In `runs/phaseA/<arm>-s<seed>/`. With `--hf_repo`, it is pushed to `phaseA/<arm>-s<seed>/` in the Hub repo
+every 10 steps:
+
+| Path | Contents |
+|---|---|
+| `metrics.jsonl` | One row per step; the source of truth (`--wandb` mirrors it to W&B). `step` k is the policy after k updates; `rollout_step` (k-1) is the policy that sampled the row's rollouts. Fields: lr, loss, token_mean_D, D_p50/p90/p99/max, top1pct_share_of_D, answer_share_of_D, mean_r, sq_w_max and sq_eff_token_frac (the sq weights w = D / mean D, logged for both arms), grad_norm_preclip, clipped, reward_mean, truncation_rate, finished_accuracy, mean_completion_len, sampler_gap(_signed), new_tokens_per_s, timings, peak_gpu_mem_gb, gpu_mem_used_gb, n_micro_batches, probe_D, kl_to_base, grading counts |
+| `rollouts/step_XXXX.parquet` | Every rollout sampled by the policy after XXXX updates, for training a critic offline later: prompt and completion token ids, text, finish reason, truncated, reward, grade status, temperature, vLLM's sampled-token log-probs, the trainer's student and teacher log-probs of the same tokens, D per token, adapter sha256 |
+| `top_tokens.jsonl` | Per step, the 20 tokens with the largest D, with w = D / mean D and decoded context |
+| `probe_set.parquet` | The fixed probe set: the first 16 rollouts of step 0 |
+| `evals.jsonl` | MATH-500 + GSM8K test mean@4 (and finished_accuracy) at steps 25, 50, 75 and 100, plus step 0 (see above). Full outputs in `eval/step_XXXX/` |
+| `adapters/step_XXXX/` | PEFT adapters every 10 steps and at eval steps; vLLM and `evaluation.eval_checkpoint` load them |
+| `fork_step0050/` | A permanent full state at K = 50 (adapter, optimizer, scheduler, RNG): Phase B forks from it |
+| `resume/` | The latest full state. The optimizer state is ~0.9 GB, so the Hub gets it only every 20 steps, at K and at the end |
+| `run_meta.json`, `timing.json` | Provenance (stage `phaseA`: git commit, resolved config, config hash, the pool's size, fingerprint and excluded ids, platform, packages) and totals |
+
+**Probes**, no grad, on the policies after 0, 10, 20, ... updates. They are logged in the metrics row whose
+`rollout_step` is that policy, so the probe of the policy after 20 updates is in the `step` 21 row.
+- `probe_D` is the mean D between the teacher and the current student on the fixed probe set. It should fall
+  over training; if it hasn't fallen by 5% at step 20, the log says the learning rate is probably too low for
+  LoRA.
+- `kl_to_base` is KL(pi_theta || pi_0), the adapter on vs off on the student prompt, over the step's first 16
+  rollouts. It is exactly 0 at step 0.
+
 ## Data
 
 | Source | Revision | IDs | Answer | Notes |
@@ -145,7 +246,8 @@ GSM8K test) finds **0** overlaps. It runs every time the pool is built and fails
 - Seeds: each random stream (teacher-check prompt choice, filter order, zero-sample, critic held-out) has its
   own seed derived from `sampling.seed`. Each prompt's samples use a seed derived from its ID, so results do
   not depend on batching or on resuming. vLLM gives the n samples of a request seeds `s, s+1, ...`.
-  vLLM runs seeded requests through a per-request generator, which costs some throughput.
+  vLLM runs seeded requests through a per-request generator, which costs some throughput. Phase A derives its
+  streams (LoRA init, prompt order per epoch, per-step rollout seeds) from `train.seed`, never from the arm.
 - Prompts live only in `src/critic_handoff/prompts.py`, under `PROMPT_VERSION`. A test pins the prompt
   fingerprint, so editing a prompt without bumping the version fails the tests. Another test checks, with the
   real Qwen3 tokenizer, that eval-anything's `GenericEval.format_prompt` renders exactly the same student
@@ -190,6 +292,38 @@ revisit the rule or `max_new_tokens` for all stages together, never in one stage
 **`max_new_tokens` raised from 1024 to 2048 (2026-12-04).** Phase 0 ran at 1024, and 14.24% of its filter
 samples hit the cap; the truncated completions were real reasoning. The 1024 run is kept for reference: its
 promoted results are in git at commit `fb9b22b`.
+
+### Phase A
+
+**EOS is in the loss.** When vLLM's token ids end with EOS, that EOS is a completion token like any other:
+stopping is a decision the student makes. Truncated completions use all their positions.
+
+**Closed-form gradient, deferred normalization.** Nothing autograds through log_softmax. The gradient of D_t
+with respect to the student logits is exactly p_S - p_T, so each micro-batch computes, in fp32 chunks,
+G_t = c_t (p_S - p_T) m_t (c_t = 1 for van, D_t for sq) and calls `student_logits.backward(G)`. After the last
+micro-batch every LoRA gradient is divided by N (van) or S = sum D (sq), then clipped. Micro-batching is then
+exact for both arms, although sq needs the whole step's sum.
+
+**vLLM colocated at 0.40, without sleep mode.** Generation and training share one 40 GB A100 in one process;
+vLLM keeps 40% of the memory throughout.
+
+**Evals at steps 25, 50, 75 and 100.** The spec evaluates every 10 steps; this is cut to four evals to save
+compute.
+
+**32 x 4, fixed.** 32 prompts x 4 rollouts = 128 sequences per step, set in the config instead of derived from
+`summary_filter.json` (which recommends 32x4 for this pool anyway).
+
+**The port check is CPU tests.** Instead of running the reference OPSD repo for 20 steps, `tests/test_losses.py`
+checks D, both arms' gradients, exact micro-batching and masking against a float64 autograd version of the loss.
+
+**LR 5.0e-6,** the official OPSD LoRA recipe. `probe_D` is the alarm for an LR too low for LoRA: if it is flat
+by step 20, the log says so.
+
+**One prompt excluded.** `train.exclude_ids` drops `math-train-intermediate_algebra-59` from the pool before
+the prompt order is built. 6 of its 8 Phase 0 samples hit the grading timeout and scored 0, so its p_hat (0.0)
+is unreliable. It is the only prompt in the pool with any grading timeout. Every listed id must be in the pool
+file, so a misspelt id stops the run at start. The list is part of the config hash, and run_meta records it
+under `phaseA.pool.excluded_ids`.
 
 ## eval-anything 0.2: how it is called
 
@@ -237,33 +371,36 @@ install.
 ## Layout
 
 ```
-configs/      base.yaml (fixed settings), phase0.yaml, evals.yaml + evals_code.yaml (eval-anything format)
+configs/      base.yaml (fixed settings), phase0.yaml, phaseA.yaml, evals.yaml + evals_code.yaml (eval-anything)
 src/critic_handoff/
   config.py      YAML inheritance (base:) + key=value overrides; derive_seed; `python -m critic_handoff.config --get`
   prompts.py     the only place prompts are defined; PROMPT_VERSION
-  grading.py     grade(completion, example) -> 0/1 (eval-anything math_verify); grade_many (process pool)
+  grading.py     GradingPool: eval-anything's math_verify in killable worker processes (grade_many, score)
   data.py        loaders with stable IDs, contamination check, keep rule, layout, held-out split
-  rollout.py     make_llm (vLLM, LoRA-ready) and generate (one llm.generate call)
+  rollout.py     make_llm (vLLM, LoRA), generate (one llm.generate call; optional sampled-token log-probs)
   scoring.py     completion_logits, per_token_fkl (fp32, chunked, differentiable), answer_token_mask
+  batching.py    token-budget batches (Phase 0 kl stage, Phase A micro-batches)
+  losses.py      opsd_backward (closed-form OPSD gradient, van | sq) + finalize_grads; PPO losses: TODO stubs
+  train_opsd.py  Phase A: LoRA policy, teacher = adapter off, the training loop, probes, evals, resume
+  checkpoint.py  PEFT adapters and atomic resume/fork states (optimizer, scheduler, RNG)
   evaluation.py  eval_checkpoint (eval-anything quick_eval), sandbox policy for code evals
   platform.py    cuda vs rocm, GPU name
   runmeta.py     run_meta.json and timing.json
-  losses.py, critic.py, train_opsd.py, train_critic.py, train_ppo.py, checkpoint.py   TODO stubs
-scripts/      phase0.py, promote_phase0.py, hub_sync.py, ifeval_step0.sh, check_ifeval_prompts.py
+  critic.py, train_critic.py, train_ppo.py   TODO stubs (Phase B)
+scripts/      phase0.py, promote_phase0.py, train_opsd.py, hub_sync.py, ifeval_step0.sh, check_ifeval_prompts.py
 data/         committed, small Phase 0 outputs + provenance (data/README.md)
 runs/         gitignored run outputs (synced to a private HF dataset repo)
 tests/        CPU-only, offline
 ```
 
-## Not implemented yet (Phase A/B)
+## Not implemented yet (Phase B)
 
 Each stub's docstring states its job and the Phase 0 step it unlocks:
-- `losses.py`: 0c, port check.
-- `train_opsd.py`: 0c, port check; 0d, training-step timing.
-- `checkpoint.py`: 0d, training-step timing.
 - `critic.py`, `train_critic.py`: 0e, critic LR and G test.
 - `train_ppo.py`: 0f, ramp constant C; 0g, policy LR check.
+- `losses.ppo_policy_loss`, `losses.value_loss`.
 
-The Phase 0 pieces they will reuse are already shaped for it: `rollout.make_llm(enable_lora=True)` +
-`generate(lora_path=...)`, `scoring.completion_logits` + `per_token_fkl` (whose gradient w.r.t. the student
-logits is `p_S - p_T`, tested) and `evaluation.eval_checkpoint(adapter_path=..., llm=...)`.
+Phase A leaves them their inputs: every rollout with its per-token log-probs and D
+(`runs/phaseA/*/rollouts/`, for training the critic offline) and the full state at K = 50 to fork from
+(`fork_step0050/`). Phase 0's step 0c (port check) is done as CPU tests; 0d (training-step timing) is the
+Phase A pilot.

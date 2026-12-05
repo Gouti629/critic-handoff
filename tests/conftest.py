@@ -45,6 +45,13 @@ def cfg():
     return load_config("configs/phase0.yaml")
 
 
+@pytest.fixture
+def phase_a_cfg():
+    from critic_handoff.config import load_config
+
+    return load_config("configs/phaseA.yaml")
+
+
 class StubChatTokenizer:
     """Minimal Qwen3-like tokenizer: chat template with the thinking-off suffix, 1 char = 1 token id."""
 
@@ -74,18 +81,27 @@ def stub_tokenizer():
     return StubChatTokenizer()
 
 
-@pytest.fixture(scope="session")
-def tiny_qwen3():
-    """A randomly initialised 2-layer Qwen3 (no download), fp32, SDPA attention, eval mode."""
-    torch = pytest.importorskip("torch")
+def make_tiny_qwen3(vocab_size: int = 101, max_position_embeddings: int = 256, seed: int = 0):
+    """A NEW randomly initialised 2-layer Qwen3 (no download), fp32, SDPA attention, eval mode.
+
+    The same arguments always give the same weights. Use a fresh one wherever PEFT wraps (mutates) the model.
+    """
+    import torch
     from transformers import AutoModelForCausalLM, Qwen3Config
 
-    torch.manual_seed(0)
+    torch.manual_seed(seed)
     config = Qwen3Config(
-        vocab_size=101, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
-        num_key_value_heads=2, head_dim=8, max_position_embeddings=256, tie_word_embeddings=False,
-        pad_token_id=0, initializer_range=0.2,
+        vocab_size=vocab_size, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=8, max_position_embeddings=max_position_embeddings,
+        tie_word_embeddings=False, pad_token_id=0, initializer_range=0.2,
     )
     model = AutoModelForCausalLM.from_config(config, attn_implementation="sdpa")
     assert model.config._attn_implementation == "sdpa"
     return model.float().eval()
+
+
+@pytest.fixture(scope="session")
+def tiny_qwen3():
+    """A randomly initialised 2-layer Qwen3 (no download), fp32, SDPA attention, eval mode. Shared: never wrap it."""
+    pytest.importorskip("torch")
+    return make_tiny_qwen3()

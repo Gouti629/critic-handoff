@@ -120,6 +120,9 @@ def _eval_scorer_job(output: str, ground_truth: str, kwargs: dict, soft_timeout_
 
 def _init_worker(warm: bool) -> None:
     """Worker start-up. Runs before the worker takes a task, so it never counts against a job's timeout."""
+    # eval-anything calls math-verify with its timeout disabled, and math-verify warns about that on every
+    # call. The pool's kill is the real timeout, so the warning is noise.
+    logging.getLogger("math_verify").setLevel(logging.ERROR)
     if os.name != "nt":
         # pebble stops a timed-out worker with terminate() (SIGTERM). Its workers handle SIGTERM in Python, which
         # cannot run while sympy is stuck in C, so pebble would wait 3 s before SIGKILL. The default action kills

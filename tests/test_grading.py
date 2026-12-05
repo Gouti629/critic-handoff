@@ -146,6 +146,24 @@ def test_soft_time_limit_stops_slow_python(monkeypatch):
     assert time.time() - start < 2
 
 
+def test_workers_silence_math_verifys_timeout_warning(monkeypatch):
+    """eval-anything disables math-verify's own timeout, which then warns on every call; the pool's kill is the
+    real timeout, so workers raise the math_verify logger to ERROR."""
+    import logging
+    import signal
+
+    logger = logging.getLogger("math_verify")
+    previous = logger.level
+    monkeypatch.setattr(signal, "signal", lambda *args: None)  # keep this process's SIGTERM handler
+    try:
+        logger.setLevel(logging.NOTSET)
+        grading._init_worker(False)
+        assert logger.level == logging.ERROR
+        assert not logging.getLogger("math_verify.grader").isEnabledFor(logging.WARNING)
+    finally:
+        logger.setLevel(previous)
+
+
 def test_grader_identity_includes_versions():
     info = grading.grader_info()
     assert info["name"] == grading.GRADER_NAME

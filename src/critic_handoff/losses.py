@@ -1,18 +1,162 @@
-"""TODO (Phase A/B, not implemented): training losses.
+"""Training losses. Phase A: on-policy self-distillation (OPSD). The PPO losses are Phase B TODO stubs.
 
-Job: the per-token on-policy self-distillation loss on student rollouts (teacher = the same model given the
-reference solution, scored with scoring.completion_logits + scoring.per_token_fkl, whose gradient w.r.t.
-the student logits is p_S - p_T), the PPO clipped policy surrogate, and the value loss for the critic.
+OPSD, per completion position t, over the full vocabulary:
 
-Unlocks Phase 0 step 0c (port check): reproduce the reference OPSD loss numbers on fixed rollouts before
-any training run.
+    D_t = KL(p_T(. | x, y*, y_<t) || p_S(. | x, y_<t)) = sum_v p_T (log p_T - log p_S)
+
+p_T is the teacher (the base model, adapter off, prompted with the reference solution y*) and p_S the student
+(base + LoRA, plain prompt), both scored on the student's own sampled tokens. Two arms:
+
+    van:  L = sum_t m_t D_t / N                          N = valid tokens in the WHOLE step
+    sq:   L = sum_t m_t w_t D_t / N,  w_t = sg(D_t) / mean_valid(sg(D_t)) over the WHOLE step
+            = sum_t m_t sg(D_t) D_t / S                  S = sum_t m_t D_t over the whole step
+
+Nothing autograds through log_softmax. The gradient of D_t w.r.t. the student logits is exactly p_S - p_T, so
+opsd_backward computes, per micro-batch, in fp32 chunks of positions under no_grad,
+
+    G_t = c_t (p_S - p_T) m_t,    c_t = 1 (van) or D_t (sq),
+
+casts G to the logits dtype and calls ``student_logits.backward(G)``: the LoRA ``.grad`` accumulates
+sum_t c_t m_t dD_t/dtheta. The normalizer is only known once the whole step is scored (sq needs S), so after
+the last micro-batch finalize_grads divides every ``.grad`` by N (van) or S (sq) ("deferred normalization").
+Micro-batching is then exact for both arms. The logged loss is sum D / N (van) or sum D^2 / sum D (sq).
 """
 
 from __future__ import annotations
 
+import math
+from collections.abc import Iterable
+from dataclasses import dataclass
 
-def opsd_loss(*args, **kwargs):
-    raise NotImplementedError("losses.opsd_loss is a Phase A TODO (unlocks 0c port check)")
+import numpy as np
+import torch
+
+ARMS = ("van", "sq")
+
+
+def check_arm(arm: str) -> str:
+    if arm not in ARMS:
+        raise ValueError(f"unknown OPSD arm {arm!r}; expected one of {ARMS}")
+    return arm
+
+
+@dataclass
+class OPSDStats:
+    """One micro-batch. Per-token tensors are (B, T), fp32, detached, on the logits' device, 0 where masked."""
+
+    D: torch.Tensor  # KL(p_T || p_S) at each position
+    r: torch.Tensor  # log p_T(y_t) - log p_S(y_t)
+    logp_s: torch.Tensor  # student log-prob of the sampled token
+    logp_t: torch.Tensor  # teacher log-prob of the sampled token
+    n_tokens: int  # valid positions: sum of the mask
+    sum_D: float  # sum_t m_t D_t
+    sum_cD: float  # sum_t m_t c_t D_t: sum D (van) or sum D^2 (sq)
+
+
+def opsd_backward(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    mask: torch.Tensor,
+    targets: torch.Tensor,
+    arm: str,
+    chunk_size: int = 64,
+) -> OPSDStats:
+    """Accumulate the un-normalized OPSD gradient of one micro-batch into the parameters behind student_logits.
+
+    student_logits: (B, T, V), part of the autograd graph (row t predicts completion token t, as returned by
+    scoring.completion_logits). teacher_logits: (B, T, V), no graph needed. mask: (B, T) bool, True on
+    completion tokens (an EOS that vLLM returned is a completion token). targets: (B, T) sampled token ids.
+    Call finalize_grads once every micro-batch of the step has been through here.
+    """
+    check_arm(arm)
+    if student_logits.dim() != 3 or student_logits.shape != teacher_logits.shape:
+        raise ValueError(f"logits shapes {tuple(student_logits.shape)} and {tuple(teacher_logits.shape)} differ "
+                         "or are not (B, T, V)")
+    B, T, _ = student_logits.shape
+    if tuple(mask.shape) != (B, T) or tuple(targets.shape) != (B, T):
+        raise ValueError(f"mask {tuple(mask.shape)} and targets {tuple(targets.shape)} must be {(B, T)}")
+    if not student_logits.requires_grad:
+        raise ValueError("student_logits does not require grad: run the student forward with grad enabled")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
+    device = student_logits.device
+    mask = mask.to(device=device, dtype=torch.bool)
+    targets = targets.to(device=device, dtype=torch.long)
+    D = torch.zeros((B, T), dtype=torch.float32, device=device)
+    logp_s = torch.zeros_like(D)
+    logp_t = torch.zeros_like(D)
+    grad = torch.zeros_like(student_logits, requires_grad=False)
+    with torch.no_grad():
+        for start in range(0, T, chunk_size):
+            end = min(T, start + chunk_size)
+            m = mask[:, start:end]
+            log_s = torch.log_softmax(student_logits[:, start:end].detach().float(), dim=-1)
+            log_t = torch.log_softmax(teacher_logits[:, start:end].detach().float(), dim=-1)
+            p_t = log_t.exp()
+            d = torch.where(m, (p_t * (log_t - log_s)).sum(-1), 0.0)
+            idx = targets[:, start:end].unsqueeze(-1)
+            D[:, start:end] = d
+            logp_s[:, start:end] = torch.where(m, log_s.gather(-1, idx).squeeze(-1), 0.0)
+            logp_t[:, start:end] = torch.where(m, log_t.gather(-1, idx).squeeze(-1), 0.0)
+            coeff = m.float() if arm == "van" else d  # c_t m_t (d is already 0 where masked)
+            g = log_s.exp_().sub_(p_t).mul_(coeff.unsqueeze(-1))  # (p_S - p_T) c_t m_t, in place over log_s
+            # where() rather than the multiply alone: a non-finite logit at a padded position must not leak in.
+            grad[:, start:end] = torch.where(m.unsqueeze(-1), g, 0.0).to(grad.dtype)
+            del log_s, log_t, p_t, g
+    student_logits.backward(grad)
+    del grad
+    sum_D = float(D.sum())
+    return OPSDStats(
+        D=D,
+        r=logp_t - logp_s,
+        logp_s=logp_s,
+        logp_t=logp_t,
+        n_tokens=int(mask.sum()),
+        sum_D=sum_D,
+        sum_cD=sum_D if arm == "van" else float((D * D).sum()),
+    )
+
+
+def finalize_grads(params: Iterable[torch.Tensor], arm: str, N: int, S: float) -> float:
+    """Divide every accumulated ``.grad`` by the step's normalizer, N (van) or S = sum D (sq); returns it.
+
+    Call after the last micro-batch and before clipping, so the clip sees the gradient of the true loss.
+    """
+    check_arm(arm)
+    denom = float(N) if arm == "van" else float(S)
+    if not (math.isfinite(denom) and denom > 0):
+        raise ValueError(f"cannot normalize the {arm} gradient: N={N}, S={S}")
+    for p in params:
+        if p.grad is not None:
+            p.grad.div_(denom)
+    return denom
+
+
+def loss_value(arm: str, N: int, sum_D: float, sum_D2: float) -> float:
+    """The step's loss as logged: sum D / N (van) or sum D^2 / sum D (sq)."""
+    check_arm(arm)
+    if arm == "van":
+        return sum_D / N if N else float("nan")
+    return sum_D2 / sum_D if sum_D > 0 else float("nan")
+
+
+def sq_weight_stats(D) -> dict:
+    """The sq arm's weights w = D / mean(D) over a step's valid tokens (logged for both arms).
+
+    sq_w_mean is 1 by construction; sq_w_max is the largest weight; sq_eff_token_frac = (sum w)^2 / (n sum w^2)
+    is in (0, 1]: 1 when every token weighs the same, ~k/n when k tokens carry all the weight.
+    """
+    d = np.asarray(D, dtype=np.float64).ravel()
+    total = float(d.sum())
+    if d.size == 0 or total <= 0:
+        return {"sq_w_mean": None, "sq_w_max": None, "sq_eff_token_frac": None}
+    w = d * (d.size / total)
+    return {
+        "sq_w_mean": float(w.mean()),
+        "sq_w_max": float(w.max()),
+        "sq_eff_token_frac": float(w.sum() ** 2 / (d.size * float((w * w).sum()))),
+    }
 
 
 def ppo_policy_loss(*args, **kwargs):

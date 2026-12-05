@@ -2,18 +2,21 @@
 """Push run directories to, or pull them from, a private Hugging Face dataset repo.
 
   python scripts/hub_sync.py push  --repo USER/critic-handoff-runs [--path runs/phase0] [--message MSG]
+                                   [--path_in_repo DIR] [--exclude PATTERN ...]
   python scripts/hub_sync.py pull  --repo USER/critic-handoff-runs [--path phase0] [--dest runs]
   python scripts/hub_sync.py check --repo USER/critic-handoff-runs
 
 A local run dir runs/<name> is stored at <name>/ in the repo, so `pull --path <name>` restores runs/<name>.
 The repo is created private if missing (create_repo(exist_ok=True)); if it already exists and is public,
-uploads are refused. Auth: the HF_TOKEN environment variable or `huggingface-cli login`.
+uploads are refused. Auth: the HF_TOKEN environment variable or `huggingface-cli login`. `pull` first checks
+that the repo is reachable, so a missing login fails instead of "pulling" nothing.
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 IGNORE_PATTERNS = ["*.tmp", "**/*.tmp", "**/__pycache__/**", "*.lock"]
@@ -41,8 +44,11 @@ def ensure_private_repo(repo_id: str, api=None) -> None:
 
 
 def push(repo_id: str, path: str | Path = "runs/phase0", path_in_repo: str | None = None,
-         message: str | None = None, api=None) -> str:
-    """Upload a local run dir to <path_in_repo> (default: the dir's name) in the dataset repo."""
+         message: str | None = None, api=None, exclude: Sequence[str] = ()) -> str:
+    """Upload a local run dir to <path_in_repo> (default: the dir's name) in the dataset repo.
+
+    ``exclude``: extra glob patterns (relative to the run dir, e.g. "resume/**") that are not uploaded.
+    """
     api = _api(api)
     local = Path(path)
     if not local.is_dir():
@@ -55,13 +61,20 @@ def push(repo_id: str, path: str | Path = "runs/phase0", path_in_repo: str | Non
         folder_path=str(local),
         path_in_repo=target,
         commit_message=message or f"sync {target}",
-        ignore_patterns=IGNORE_PATTERNS,
+        ignore_patterns=[*IGNORE_PATTERNS, *exclude],
     )
     return target
 
 
-def pull(repo_id: str, path: str | None = "phase0", dest: str | Path = "runs") -> Path:
+def pull(repo_id: str, path: str | None = "phase0", dest: str | Path = "runs", api=None) -> Path:
     """Download <path>/ from the dataset repo into <dest>/<path> (everything if path is empty)."""
+    # Without this check a missing login is silent: snapshot_download falls back to whatever is already in
+    # the local folder and returns as if it had pulled.
+    try:
+        _api(api).repo_info(repo_id, repo_type="dataset")
+    except Exception as exc:
+        raise HubError(f"cannot read dataset repo {repo_id} ({type(exc).__name__}: {exc}). Log in with "
+                       "`huggingface-cli login` or set HF_TOKEN, and check the repo name.") from exc
     from huggingface_hub import snapshot_download
 
     allow = [f"{path.strip('/')}/**"] if path else None
@@ -85,6 +98,8 @@ def main(argv: list[str] | None = None) -> int:
     p_push.add_argument("--path", default="runs/phase0", help="local run dir (default runs/phase0)")
     p_push.add_argument("--path_in_repo", default=None, help="target folder in the repo (default: dir name)")
     p_push.add_argument("--message", default=None)
+    p_push.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
+                        help="glob relative to the run dir that is not uploaded (repeatable), e.g. 'resume/**'")
     p_pull = sub.add_parser("pull", help="download a run dir")
     p_pull.add_argument("--repo", required=True)
     p_pull.add_argument("--path", default="phase0", help="folder in the repo (default phase0; '' = all)")
@@ -95,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.action == "push":
-            target = push(args.repo, args.path, args.path_in_repo, args.message)
+            target = push(args.repo, args.path, args.path_in_repo, args.message, exclude=args.exclude)
             print(f"pushed {args.path} -> {args.repo}:{target}")
         elif args.action == "pull":
             local = pull(args.repo, args.path, args.dest)

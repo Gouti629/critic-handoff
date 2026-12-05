@@ -1,0 +1,539 @@
+"""train_opsd end to end on CPU: fake vLLM engine, fake grader and a tiny Qwen3 + PEFT (no GPU, no network)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import random
+import re
+import sys
+import types
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("peft")
+pq = pytest.importorskip("pyarrow.parquet")
+
+from conftest import StubChatTokenizer, make_tiny_qwen3  # noqa: E402
+from critic_handoff import checkpoint, data, evaluation, grading, rollout, runmeta, scoring, train_opsd  # noqa: E402
+from critic_handoff.config import ConfigError, derive_seed, resolve_path, revisions  # noqa: E402
+from critic_handoff.train_opsd import read_rows  # noqa: E402
+
+EOS = 3
+
+
+# ------------------------------------------------------------------------------------------------ fakes
+
+
+class FakeSamplingParams:
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+class FakeLoRARequest:
+    def __init__(self, name, lora_int_id, path):
+        self.name, self.lora_int_id, self.path = name, lora_int_id, path
+
+
+class FakeEngine:
+    """vLLM stand-in. Sample j of a prompt with seed s comes from Random(s + j), like vLLM's per-sample seeds:
+    2-6 tokens then EOS, except sample 0, which is cut off (finish_reason "length", no EOS). It answers right when
+    s + j is even. One {token: Logprob} per sampled token, as vLLM returns with logprobs=0."""
+
+    def __init__(self):
+        self.tokenizer = StubChatTokenizer()
+        self.calls = []
+
+    def get_tokenizer(self):
+        return self.tokenizer
+
+    def generate(self, inputs, sampling, **kwargs):
+        lora = kwargs.get("lora_request")
+        self.calls.append({"prompts": [list(x["prompt_token_ids"]) for x in inputs],
+                           "seeds": [sp.seed for sp in sampling], "n": {sp.n for sp in sampling},
+                           "logprobs": {getattr(sp, "logprobs", None) for sp in sampling},
+                           "lora_path": lora.path, "lora_id": lora.lora_int_id})
+        outputs = []
+        for x, sp in zip(inputs, sampling):
+            answer = re.search(r"Q(\d+)", "".join(chr(t) for t in x["prompt_token_ids"])).group(1)
+            completions = []
+            for j in range(sp.n):
+                rng = random.Random(sp.seed + j)
+                ids = [rng.randint(40, 120) for _ in range(rng.randint(2, 6))] + ([EOS] if j else [])
+                text = f"so \\boxed{{{answer if (sp.seed + j) % 2 == 0 else 'no'}}}"
+                completions.append(SimpleNamespace(
+                    index=j, token_ids=ids, text=text, finish_reason="stop" if j else "length",
+                    logprobs=[{t: SimpleNamespace(logprob=-0.5 - 0.01 * k)} for k, t in enumerate(ids)]))
+            outputs.append(SimpleNamespace(outputs=completions))
+        return outputs
+
+
+class FakeGradingPool:
+    instances: list = []
+
+    def __init__(self, cfg=None, **kwargs):
+        self._counts = {"graded": 0, "timeouts": 0, "crashes": 0}
+        FakeGradingPool.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+    def grade_many(self, completions, answers, detail=False):
+        out = []
+        for completion, answer in zip(completions, answers):
+            self._counts["graded"] += 1
+            out.append((int(data.last_boxed(completion) == str(answer)), "ok"))
+        return out if detail else [score for score, _ in out]
+
+    def counts(self):
+        return dict(self._counts)
+
+
+def make_pool(n=6):
+    return [{"id": f"gsm8k-train-{i}" if i % 2 else f"math-train-algebra-{i}", "source": "gsm8k" if i % 2 else "math",
+             "level": None if i % 2 else 4, "question": f"Q{i}: what is {i}?",
+             "solution": f"Reasoning {i}. \\boxed{{{i}}}", "answer": str(i)} for i in range(n)]
+
+
+@pytest.fixture
+def env(phase_a_cfg, tmp_path, monkeypatch):
+    vllm, lora, request = (types.ModuleType(m) for m in ("vllm", "vllm.lora", "vllm.lora.request"))
+    vllm.SamplingParams, request.LoRARequest = FakeSamplingParams, FakeLoRARequest
+    for module in (vllm, lora, request):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(grading, "GradingPool", FakeGradingPool)
+    monkeypatch.setattr(FakeGradingPool, "instances", [])
+    pool = make_pool()
+    monkeypatch.setattr(data, "load_train_pool",
+                        lambda cfg: (list(pool), {"n_prompts": len(pool), "fingerprint": "tp"}))
+    monkeypatch.setattr(scoring, "load_model",
+                        lambda cfg, device: make_tiny_qwen3(vocab_size=256, max_position_embeddings=1024))
+    engines = []
+
+    def make_llm(cfg, enable_lora=False):
+        assert enable_lora
+        engines.append(FakeEngine())
+        return engines[-1]
+
+    monkeypatch.setattr(rollout, "make_llm", make_llm)
+    eval_calls = []
+
+    def fake_eval_checkpoint(cfg, adapter_path=None, **kwargs):
+        assert (Path(adapter_path) / "adapter_model.safetensors").is_file()
+        eval_calls.append({"adapter_path": Path(adapter_path), **kwargs})
+        return {"results_path": None, "wall_seconds": 1.5, "dataset_revisions": {},
+                "grading": {"scorer_calls": 8, "timeouts": 0, "crashes": 0},
+                "summary": {"math500": {"metric": "mean@4", "score": 0.5, "n": 2, "finished_accuracy": 0.6}}}
+
+    monkeypatch.setattr(evaluation, "eval_checkpoint", fake_eval_checkpoint)
+
+    cfg = phase_a_cfg
+    files = tmp_path / "data"
+    files.mkdir()
+    (files / "pool.jsonl").write_text("".join(json.dumps({"id": ex["id"], "source": ex["source"], "level": ex["level"],
+                                                          "p_hat": 0.5}) + "\n" for ex in pool), encoding="utf-8")
+    (files / "heldout.json").write_text(json.dumps({"math500": ["math500-0"], "gsm8k_test": ["gsm8k-test-0"],
+                                                    "critic_heldout": ["gsm8k-train-99"],
+                                                    "revisions": revisions(cfg)}), encoding="utf-8")
+    (files / "step0.json").write_text(json.dumps({
+        "step": 0, "adapter": None, "model": cfg["model"]["name"], "model_revision": cfg["model"]["revision"],
+        "sampling": dict(cfg["sampling"]), "samples_per_prompt": cfg["eval"]["samples_per_prompt"], "limit": None,
+        "wall_seconds": 9.0, "dataset_revisions": {"HuggingFaceH4/MATH-500": cfg["data"]["math500"]["revision"]},
+        "grading_timeouts": {"scorer_calls": 1}, "evals": {"math500": {"metric": "mean@4", "score": 0.4, "n": 1}},
+    }), encoding="utf-8")
+    cfg["run_dir"] = str(tmp_path / "run")
+    cfg["filter"]["sequences_per_step"] = 4
+    cfg["lora"].update(r=4, alpha=8)
+    cfg["train"].update(steps=3, prompts_per_step=2, rollouts_per_prompt=2, lr=1.0e-3, warmup_steps=2,
+                        micro_batch_tokens=700, chunk_size=4, checkpoint_every=2, fork_step=2, eval_steps=[2, 3],
+                        probe_every=2, probe_rollouts=2, probe_flat_step=2, top_tokens=5, top_tokens_context=3,
+                        pool_file=str(files / "pool.jsonl"), heldout_file=str(files / "heldout.json"),
+                        step0_eval=str(files / "step0.json"), exclude_ids=[])  # phaseA.yaml's id is not in this pool
+    return SimpleNamespace(cfg=cfg, run_dir=tmp_path / "run", tmp_path=tmp_path, engines=engines,
+                           eval_calls=eval_calls, pool=pool, files=files, monkeypatch=monkeypatch)
+
+
+def _parquet(run_dir, s):
+    return pq.read_table(run_dir / "rollouts" / f"step_{s:04d}.parquet")
+
+
+def _adapter_tensors(path):
+    from safetensors.torch import load_file
+
+    return load_file(str(Path(path) / "adapter_model.safetensors"))
+
+
+# ------------------------------------------------------------------------------------------- the loop
+
+
+def test_three_steps_write_every_output(env):
+    totals = train_opsd.train(env.cfg)
+    run, engine = env.run_dir, env.engines[0]
+    assert totals["steps"] == 3
+
+    rows = read_rows(run / "metrics.jsonl")
+    assert [r["step"] for r in rows] == [1, 2, 3] and [r["rollout_step"] for r in rows] == [0, 1, 2]
+    first = rows[0]
+    for key in ("lr", "loss", "token_mean_D", "D_p50", "D_p90", "D_p99", "D_max", "top1pct_share_of_D",
+                "answer_share_of_D", "mean_r", "sq_w_max", "sq_eff_token_frac", "grad_norm_preclip", "clipped",
+                "reward_mean", "truncation_rate", "finished_accuracy", "mean_completion_len", "sampler_gap",
+                "sampler_gap_signed", "new_tokens_per_s", "peak_gpu_mem_gb", "n_micro_batches", "probe_D",
+                "kl_to_base", "adapter_id"):
+        assert key in first, key
+    assert set(first["timings"]) == set(train_opsd.TIMING_KEYS)
+    assert (first["arm"], first["seed"]) == ("van", 0)
+    assert [r["lr"] for r in rows] == pytest.approx([0.5e-3, 1e-3, 1e-3])  # warmup over 2 updates, then constant
+    assert first["loss"] == pytest.approx(first["token_mean_D"])  # van: sum D / N
+    assert first["n_micro_batches"] == 2 and first["truncation_rate"] == 0.5
+    assert first["kl_to_base"] == 0.0 and first["probe_D"] > 0  # B = 0: the step-0 policy is the base model
+    assert rows[1]["probe_D"] is None and rows[2]["kl_to_base"] > 0 and rows[2]["probe_D"] > 0
+
+    # one parquet per step, one row per rollout, per-token arrays aligned with the completion tokens
+    adapter_ids = []
+    for s in range(3):
+        table = _parquet(run, s)
+        assert table.schema.names == train_opsd.rollout_schema().names
+        rollouts = table.to_pylist()
+        assert len(rollouts) == 4 and {r["step"] for r in rollouts} == {s} and {r["arm"] for r in rollouts} == {"van"}
+        for r in rollouts:
+            n = r["completion_len"]
+            assert n == len(r["completion_token_ids"]) == len(r["D"]) == len(r["sampler_logprobs"])
+            assert n == len(r["student_logprob_sampled"]) == len(r["teacher_logprob_sampled"])
+            assert r["truncated"] == (r["finish_reason"] == "length")
+            # an EOS that vLLM returned is a completion token: it is scored and carries D like any other
+            assert (r["completion_token_ids"][-1] == EOS) is (not r["truncated"])
+            assert r["D"][-1] > 0 and r["temperature"] == 1.0 and r["grade_status"] == "ok"
+        adapter_ids.append(rollouts[0]["adapter_id"])
+        assert len({r["adapter_id"] for r in rollouts}) == 1
+    assert len(set(adapter_ids)) == 3  # new weights every step ...
+    assert len({c["lora_id"] for c in engine.calls}) == 3  # ... so vLLM gets a new adapter id every step
+    assert all(c["logprobs"] == {0} and c["n"] == {2} and Path(c["lora_path"]).name == "adapter_current"
+               for c in engine.calls)
+
+    # checkpoints: adapters at checkpoint/eval/fork/final steps, fork state at K, resume state at the end
+    assert sorted(p.name for p in (run / "adapters").iterdir()) == ["step_0002", "step_0003"]
+    assert {"state.json", "optimizer.pt", "rng.pt", "adapter"} <= {p.name for p in (run / "fork_step0002").iterdir()}
+    assert checkpoint.read_state_meta(run / "fork_step0002")["step"] == 2
+    assert checkpoint.read_state_meta(run / "resume")["step"] == 3
+
+    # evals: the training engine and grading pool, at eval_steps, on the step's adapter
+    assert [c["adapter_path"] for c in env.eval_calls] == [run / "adapters" / "step_0002",
+                                                           run / "adapters" / "step_0003"]
+    assert [c["output_dir"] for c in env.eval_calls] == [run / "eval" / "step_0002", run / "eval" / "step_0003"]
+    assert all(c["llm"] is engine and c["grader"] is FakeGradingPool.instances[0] and c["limit"] is None
+               for c in env.eval_calls)
+    assert len(FakeGradingPool.instances) == 1
+    evals = read_rows(run / "evals.jsonl")
+    assert [e["step"] for e in evals] == [0, 2, 3] and evals[0]["evals"]["math500"]["score"] == 0.4
+
+    tops = read_rows(run / "top_tokens.jsonl")
+    assert [t["step"] for t in tops] == [1, 2, 3]
+    D = [t["D"] for t in tops[0]["tokens"]]
+    assert len(D) == 5 and D == sorted(D, reverse=True)
+    assert all("[[" in t["context"] and t["w"] > 0 for t in tops[0]["tokens"])
+    assert len(pq.read_table(run / "probe_set.parquet").to_pylist()) == 2
+
+    meta = runmeta.read_run_meta(run)["stages"]["phaseA"]
+    assert meta["status"] == "done" and meta["phaseA"]["start_step"] == 0
+    assert meta["phaseA"]["config_hash"] == train_opsd.config_hash(env.cfg)
+    assert runmeta.read_json(run / "timing.json")["phaseA"]["steps_done"] == 3
+
+
+def test_resume_redoes_the_steps_after_the_checkpoint_exactly(env):
+    run = env.run_dir
+    real_save_state = checkpoint.save_state
+
+    def crash_at_last_resume_save(path, **kwargs):
+        if Path(path).name == "resume" and kwargs["meta"]["step"] == 3:
+            raise RuntimeError("simulated crash")
+        return real_save_state(path, **kwargs)
+
+    env.monkeypatch.setattr(checkpoint, "save_state", crash_at_last_resume_save)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        train_opsd.train(env.cfg)
+    assert [r["step"] for r in read_rows(run / "metrics.jsonl")] == [1, 2, 3]  # row 3 went out before the crash
+    assert checkpoint.read_state_meta(run / "resume")["step"] == 2
+    assert runmeta.read_run_meta(run)["stages"]["phaseA"]["status"] == "failed"
+
+    env.monkeypatch.setattr(checkpoint, "save_state", real_save_state)
+    train_opsd.train(env.cfg)
+    resumed = read_rows(run / "metrics.jsonl")
+    assert [r["step"] for r in resumed] == [1, 2, 3]  # step 3 was redone and its row replaced, not duplicated
+    assert [t["step"] for t in read_rows(run / "top_tokens.jsonl")] == [1, 2, 3]
+    assert [e["step"] for e in read_rows(run / "evals.jsonl")] == [0, 2, 3]
+    engine = env.engines[-1]
+    step2_ids = train_opsd.PromptSchedule([ex["id"] for ex in env.pool], 0, 2).step_ids(2)
+    assert [c["seeds"] for c in engine.calls] == [[train_opsd.rollout_seed(0, 2, i) for i in step2_ids]]
+    assert runmeta.read_run_meta(run)["stages"]["phaseA"]["phaseA"]["start_step"] == 2
+
+    # identical to a run that never stopped: weights, and the redone step's numbers
+    env.cfg["run_dir"] = str(env.tmp_path / "straight")
+    train_opsd.train(env.cfg)
+    straight = read_rows(env.tmp_path / "straight" / "metrics.jsonl")
+    for key in ("loss", "token_mean_D", "grad_norm_preclip", "reward_mean", "probe_D", "kl_to_base"):
+        assert resumed[2][key] == pytest.approx(straight[2][key], rel=1e-6), key
+    a = _adapter_tensors(run / "adapters" / "step_0003")
+    b = _adapter_tensors(env.tmp_path / "straight" / "adapters" / "step_0003")
+    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+
+
+def test_excluded_prompts_are_never_sampled_and_run_meta_records_them(env):
+    env.cfg["train"].update(steps=2, eval_steps=[2], exclude_ids=["math-train-algebra-0"])
+    train_opsd.train(env.cfg)
+    kept = sorted(ex["id"] for ex in env.pool if ex["id"] != "math-train-algebra-0")
+    schedule = train_opsd.PromptSchedule(kept, 0, 2)  # the order is built from the pool without the id
+    assert [c["seeds"] for c in env.engines[0].calls] == [
+        [train_opsd.rollout_seed(0, s, i) for i in schedule.step_ids(s)] for s in range(2)]
+    sampled = {r["prompt_id"] for s in range(2) for r in _parquet(env.run_dir, s).to_pylist()}
+    assert len(sampled) == 4 and "math-train-algebra-0" not in sampled
+    pool_meta = runmeta.read_run_meta(env.run_dir)["stages"]["phaseA"]["phaseA"]["pool"]
+    assert pool_meta["excluded_ids"] == ["math-train-algebra-0"]
+    assert (pool_meta["n_prompts"], pool_meta["n_in_pool_file"]) == (5, 6)
+
+
+def test_the_shipped_exclusions_are_in_the_committed_pool(phase_a_cfg):
+    """A misspelt id in configs/phaseA.yaml would stop the GPU run at start (load_pool); catch it here."""
+    tc = phase_a_cfg["train"]
+    assert set(tc["exclude_ids"]) <= {row["id"] for row in read_rows(resolve_path(tc["pool_file"]))}
+
+
+def test_refuses_to_resume_another_run_but_accepts_operational_changes(env):
+    train_opsd.train(env.cfg)
+    env.cfg["train"]["arm"] = "sq"
+    with pytest.raises(train_opsd.ResumeError, match="train.arm=van"):
+        train_opsd.train(env.cfg)
+    env.cfg["train"].update(arm="van", lr=2.0e-3)
+    with pytest.raises(train_opsd.ResumeError, match="config_hash"):
+        train_opsd.train(env.cfg)
+    # more steps and smaller micro-batches do not change the trajectory: the run continues at step 4
+    env.cfg["train"].update(lr=1.0e-3, steps=4, micro_batch_tokens=400)
+    train_opsd.train(env.cfg)
+    rows = read_rows(env.run_dir / "metrics.jsonl")
+    assert [r["step"] for r in rows] == [1, 2, 3, 4] and rows[3]["n_micro_batches"] == 4
+
+
+def test_arms_share_prompts_seeds_and_initial_adapter(env):
+    """Common random numbers: van and sq with one seed sample the same prompts with the same seeds."""
+    env.cfg["train"]["steps"] = 1
+    runs = {}
+    for arm, seed in (("van", 0), ("sq", 0), ("van", 1)):
+        env.cfg["train"].update(arm=arm, seed=seed)
+        env.cfg["run_dir"] = str(env.tmp_path / f"{arm}-s{seed}")
+        train_opsd.train(env.cfg)
+        runs[arm, seed] = (env.engines[-1].calls[0], _parquet(Path(env.cfg["run_dir"]), 0).to_pylist(),
+                           read_rows(Path(env.cfg["run_dir"]) / "metrics.jsonl")[0])
+    (van_call, van_rows, van_m), (sq_call, sq_rows, sq_m) = runs["van", 0], runs["sq", 0]
+    assert van_call["prompts"] == sq_call["prompts"] and van_call["seeds"] == sq_call["seeds"]
+    assert [r["completion_token_ids"] for r in van_rows] == [r["completion_token_ids"] for r in sq_rows]
+    assert van_rows[0]["adapter_id"] == sq_rows[0]["adapter_id"]  # same seeded LoRA init
+    assert [r["D"] for r in van_rows] == [r["D"] for r in sq_rows]  # same step-0 policy and teacher
+    D = [d for r in van_rows for d in r["D"]]
+    assert van_m["loss"] == pytest.approx(sum(D) / len(D), rel=1e-5)
+    assert sq_m["loss"] == pytest.approx(sum(d * d for d in D) / sum(D), rel=1e-5)
+    assert sq_m["grad_norm_preclip"] != van_m["grad_norm_preclip"]
+    other_call = runs["van", 1][0]
+    assert other_call["seeds"] != van_call["seeds"]
+    assert runs["van", 1][1][0]["adapter_id"] != van_rows[0]["adapter_id"]
+
+
+def test_cli_rejects_a_bad_config():
+    with pytest.raises(SystemExit) as exc:
+        train_opsd.main(["train.arm=jsd"])
+    assert exc.value.code == 2
+
+
+# ---------------------------------------------------------------------------------- pure pieces
+
+
+def test_prompt_schedule_is_seeded_covers_each_epoch_and_wraps():
+    ids = [f"p{i}" for i in range(7)]
+    schedule = train_opsd.PromptSchedule(list(reversed(ids)), seed=0, prompts_per_step=3)
+    flat = [i for s in range(5) for i in schedule.step_ids(s)]  # 15 positions: 7 + 7 + 1
+    expected = sorted(ids)
+    random.Random(derive_seed(0, "phaseA", "order")).shuffle(expected)
+    assert flat[:7] == schedule.epoch_order(0) == expected
+    assert flat[7:14] == schedule.epoch_order(1) and sorted(flat[7:14]) == ids and flat[7:14] != flat[:7]
+    assert flat[14] == schedule.epoch_order(2)[0]
+    assert train_opsd.PromptSchedule(ids, 0, 3).step_ids(4) == schedule.step_ids(4)  # input order is irrelevant
+    assert train_opsd.PromptSchedule(ids, 1, 3).epoch_order(0) != expected
+    assert train_opsd.rollout_seed(0, 1, "p1") == derive_seed(0, "phaseA", "rollout", 1, "p1")
+    assert len({train_opsd.rollout_seed(seed, s, "p1") for seed in (0, 1) for s in range(3)}) == 6
+    with pytest.raises(ValueError, match="fewer"):
+        train_opsd.PromptSchedule(ids[:2], 0, 3)
+
+
+def test_config_validation(phase_a_cfg):
+    train_opsd.validate_config(phase_a_cfg)
+    tc = phase_a_cfg["train"]
+    assert tc["prompts_per_step"] * tc["rollouts_per_prompt"] == 128 and tc["lr"] == 5.0e-6
+    assert isinstance(tc["lr"], float) and isinstance(tc["eps"], float)
+    assert phase_a_cfg["engine"]["gpu_memory_utilization"] == 0.40
+    assert phase_a_cfg["sampling"]["max_new_tokens"] == 2048  # Phase A does not change sampling
+    assert train_opsd.run_dir_for(phase_a_cfg) == resolve_path("runs/phaseA/van-s0")
+    for bad, match in [({"arm": "jsd"}, "arm"), ({"prompts_per_step": 16}, "sequences_per_step"),
+                       ({"lr": "5e-6"}, "5.0e-6"), ({"eval_steps": [0]}, "eval_steps"), ({"betas": [0.9]}, "betas"),
+                       ({"exclude_ids": "math-train-algebra-0"}, "exclude_ids"), ({"exclude_ids": None}, "exclude_ids"),
+                       ({"exclude_ids": ["a", "b", "a"]}, "more than once")]:
+        cfg = copy.deepcopy(phase_a_cfg)
+        cfg["train"].update(bad)
+        with pytest.raises(ConfigError, match=match):
+            train_opsd.validate_config(cfg)
+    cfg = copy.deepcopy(phase_a_cfg)
+    cfg["lora"]["r"] = 128
+    with pytest.raises(ConfigError, match="max_lora_rank"):
+        train_opsd.validate_config(cfg)
+
+
+def test_config_hash_ignores_operational_settings_only(phase_a_cfg):
+    h = train_opsd.config_hash(phase_a_cfg)
+    cfg = copy.deepcopy(phase_a_cfg)
+    cfg["train"].update(steps=200, micro_batch_tokens=4096, eval_steps=[10], gradient_checkpointing=False)
+    cfg["hub"]["push_every"] = 5
+    cfg["engine"]["gpu_memory_utilization"] = 0.3
+    cfg["run_dir"] = "runs/elsewhere"
+    assert train_opsd.config_hash(cfg) == h
+    for section, key, value in [("train", "lr", 1.0e-5), ("train", "arm", "sq"), ("train", "seed", 1),
+                                ("train", "warmup_steps", 0), ("train", "exclude_ids", []), ("lora", "r", 32),
+                                ("sampling", "max_new_tokens", 1024)]:
+        cfg = copy.deepcopy(phase_a_cfg)
+        cfg[section][key] = value
+        assert train_opsd.config_hash(cfg) != h, key
+
+
+def test_summarize_step_and_top_tokens():
+    items = [
+        {"prompt_id": "a", "sample_idx": 0, "D": [0.1, 0.3, 2.0], "r": [0.0, 0.1, 0.2], "logp_s": [-1.0] * 3,
+         "sampler_logprobs": [-1.1, -0.9, -1.0], "answer": [False, False, True], "reward": 1, "truncated": False,
+         "completion_token_ids": [65, 66, 67]},
+        {"prompt_id": "b", "sample_idx": 1, "D": [0.2, 0.2], "r": [0.1, 0.1], "logp_s": [-2.0, -2.0],
+         "sampler_logprobs": [-2.0, -1.8], "answer": [False, False], "reward": 0, "truncated": True,
+         "completion_token_ids": [68, 69]},
+    ]
+    van, sq = train_opsd.summarize_step(items, "van"), train_opsd.summarize_step(items, "sq")
+    assert van["loss"] == pytest.approx(2.8 / 5) == van["token_mean_D"]
+    assert sq["loss"] == pytest.approx((0.01 + 0.09 + 4.0 + 0.04 + 0.04) / 2.8)
+    assert van["answer_share_of_D"] == pytest.approx(2.0 / 2.8) == van["top1pct_share_of_D"]
+    assert van["sampler_gap"] == pytest.approx(0.4 / 5) and van["sampler_gap_signed"] == pytest.approx(0.2 / 5)
+    assert (van["reward_mean"], van["truncation_rate"], van["finished_accuracy"]) == (0.5, 0.5, 1.0)
+    assert van["mean_completion_len"] == 2.5 and van["n_tokens"] == 5 and van["D_max"] == 2.0
+    assert van["sq_w_max"] == pytest.approx(2.0 / (2.8 / 5)) and 0 < van["sq_eff_token_frac"] < 1
+
+    top = train_opsd.top_tokens(items, StubChatTokenizer(), k=2, context=1)
+    assert [(t["prompt_id"], t["t"]) for t in top] == [("a", 2), ("a", 1)]
+    assert top[0]["token"] == "C" and top[0]["context"] == "B[[C]]" and top[0]["w"] == pytest.approx(2.0 / 0.56)
+    assert len(train_opsd.top_tokens(items, StubChatTokenizer(), k=10, context=1)) == 5
+
+
+def test_reset_after_removes_the_steps_to_redo(tmp_path):
+    run = tmp_path
+    for name in ("metrics.jsonl", "top_tokens.jsonl"):
+        data.append_jsonl(run / name, [{"step": s} for s in (1, 2, 3)])
+    data.append_jsonl(run / "evals.jsonl", [{"step": 0}, {"step": 2}, {"step": 3}])
+    (run / "rollouts").mkdir()
+    for name in ("step_0000.parquet", "step_0001.parquet", "step_0002.parquet", "step_0002.parquet.tmp"):
+        (run / "rollouts" / name).touch()
+    for parent in ("adapters", "eval"):
+        for s in (2, 3):
+            (run / parent / f"step_{s:04d}").mkdir(parents=True)
+    (run / "adapters" / "step_0003.tmp").mkdir()
+    (run / "fork_step0002").mkdir()
+    (run / "fork_step0003").mkdir()
+    (run / "probe_set.parquet").touch()
+
+    train_opsd.reset_after(run, 2)
+    assert [r["step"] for r in read_rows(run / "metrics.jsonl")] == [1, 2]
+    assert [r["step"] for r in read_rows(run / "evals.jsonl")] == [0, 2]
+    assert sorted(p.name for p in (run / "rollouts").iterdir()) == ["step_0000.parquet", "step_0001.parquet"]
+    assert [p.name for p in (run / "adapters").iterdir()] == ["step_0002"]
+    assert [p.name for p in (run / "eval").iterdir()] == ["step_0002"]
+    assert (run / "fork_step0002").exists() and not (run / "fork_step0003").exists()
+    assert (run / "probe_set.parquet").exists()
+
+    train_opsd.reset_after(run, 0)  # a fresh start: everything goes, the step-0 eval row included
+    assert read_rows(run / "metrics.jsonl") == [] and read_rows(run / "evals.jsonl") == []
+    assert not any((run / "rollouts").iterdir()) and not any((run / "adapters").iterdir())
+    assert not (run / "probe_set.parquet").exists() and not (run / "fork_step0002").exists()
+
+
+def test_step0_eval_row_needs_the_same_settings(env):
+    row, problems = train_opsd.step0_eval_row(env.cfg)
+    assert problems == [] and row["step"] == 0 and row["evals"]["math500"]["score"] == 0.4
+    summary = json.loads((env.files / "step0.json").read_text(encoding="utf-8"))
+    summary["sampling"]["max_new_tokens"] = 1024  # e.g. Phase 0's eval at the old cap
+    (env.files / "step0.json").write_text(json.dumps(summary), encoding="utf-8")
+    env.cfg["train"]["eval_limit"] = 50
+    row, problems = train_opsd.step0_eval_row(env.cfg)
+    assert row is None and len(problems) == 2
+    assert "max_new_tokens': 1024" in problems[0] and problems[1].startswith("limit=None")
+
+    train_opsd.train(env.cfg)  # no matching baseline: no step-0 row, the run goes on
+    assert [e["step"] for e in read_rows(env.run_dir / "evals.jsonl")] == [2, 3]
+
+
+def test_load_pool_joins_by_id_and_guards_the_ids(env):
+    pool, stats = train_opsd.load_pool(env.cfg)
+    assert [ex["id"] for ex in pool] == sorted(ex["id"] for ex in env.pool)
+    assert all(ex["p_hat"] == 0.5 and ex["solution"].startswith("Reasoning") for ex in pool)
+    assert stats["fingerprint"] == data.pool_fingerprint(pool) and stats["n_prompts"] == 6
+    assert stats["excluded_ids"] == [] and stats["n_in_pool_file"] == 6
+
+    # train.exclude_ids: dropped from the pool, recorded (sorted), and part of the fingerprint a resume checks
+    env.cfg["train"]["exclude_ids"] = ["math-train-algebra-4", "gsm8k-train-1"]
+    kept, kept_stats = train_opsd.load_pool(env.cfg)
+    assert [ex["id"] for ex in kept] == [ex["id"] for ex in pool
+                                         if ex["id"] not in ("gsm8k-train-1", "math-train-algebra-4")]
+    assert (kept_stats["n_prompts"], kept_stats["n_in_pool_file"]) == (4, 6)
+    assert kept_stats["excluded_ids"] == ["gsm8k-train-1", "math-train-algebra-4"]
+    assert kept_stats["fingerprint"] == data.pool_fingerprint(kept) != stats["fingerprint"]
+    env.cfg["train"]["exclude_ids"] = ["gsm8k-train-1", "gsm8k-train-11"]  # a typo: not in pool.jsonl
+    with pytest.raises(ValueError, match=r"exclude_ids lists ids that are not in pool.jsonl: \['gsm8k-train-11'\]"):
+        train_opsd.load_pool(env.cfg)
+
+    # the checks cover every id the file lists: excluding an id hides neither a held-out id nor a missing one
+    env.cfg["train"]["exclude_ids"] = ["gsm8k-train-1"]
+    heldout_path = env.files / "heldout.json"
+    heldout = json.loads(heldout_path.read_text(encoding="utf-8"))
+    heldout["critic_heldout"].append("gsm8k-train-1")
+    heldout_path.write_text(json.dumps(heldout), encoding="utf-8")
+    with pytest.raises(ValueError, match="held-out"):
+        train_opsd.load_pool(env.cfg)
+    heldout["critic_heldout"].pop()
+    heldout["revisions"]["data.gsm8k"] = "0" * 40
+    heldout_path.write_text(json.dumps(heldout), encoding="utf-8")
+    with pytest.raises(ValueError, match="revisions"):
+        train_opsd.load_pool(env.cfg)
+    heldout["revisions"] = revisions(env.cfg)
+    heldout_path.write_text(json.dumps(heldout), encoding="utf-8")
+    with open(env.files / "pool.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"id": "gsm8k-train-77", "p_hat": 0.5}) + "\n")
+    env.cfg["train"]["exclude_ids"] = ["gsm8k-train-77"]
+    with pytest.raises(ValueError, match="not in the train pool"):
+        train_opsd.load_pool(env.cfg)
+
+
+def test_checkpoint_and_push_schedules(phase_a_cfg, tmp_path, monkeypatch):
+    tc = phase_a_cfg["train"]
+    plan = {s: train_opsd.push_plan(s, phase_a_cfg) for s in range(1, 101)}
+    assert [s for s, (push, _) in plan.items() if push] == list(range(10, 101, 10))
+    assert [s for s, (_, with_resume) in plan.items() if with_resume] == [20, 40, 50, 60, 80, 100]
+    assert [s for s in range(1, 101) if train_opsd.needs_adapter(s, tc)] == [10, 20, 25, 30, 40, 50, 60, 70, 75,
+                                                                              80, 90, 100]
+    calls = []
+    monkeypatch.setattr(train_opsd.subprocess, "call", lambda cmd: calls.append(cmd) or 0)
+    hub = train_opsd.Hub("me/runs", tmp_path, "phaseA/van-s0")
+    hub.push("step 10", include_resume=False)
+    hub.push("step 20", include_resume=True)
+
+    def excluded(cmd):
+        return [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--exclude"]
+
+    assert "resume/**" in excluded(calls[0]) and "resume/**" not in excluded(calls[1])
+    assert all("adapter_current/**" in excluded(c) for c in calls)
+    assert calls[0][calls[0].index("--path_in_repo") + 1] == "phaseA/van-s0" and calls[0][2] == "push"
+    assert train_opsd.Hub(None, tmp_path, "x").push("no repo", include_resume=True) == 0.0 and len(calls) == 2
