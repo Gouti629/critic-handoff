@@ -231,17 +231,20 @@ fork at K = 50 with a critic that already works. Every number is in `configs/cri
   OOM). Adapter LR grid {1e-5, 3e-5, 1e-4}; adapter init seeded with derive_seed(trunk seed, "critic", lr).
 - **Data.** Rollout steps 0-49 of the trunk (50 x 128 = 6,400 rollouts; `--window` changes it). In each step 3
   of the 32 prompts, with all 4 rollouts, are validation (600 rollouts, LR selection only). None of the 200
-  `critic_heldout` prompts may appear: the run refuses. A chronological replay: each step's 116 training
-  rollouts in 4 shuffled minibatches, 1 epoch, so 200 optimizer steps per LR.
+  `critic_heldout` prompts may appear: the run refuses. A chronological replay: each step's 29 training
+  prompts are shuffled into 4 minibatches of whole prompts (8, 7, 7 and 7 prompts, each with all 4 of its
+  rollouts), 1 epoch, so 200 optimizer steps per LR.
 - **Held-out targets.** A child process (vLLM's memory goes when it exits) samples 8 completions per
   critic_heldout prompt from the fork adapter `adapters/step_0050` (student prompt, T 1.0, top_p 1.0, 2048
   tokens, thinking off), grades them, and writes `heldout_p50.parquet`; p_hat_50 is each prompt's mean reward.
   It is skipped when the file exists with the same adapter sha256.
 
-**Logged per rollout step**, from each minibatch's own forward pass before its update (out of sample): token
-MSE and EV against R, EV of V(s_0) against the prompt's mean reward, and credit agreement H5: Spearman of
+**Logged per rollout step**, from each minibatch's own forward pass before its update: token MSE and EV
+against R, EV of V(s_0) against the prompt's mean reward, and credit agreement H5: Spearman of
 r_t = teacher - student log-prob against the TD error delta_t (V(s_{t+1}) - V(s_t), and R - V(s_{T-1}) last),
-pooled over tokens and averaged per sequence. **Every 10 rollout steps**: a checkpoint, validation token MSE and
+pooled over tokens and averaged per sequence. These are out of sample: a prompt's rollouts share a minibatch,
+so each is scored before any update on its prompt (split by rollout, a prompt's later rollouts would be scored
+after training on its earlier ones), and no prompt repeats within a window. **Every 10 rollout steps**: a checkpoint, validation token MSE and
 EV, held-out EV of V(s_0) against p_hat_50 and against the Phase 0 base p_hat, a resume state, a Hub push.
 
 **Selection (pre-registered):** the lowest final validation token MSE; if several LRs are within 1% of it, the

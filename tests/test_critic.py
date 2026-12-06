@@ -387,9 +387,9 @@ def test_train_on_items_reports_online_metrics_from_before_each_update(monkeypat
     monkeypatch.setattr(train_critic, "online_metrics", lambda its, vals: seen.update(values=vals) or real(its, vals))
     m = train_critic.train_on_items(vm, optimizer, scheduler, items, grad_clip=1.0, minibatches=4, seed=3,
                                     budget=budget())
-    order = list(range(len(items)))
-    random.Random(3).shuffle(order)
-    first, rest = order[:2], order[2:]
+    groups = train_critic.prompt_minibatches(items, 4, 3)
+    assert [len(g) for g in groups] == [2, 2, 2, 2]  # 4 prompts x 2 rollouts: a prompt per minibatch
+    first, rest = groups[0], [i for g in groups[1:] for i in g]
     assert all(bool((seen["values"][i] == np.float32(0.483)).all()) for i in first)  # computed before any update
     assert all(not bool((seen["values"][i] == np.float32(0.483)).all()) for i in rest)  # after earlier updates
     assert m["n_optimizer_steps"] == 4 == len(m["grad_norm_preclip"]) and m["n_rollouts"] == 8
@@ -399,11 +399,85 @@ def test_train_on_items_reports_online_metrics_from_before_each_update(monkeypat
     assert m["n_input_tokens"] == train_critic.n_input_tokens(items)
 
 
+def test_minibatches_hold_whole_prompts_so_every_online_v_precedes_any_update_on_its_prompt(monkeypatch):
+    items = make_items(n_prompts=7, rollouts=4, seed=4)
+    random.Random(1).shuffle(items)  # a prompt's rollouts need not be next to each other
+    groups = train_critic.prompt_minibatches(items, 4, 11)
+    assert sorted(i for g in groups for i in g) == list(range(len(items)))  # every rollout exactly once
+    prompts_of = [{items[i]["prompt_id"] for i in g} for g in groups]
+    assert sum(map(len, prompts_of)) == len(set().union(*prompts_of)) == 7  # no prompt spans two minibatches
+    assert [len(p) for p in prompts_of] == [2, 2, 2, 1]  # np.array_split of the 7 shuffled prompts
+    assert all(len(g) == 4 * len(p) for g, p in zip(groups, prompts_of))  # each with all 4 of its rollouts
+    reordered = items[::-1]
+    assert [{reordered[i]["prompt_id"] for i in g} for g in train_critic.prompt_minibatches(reordered, 4, 11)] == \
+        prompts_of  # the seed decides, not the items' order
+    assert any([{items[i]["prompt_id"] for i in g} for g in train_critic.prompt_minibatches(items, 4, s)] !=
+               prompts_of for s in range(12, 16))
+
+    # train_on_items: record, for every forward, its prompts and the updates already made; for every update, the
+    # prompts whose gradients it applies (those forwarded since the previous update)
+    pid_of = {tuple(it["student_prompt_ids"]): it["prompt_id"] for it in items}
+    assert len(pid_of) == 7
+    vm = fresh_critic()
+    randomize(vm)
+    optimizer, scheduler = train_critic.make_optimizer(opt_cfg(), vm, 1.0e-2)
+    forwards, updates, pending, v_at_forward = [], [], set(), {}
+    real_values = vm.values
+
+    def values(prompts, completions, grad=False):
+        V, mask = real_values(prompts, completions, grad=grad)
+        pids = {pid_of[tuple(p)] for p in prompts}
+        forwards.append((pids, len(updates)))
+        pending.update(pids)
+        Vn = V.detach().float().numpy()
+        for j, (p, c) in enumerate(zip(prompts, completions)):
+            v_at_forward[(tuple(p), tuple(c))] = Vn[j, : len(c)].copy()
+        return V, mask
+
+    def before_update(opt, args, kwargs):  # optimizer step pre-hook
+        updates.append(set(pending))
+        pending.clear()
+
+    vm.values = values
+    optimizer.register_step_pre_hook(before_update)
+    seen, real_metrics = {}, train_critic.online_metrics
+    monkeypatch.setattr(train_critic, "online_metrics",
+                        lambda its, vals: seen.update(values=vals) or real_metrics(its, vals))
+    m = train_critic.train_on_items(vm, optimizer, scheduler, items, grad_clip=1.0, minibatches=4, seed=11,
+                                    budget=budget(64))
+
+    assert updates == prompts_of and m["n_optimizer_steps"] == m["n_minibatches"] == 4  # an update per minibatch
+    assert len(forwards) > len(groups)  # several micro-batches per minibatch at 64 tokens
+    for pids, n_updates_before in forwards:  # every forward comes before any update on its prompts
+        assert all(not pids & u for u in updates[:n_updates_before])
+    assert len(v_at_forward) == len(items)
+    for i, it in enumerate(items):  # and the online metrics use the V of exactly those forwards
+        key = (tuple(it["student_prompt_ids"]), tuple(it["completion_token_ids"]))
+        np.testing.assert_array_equal(seen["values"][i], v_at_forward[key])
+
+
+def test_train_on_items_takes_fresh_rollouts_with_fewer_prompts_than_minibatches():
+    # B3's warm-up critic trains on freshly generated pi_K rollouts: no teacher pass (r is None), any number of
+    # samples per prompt, possibly fewer prompts than minibatches
+    items = [{"prompt_id": f"math-train-{p}", "student_prompt_ids": [5 + p, 9, 7 + 2 * p],
+              "completion_token_ids": [10 + j + p, 20, 30 + j][: 1 + j % 3], "reward": (p + j) % 2, "r": None}
+             for p, n in enumerate([3, 1, 5]) for j in range(n)]
+    groups = train_critic.prompt_minibatches(items, 4, 0)
+    assert sorted(map(len, groups)) == [1, 3, 5]  # three whole prompts; the empty fourth group is dropped
+    vm = fresh_critic()
+    optimizer, scheduler = train_critic.make_optimizer(opt_cfg(), vm, 1.0e-2)
+    m = train_critic.train_on_items(vm, optimizer, scheduler, items, grad_clip=1.0, minibatches=4, seed=0,
+                                    budget=budget())
+    assert (m["n_minibatches"], m["n_optimizer_steps"], m["n_rollouts"], m["n_prompts"]) == (3, 3, 9, 3)
+    assert m["ev_token"] is not None and m["ev_v0"] is not None and m["loss"] > 0
+    assert (m["h5_spearman_pooled"], m["h5_spearman_seq_mean"], m["h5_n_seq"]) == (None, None, 0)
+    with pytest.raises(ValueError, match="prompt_id"):
+        train_critic.prompt_minibatches([{**items[0], "prompt_id": None}], 4, 0)
+
+
 def test_out_of_memory_halves_the_budget_and_redoes_the_minibatch_exactly(caplog):
     items = make_items(n_prompts=4, rollouts=2, seed=2)
-    order = list(range(len(items)))
-    random.Random(0).shuffle(order)  # train_on_items(seed=0)'s minibatch order
-    first = [items[i] for i in order[:4]]
+    first = [items[i] for i in train_critic.prompt_minibatches(items, 2, 0)[0]]  # train_on_items(seed=0)'s first
     big = next(b for b in range(2, 1000) if len(train_critic.micro_batches(first, b)) == 2)
 
     def run(tokens, oom):

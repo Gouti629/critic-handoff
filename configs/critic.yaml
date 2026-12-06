@@ -22,7 +22,7 @@ critic:
   warmup_steps: 10              # optimizer steps of linear warmup, then constant
   grad_clip: 1.0                # global norm over adapter + head; the pre-clip norm is logged
   head_init_bias: 0.483         # mean p_hat of data/filtered_pool.jsonl: V starts there everywhere (weight 0)
-  minibatches_per_step: 4       # per rollout step: 4 optimizer steps of ~29 sequences, 1 epoch
+  minibatches_per_step: 4       # per rollout step: 4 optimizer steps of 7-8 whole prompts (28-32 sequences), 1 epoch
   val_prompts_per_step: 3       # of the step's 32 prompts, held out with all 4 rollouts: LR selection only
   micro_batch_tokens: 16384     # padded tokens per micro-batch (no logits here); halved on CUDA OOM, logged
   min_micro_batch_tokens: 1024  # give up below this
