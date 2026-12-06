@@ -11,7 +11,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
@@ -70,6 +70,16 @@ def git_info(root: Path | None = None) -> dict:
         info.update(status_porcelain=status[:MAX_GIT_LINES],
                     diff_stat=None if diff_stat is None else diff_stat[:MAX_GIT_LINES])
     return info
+
+
+def git_changed_files(base: str, paths: Sequence[str], root: Path | None = None) -> list[str] | None:
+    """Those of ``paths`` that differ between commit ``base`` and HEAD (git diff --name-only base HEAD --), or None
+    if git cannot compare them (not a checkout, or ``base`` is unknown here)."""
+    try:
+        out = _git(root or repo_root(), "diff", "--name-only", base, "HEAD", "--", *paths)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return [line for line in out.splitlines() if line.strip()]
 
 
 class DirtyTreeError(RuntimeError):

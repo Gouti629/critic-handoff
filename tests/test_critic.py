@@ -4,6 +4,7 @@ directory standing in for the Hub (hub_sync.py's own code runs against it). No G
 from __future__ import annotations
 
 import contextlib
+import copy
 import fnmatch
 import json
 import math
@@ -21,7 +22,18 @@ pytest.importorskip("peft")
 pq = pytest.importorskip("pyarrow.parquet")
 
 from conftest import FakeEngine, FakeGradingPool, install_fake_vllm, load_script, make_tiny_qwen3  # noqa: E402
-from critic_handoff import data, grading, losses, rollout, runmeta, scoring, stats, train_critic, train_opsd  # noqa: E402
+from critic_handoff import (  # noqa: E402
+    data,
+    grading,
+    losses,
+    prompts,
+    rollout,
+    runmeta,
+    scoring,
+    stats,
+    train_critic,
+    train_opsd,
+)
 from critic_handoff.config import ConfigError, load_config, resolve_path, revisions  # noqa: E402
 from critic_handoff.critic import ValueModel, backbone  # noqa: E402
 from critic_handoff.train_opsd import read_rows  # noqa: E402
@@ -345,6 +357,78 @@ def test_position_bins_relative_bins_and_calibration():
     assert cal["mean_abs_gap"] == pytest.approx(0.1)
 
 
+def test_td_advantages_are_the_sum_of_the_remaining_td_deltas():
+    v, R = np.array([0.2, 0.5, 0.4]), 1.0
+    d, A = stats.td_deltas(v, R), stats.td_advantages(v, R)
+    np.testing.assert_allclose(d, [0.3, -0.1, 0.6])
+    np.testing.assert_allclose(A, [0.8, 0.5, 0.6])
+    assert A[-1] == d[-1] == R - v[-1]  # the terminal step: both are R - V(s_{T-1})
+    assert stats.td_advantages([0.3], 0.0).tolist() == stats.td_deltas([0.3], 0.0).tolist() == [-0.3]
+    rng = np.random.default_rng(1)
+    for T in (1, 2, 9, 64):
+        v, R = rng.normal(size=T), float(rng.integers(0, 2))
+        np.testing.assert_allclose(stats.td_advantages(v, R), np.cumsum(stats.td_deltas(v, R)[::-1])[::-1],
+                                   atol=1e-12)  # A_t = sum of delta_j for j = t..T-1
+
+
+def test_both_credit_agreement_views_by_hand_per_source_and_for_constant_inputs():
+    on = train_critic.ONLINE
+    v = np.array([0.2, 0.5, 0.4])  # R = 1: delta = [0.3, -0.1, 0.6], A = [0.8, 0.5, 0.6]
+    item = {"prompt_id": "p", "reward": 1, "r": np.array([1.0, 2.0, 3.0]), "source": "math"}
+    h = train_critic.credit_agreement([item], [v])
+    assert h["td_spearman_seq_mean"] == pytest.approx(0.5)  # ranks of delta 2, 1, 3: rho = 1 - 6 * 2 / 24
+    assert h["adv_spearman_seq_mean"] == pytest.approx(-0.5)  # ranks of A 3, 1, 2: rho = 1 - 6 * 6 / 24
+    assert (h["td_spearman_pooled"], h["adv_spearman_pooled"], h["td_n_seq"], h["adv_n_seq"]) == (
+        pytest.approx(0.5), pytest.approx(-0.5), 1, 1)
+    # constant inputs give None: a flat r, or a flat V (A = R - V is then flat; delta is not)
+    flat_r = train_critic.credit_agreement([{**item, "r": np.full(3, 0.7)}], [v])
+    assert (flat_r["td_spearman_seq_mean"], flat_r["adv_spearman_seq_mean"], flat_r["td_n_seq"]) == (None, None, 0)
+    flat_v = train_critic.credit_agreement([item], [np.full(3, 0.4)])
+    assert flat_v["adv_spearman_seq_mean"] is None and flat_v["adv_n_seq"] == 0 and flat_v["td_n_seq"] == 1
+
+    # online_metrics: every key prefixed, both views over all rollouts and per source
+    items = make_items(n_prompts=6, rollouts=2, seed=7)
+    for i, it in enumerate(items):
+        it["source"] = "math" if i % 4 < 2 else "gsm8k"
+    rng = np.random.default_rng(3)
+    values = [rng.uniform(0, 1, size=len(it["completion_token_ids"])) for it in items]
+    m = train_critic.online_metrics(items, values)
+    assert all(key.startswith(on) for key in m)
+    overall = train_critic.credit_agreement(items, values)
+    assert {k: m[on + k] for k in overall} == overall
+    by_source = m[on + "h5_by_source"]
+    assert set(by_source) == {"gsm8k", "math"}
+    for source, got in by_source.items():
+        idx = [i for i, it in enumerate(items) if it["source"] == source]
+        assert got == train_critic.credit_agreement([items[i] for i in idx], [values[i] for i in idx])
+    assert by_source["math"]["td_spearman_pooled"] != overall["td_spearman_pooled"]
+
+
+def test_report_only_v0_metrics_on_synthetic_data():
+    p = np.array([0.1, 0.4, 0.6, 0.9, 0.3, 0.7])
+    sources = ["gsm8k", "math", "math", "gsm8k", "math", "math"]
+    levels = [None, 3, 5, None, 5, 4]
+    rep = train_critic.v0_report(p, p + 0.5, sources, levels)  # V = p + 0.5: EV 1, bias 0.5, slope 1
+    assert stats.explained_variance(p, p + 0.5) == pytest.approx(1.0)
+    assert rep["bias"] == pytest.approx(0.5) and rep["mae"] == pytest.approx(0.5)
+    assert rep["ols_slope"] == pytest.approx(1.0) and rep["ols_intercept"] == pytest.approx(-0.5)
+    assert rep["by_source"]["gsm8k"] == {"n_prompts": 2, "ev": pytest.approx(1.0), "mse": pytest.approx(0.25)}
+    assert rep["by_source"]["math"]["n_prompts"] == 4 and set(rep["by_level"]) == {"3", "4", "5"}
+    assert rep["by_level"]["5"] == {"n_prompts": 2, "ev": pytest.approx(1.0), "mse": pytest.approx(0.25)}
+    assert rep["by_level"]["3"]["ev"] is None  # one prompt: EV undefined
+    slope, intercept = stats.ols([0.0, 1.0, 2.0], [1.0, 3.0, 5.0])
+    assert (slope, intercept) == (pytest.approx(2.0), pytest.approx(1.0))
+    fresh = train_critic.v0_report(p, np.full(6, 0.483), sources, levels)  # a constant V(s_0): no OLS line
+    assert (fresh["ols_slope"], fresh["ols_intercept"]) == (None, None)
+    assert fresh["bias"] == pytest.approx(0.483 - p.mean())
+
+    tok = train_critic.token_errors_by_reward([0, 0, 1, 1, 1], [0.2, 0.4, 0.5, 1.0, 0.8])
+    assert tok["R=0"] == {"n_tokens": 2, "mse": pytest.approx(0.1), "mae": pytest.approx(0.3)}
+    assert tok["R=1"] == {"n_tokens": 3, "mse": pytest.approx(0.29 / 3), "mae": pytest.approx(0.7 / 3)}
+    assert train_critic.token_errors_by_reward([0, 0], [0.1, 0.2])["R=1"] == {"n_tokens": 0, "mse": None,
+                                                                               "mae": None}
+
+
 # --------------------------------------------------------------------------- 9-10. data and the split
 
 
@@ -373,6 +457,21 @@ def test_rollout_files_load_with_r_and_a_heldout_prompt_is_refused(tmp_path, pha
         train_critic.check_no_heldout_leak({0: items}, {"gsm8k-train-900", "gsm8k-train-901"})
     with pytest.raises(ValueError, match="expected 1"):
         train_critic.load_rollout_step(trunk / "rollouts" / "step_0000.parquet", 1)
+    assert {it["source"] for it in items} == {"gsm8k", "math"}
+
+
+def test_a_window_with_a_prompt_in_two_rollout_steps_is_refused(tmp_path, phase_a_cfg):
+    trunk = write_trunk(tmp_path / "phaseA" / "van-s0", phase_a_cfg, steps=range(2))
+    assert sorted(train_critic.load_window(trunk, (0, 1))) == [0, 1]
+    path = trunk / "rollouts" / "step_0001.parquet"
+    rows = pq.read_table(path).to_pylist()
+    for row in rows:  # step 0's gsm8k-train-2 again in step 1, in place of gsm8k-train-102
+        if row["prompt_id"] == "gsm8k-train-102":
+            row["prompt_id"] = "gsm8k-train-2"
+    train_opsd._write_parquet(rows, train_opsd.rollout_schema(), path)
+    with pytest.raises(ValueError, match=r"gsm8k-train-2 \(steps \[0, 1\]\).*prompt-disjoint"):
+        train_critic.load_window(trunk, (0, 1))
+    assert sorted(train_critic.load_window(trunk, (1, 1))) == [1]  # within one step it is whole
 
 
 # -------------------------------------------------------------------------------- training mechanics
@@ -394,8 +493,11 @@ def test_train_on_items_reports_online_metrics_from_before_each_update(monkeypat
     assert all(not bool((seen["values"][i] == np.float32(0.483)).all()) for i in rest)  # after earlier updates
     assert m["n_optimizer_steps"] == 4 == len(m["grad_norm_preclip"]) and m["n_rollouts"] == 8
     assert m["lr"] == pytest.approx([2.5e-3, 5.0e-3, 7.5e-3, 1.0e-2]) and m["lr_head"] == pytest.approx(0.1)
-    assert m["ev_token"] is not None and m["ev_v0"] is not None and m["loss"] > 0
-    assert m["h5_n_seq"] > 0 and -1 <= m["h5_spearman_pooled"] <= 1
+    on = train_critic.ONLINE
+    assert m[on + "token_ev"] is not None and m[on + "ev_v0"] is not None and m[on + "token_mse"] > 0
+    assert m[on + "td_n_seq"] > 0 and -1 <= m[on + "td_spearman_pooled"] <= 1
+    assert m[on + "adv_n_seq"] > 0 and -1 <= m[on + "adv_spearman_pooled"] <= 1
+    assert not {"loss", "ev_token", "ev_v0", "h5_spearman_pooled"} & set(m)  # every online metric is prefixed
     assert m["n_input_tokens"] == train_critic.n_input_tokens(items)
 
 
@@ -469,8 +571,12 @@ def test_train_on_items_takes_fresh_rollouts_with_fewer_prompts_than_minibatches
     m = train_critic.train_on_items(vm, optimizer, scheduler, items, grad_clip=1.0, minibatches=4, seed=0,
                                     budget=budget())
     assert (m["n_minibatches"], m["n_optimizer_steps"], m["n_rollouts"], m["n_prompts"]) == (3, 3, 9, 3)
-    assert m["ev_token"] is not None and m["ev_v0"] is not None and m["loss"] > 0
-    assert (m["h5_spearman_pooled"], m["h5_spearman_seq_mean"], m["h5_n_seq"]) == (None, None, 0)
+    on = train_critic.ONLINE
+    assert m[on + "token_ev"] is not None and m[on + "ev_v0"] is not None and m[on + "token_mse"] > 0
+    for view in ("td", "adv"):
+        assert (m[f"{on}{view}_spearman_pooled"], m[f"{on}{view}_spearman_seq_mean"], m[f"{on}{view}_n_seq"]) == (
+            None, None, 0)
+    assert m[on + "h5_by_source"] == {}  # fresh rollouts built without a source column
     with pytest.raises(ValueError, match="prompt_id"):
         train_critic.prompt_minibatches([{**items[0], "prompt_id": None}], 4, 0)
 
@@ -617,20 +723,24 @@ HELDOUT_IDS = [f"gsm8k-train-{900 + i}" for i in range(6)]
 
 
 def write_trunk(trunk: Path, cfg, *, steps, n_prompts: int = 8, k: int = 4, leak_id: str | None = None) -> Path:
-    """A fake Phase A trunk with the real rollout schema: rollouts/, adapters/step_000K, metrics.jsonl, run_meta."""
+    """A fake Phase A trunk with the real rollout schema: rollouts/, adapters/step_000K, metrics.jsonl, run_meta.
+    Odd prompts are MATH ones; ``leak_id`` replaces the first step's first prompt."""
     from safetensors.torch import save_file
 
     rng = random.Random(0)
     for s in steps:
         rows = []
         for p in range(n_prompts):
-            pid = leak_id if (leak_id and p == 0) else f"gsm8k-train-{100 * s + p}"
+            math = p % 2 == 1
+            pid = (leak_id if (leak_id and p == 0 and s == min(steps)) else
+                   f"math-train-algebra-{100 * s + p}" if math else f"gsm8k-train-{100 * s + p}")
             prompt = [rng.randint(5, 250) for _ in range(rng.randint(3, 12))]
             for j in range(4):
                 n = rng.randint(1, 15)
                 rows.append({
-                    "arm": "van", "seed": 0, "step": s, "prompt_id": pid, "sample_idx": j, "source": "gsm8k",
-                    "level": None, "rollout_seed": 1, "student_prompt_ids": prompt,
+                    "arm": "van", "seed": 0, "step": s, "prompt_id": pid, "sample_idx": j,
+                    "source": "math" if math else "gsm8k", "level": 3 + p % 3 if math else None, "rollout_seed": 1,
+                    "student_prompt_ids": prompt,
                     "completion_token_ids": [rng.randint(5, 250) for _ in range(n)], "completion_len": n,
                     "finish_reason": "stop", "truncated": False, "reward": rng.randint(0, 1), "grade_status": "ok",
                     "text": "x", "temperature": 1.0, "sampler_logprobs": [-1.0] * n,
@@ -788,6 +898,7 @@ def test_pipeline_resumes_from_the_hub_after_a_disconnect_and_matches_an_uninter
         train_critic.main(p.args)
     remote = p.hub.root / "critic" / "van-s0"
     assert json.loads((remote / "w0-3" / "lr_0.01" / "resume" / "state.json").read_text())["next_step"] == 2
+    assert json.loads((remote / "w0-3" / "lr_0.01" / "manifest.json").read_text())["identity"]["lr"] == 0.01
     assert (remote / "heldout_p4.parquet").is_file() and _children(p) == 1
 
     shutil.rmtree(p.runs)  # the machine is gone: nothing local survives
@@ -806,7 +917,9 @@ def test_pipeline_resumes_from_the_hub_after_a_disconnect_and_matches_an_uninter
         a, b = _tensors(win / lr / "checkpoints" / "step_0004"), _tensors(straight / lr / "checkpoints" / "step_0004")
         assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a), lr
         rows_a, rows_b = read_rows(win / lr / "metrics.jsonl"), read_rows(straight / lr / "metrics.jsonl")
-        for key in ("loss", "ev_token", "ev_v0", "h5_spearman_pooled", "grad_norm_preclip", "lr"):
+        on = train_critic.ONLINE
+        for key in (on + "token_mse", on + "token_ev", on + "ev_v0", on + "td_spearman_pooled",
+                    on + "adv_spearman_pooled", on + "h5_by_source", "grad_norm_preclip", "lr"):
             assert [r[key] for r in rows_a] == [r[key] for r in rows_b], (lr, key)
 
     # outputs
@@ -816,8 +929,13 @@ def test_pipeline_resumes_from_the_hub_after_a_disconnect_and_matches_an_uninter
     other = ({"lr_0.01", "lr_0.03"} - {selected}).pop()
     assert report["selected_lr"] == selection["selected_lr"] and set(report["lrs_final"]) == {"lr_0.01", "lr_0.03"}
     assert report["n_prompts"] == 6 and report["n_samples"] == 4 and report["n_rollouts"] == 24
-    for key in ("EV_heldout", "noise_ceiling", "ev_over_ceiling", "ev_vs_base_p_hat", "token_ev_vs_R"):
+    for key in ("EV_heldout", "noise_ceiling", "ev_over_ceiling", "ev_vs_base_p_hat", "token_ev_vs_R",
+                "heldout_v0_bias_pK", "heldout_v0_mae_pK", "heldout_v0_ols_slope_pK", "heldout_v0_ols_intercept_pK"):
         assert key in report
+    assert set(report["heldout_v0_by_source_pK"]) == {"gsm8k"} and report["heldout_v0_by_level_pK"] == {}
+    assert set(report["heldout_token_by_reward"]) == {"R=0", "R=1"}
+    last_eval = read_rows(win / "lr_0.01" / "evals.jsonl")[-1]
+    assert {"val_token_by_reward", "heldout_v0_bias_pK", "heldout_v0_by_source_pK"} <= set(last_eval)
     assert [b["bin"] for b in report["ev_by_position"]["absolute"]][0] == "[0]"
     assert len(report["ev_by_position"]["relative"]) == 10 and report["calibration"]["mean_abs_gap"] is not None
     decision = report["decision"]
@@ -861,3 +979,133 @@ def test_smoke_mode_runs_one_lr_on_two_steps_and_projects_the_full_grid(pipeline
     pushes = [args for name, args in p.calls if name == "hub_sync.py" and args[0] in ("push", "check")]
     assert not pushes and any(args[0] == "pull" for name, args in p.calls if name == "hub_sync.py")
     assert not (p.hub.root / "critic").exists()
+
+
+# ------------------------------------------------------------------------------ manifests: what made what
+
+
+def test_heldout_row_checks_find_duplicate_missing_and_foreign_samples():
+    ids = ["a", "b"]
+    rows = [{"prompt_id": pid, "sample_idx": j, "adapter_id": "sha"} for pid in ids for j in range(3)]
+
+    def check(rs):
+        return train_critic.heldout_row_problems(rs, ids, 3, {"a", "b", "c"}, "sha")
+
+    assert check(rows) == []
+    assert check(rows[:-1]) == ["1 prompts without exactly sample_idx 0..2: b (duplicated [], missing [2], "
+                                "out of range [])"]
+    assert "a (duplicated [1], missing [], out of range [])" in check([*rows, dict(rows[1])])[0]
+    assert "out of range [3]" in check([*rows, {"prompt_id": "a", "sample_idx": 3, "adapter_id": "sha"}])[0]
+    assert check([*rows, {"prompt_id": "c", "sample_idx": 0, "adapter_id": "sha"}]) == [
+        "1 prompts this run does not use: ['c']"]
+    assert check([*rows, {"prompt_id": "z", "sample_idx": 0, "adapter_id": "sha"}]) == [
+        "1 prompts that are not critic_heldout prompts: ['z']"]
+    assert check(rows[:3]) == ["1 prompts missing: ['b']"]
+    assert "adapters ['old', 'sha']" in check([{**rows[0], "adapter_id": "old"}, *rows[1:]])[0]
+
+
+def test_heldout_targets_are_reused_only_with_the_same_manifest_and_whole_rows(pipeline, monkeypatch, caplog):
+    from safetensors.torch import save_file
+
+    p = pipeline
+    write_trunk(p.runs / "phaseA" / "van-s0", p.cfg, steps=range(4))
+    plan = train_critic.make_plan(p.cfg, "van-s0")
+    trunk = train_critic.trunk_identity(plan.trunk_dir, "van-s0")
+    records = train_critic.heldout_records(p.cfg)
+
+    def ready(cfg=p.cfg) -> bool:
+        caplog.clear()
+        return train_critic.heldout_ready(cfg, plan, trunk, records)
+
+    assert not ready()
+    train_critic.generate_heldout(p.cfg, plan, trunk, records)
+    assert ready()  # the same setup reuses the file
+    manifest = json.loads(plan.heldout_path.with_suffix(".json").read_text(encoding="utf-8"))["manifest"]
+    assert manifest["sampling"] == {"temperature": 1.0, "top_p": 1.0, "max_new_tokens": 2048, "enable_thinking": False}
+    assert (manifest["seed_inputs"], manifest["n_prompts"], manifest["n_samples"]) == ({"trunk_seed": 0, "k": 4}, 6, 4)
+    assert manifest["grading_timeout_s"] == 10 and manifest["model"]["revision"] == p.cfg["model"]["revision"]
+    assert manifest["heldout_revisions"] == revisions(p.cfg) and manifest["prompt_version"] == prompts.PROMPT_VERSION
+
+    hot = copy.deepcopy(p.cfg)
+    hot["sampling"]["temperature"] = 0.7
+    assert not ready(hot) and "sampling.temperature: saved 1.0, now 0.7" in caplog.text
+    with monkeypatch.context() as m:
+        m.setattr(grading, "grader_id", lambda info=None: "math_verify|math-verify==9.9")
+        assert not ready() and "grader_id: saved" in caplog.text
+    with monkeypatch.context() as m:
+        m.setattr(prompts, "PROMPT_VERSION", "v2")
+        assert not ready() and "prompt_version: saved 'v1', now 'v2'" in caplog.text
+    weights = plan.adapter_dir / "adapter_model.safetensors"
+    original = weights.read_bytes()
+    save_file({"w": torch.arange(4.0)}, str(weights))  # another fork adapter
+    assert not ready() and "adapter_sha256: saved" in caplog.text
+    weights.write_bytes(original)
+    assert ready()
+
+    rows = pq.read_table(plan.heldout_path).to_pylist()
+    rows[1]["sample_idx"] = 0  # the first prompt: sample 0 twice, sample 1 missing
+    train_opsd._write_parquet(rows, train_critic.heldout_schema(), plan.heldout_path)
+    assert not ready() and f"{records[0]['id']} (duplicated [0], missing [1]" in caplog.text
+
+
+def test_lr_dirs_are_reused_or_resumed_only_with_the_same_manifest(pipeline, monkeypatch, caplog):
+    p = pipeline
+    write_trunk(p.hub.root / "phaseA" / "van-s0", p.cfg, steps=range(4))
+    assert train_critic.main(p.args) == 0
+    win = p.runs / "critic" / "van-s0" / "w0-3"
+    path = win / "lr_0.01" / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    ident = manifest["identity"]
+    assert (ident["run"], ident["window"], ident["k"], ident["lr"]) == ("van-s0", [0, 3], 4, 0.01)
+    assert ident["trunk"] == {"arm": "van", "seed": 0, "git_commit": None, "phaseA_config_hash": None}
+    assert ident["config_hash"] == train_critic.config_hash(p.cfg) and ident["n_val_prompts"] == 4 * 3
+    assert manifest["code"]["commit"] == runmeta.git_info()["commit"]
+    assert (p.hub.root / "critic" / "van-s0" / "w0-3" / "lr_0.01" / "manifest.json").is_file()
+
+    # the same config again: both LRs are reused; nothing is retrained or regenerated
+    monkeypatch.setattr(train_critic, "train_on_items", lambda *args, **kwargs: pytest.fail("an LR was retrained"))
+    children = _children(p)
+    assert train_critic.main(p.args) == 0 and _children(p) == children
+
+    def refusal(*overrides: str) -> str:
+        caplog.clear()
+        assert train_critic.main([*p.args, *overrides]) == 2
+        return caplog.text
+
+    assert "config.critic.warmup_steps: saved 2, now 3" in refusal("critic.warmup_steps=3")
+    assert "config.critic.minibatches_per_step: saved 4, now 2" in refusal("critic.minibatches_per_step=2")
+    step1 = p.runs / "phaseA" / "van-s0" / "rollouts" / "step_0001.parquet"
+    original = step1.read_bytes()
+    rows = pq.read_table(step1).to_pylist()
+    rows[0]["reward"] = 1 - rows[0]["reward"]
+    train_opsd._write_parquet(rows, train_opsd.rollout_schema(), step1)
+    assert "train_data_sha256: saved" in refusal()
+    step1.write_bytes(original)
+    heldout = p.runs / "critic" / "van-s0" / "heldout_p4.parquet"
+    original = heldout.read_bytes()
+    rows = pq.read_table(heldout).to_pylist()
+    rows[0]["reward"] = 1 - rows[0]["reward"]
+    train_opsd._write_parquet(rows, train_critic.heldout_schema(), heldout)
+    assert "heldout_sha256: saved" in refusal() and _children(p) == children  # it still passes heldout_ready
+    heldout.write_bytes(original)
+    for name, value in (("window", [0, 2]), ("k", 5)):  # both are in the manifest, though not in the LR's path
+        replay = train_critic.Replay(cfg=p.cfg, plan=None, trunk={}, chash="", steps={}, heldout={}, hub=None,
+                                     budget=None, identity={**{k: v for k, v in ident.items() if k != "lr"},
+                                                            name: value})
+        with pytest.raises(train_critic.ResumeError, match=f"{name}: saved"):
+            replay.check_manifest(0.01, win / "lr_0.01")
+    path.rename(path.with_name("manifest.bak"))
+    assert "but no manifest.json" in refusal()
+    path.with_name("manifest.bak").rename(path)
+
+    # a later commit: reused, and recorded, if it changes none of CRITIC_CODE; refused if it does
+    with monkeypatch.context() as m:
+        m.setattr(runmeta, "git_info", lambda root=None: {"commit": "f" * 40, "dirty": False, "branch": "main"})
+        m.setattr(runmeta, "git_changed_files", lambda base, paths, root=None: [])
+        caplog.clear()
+        assert train_critic.main(p.args) == 0 and "changes none of critic.py" in caplog.text
+        assert json.loads(path.read_text(encoding="utf-8"))["code"] == {**manifest["code"], "later_commits": ["f" * 40]}
+        m.setattr(runmeta, "git_changed_files", lambda base, paths, root=None: ["src/critic_handoff/stats.py"])
+        assert "the critic code changed since" in refusal() and "src/critic_handoff/stats.py" in caplog.text
+        m.setattr(runmeta, "git_changed_files", lambda base, paths, root=None: None)
+        assert "which git cannot compare" in refusal()
