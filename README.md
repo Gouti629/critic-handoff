@@ -230,9 +230,18 @@ run_dir its `run_meta.json` records (`runs/phase0_2048/eval_step0/`; pull `phase
 multi-box and no-box rates, truncation, and a lenient accuracy that also counts a wrong-marked sample if (a) an
 earlier `\boxed{}` is graded correct by the same grader (math_verify in the GradingPool), or (b) it has no
 `\boxed{}` and the normalized reference answer appears in its last 300 characters, not inside a longer number
-(an approximate string rule), with how many samples each rule adds; and MATH-500 accuracy by level (levels from the pinned MATH-500 revision,
-matched to the eval's example ids). With only a summary for step 0, it reports what the summary has and lists
-the metrics it lacks. Output: `eval_report/report.json` and `eval_report/report.md` in the run dir.
+(an approximate string rule), with how many samples each rule adds; and MATH-500 accuracy by level (levels from
+the pinned MATH-500 revision, matched to the eval's example ids). With only a summary for step 0, it reports what
+the summary has and lists the metrics it lacks. Output: `eval_report/report.json` and `eval_report/report.md` in
+the run dir.
+
+`--extra LABEL=PATH` (repeatable) adds eval files outside `step_<n>` folders as rows, e.g.
+`--extra "step0_a100=runs/phaseA/van-s0/eval/step_0000_a100/quick_eval_*.json"` (a glob takes its newest match).
+Against `--baseline LABEL` (default: step 0), every other row gets its paired change in per-problem mean@k:
+problems matched by example id (two files that cover different problems are refused), the mean change and a
+2.5-97.5 percentile bootstrap CI over problems (10,000 replicates, seed 0, both recorded; `--replicates`,
+`--seed`), overall and per MATH-500 level, and how many problems gained or lost at least 2 of their k correct
+samples.
 
 ## Critic (Phase A -> critic -> Phase B)
 

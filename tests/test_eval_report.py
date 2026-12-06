@@ -30,8 +30,33 @@ class FakeGrader:
         return {"graded": len(self.calls), "timeouts": 0, "crashes": 0}
 
 
+class Pool(FakeGrader):
+    """grading.GradingPool stand-in for main(): built from the config, used as a context manager."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+
 def sample(output, score=0.0, truncated=False):
     return {"output": output, "score": score, "truncated": truncated}
+
+
+def with_correct(prefix: str, counts, k: int = 4) -> list[dict]:
+    """Eval examples <prefix>_<i> with counts[i] of their k samples graded correct."""
+    return [{"example_id": f"{prefix}_{i}",
+             "samples": [sample("\\boxed{1}", 1.0)] * c + [sample("\\boxed{0}")] * (k - c)}
+            for i, c in enumerate(counts)]
+
+
+LEVELED = {"math500": {f"math500_{i}": {"ground_truth": "1", "reference": "1", "level": lv}
+                       for i, lv in enumerate([1, 1, 3, 3])}, "gsm8k": {}}
 
 
 REFERENCES = {
@@ -169,3 +194,66 @@ def test_main_writes_report_json_and_a_markdown_table(tmp_path, monkeypatch):
     assert "## math500" in md and "| 25 | 0.167 | 0.417 | 1 | 2 | 0.250 | 0.333 | 0.083 |" in md
     assert "## MATH-500 accuracy by level (graded / lenient)" in md and "| 50 | 0.250 / 0.750 | 0.250 / 0.500 |" in md
     assert "approximate string rule" in md
+
+
+def test_paired_change_by_hand_and_its_refusals():
+    base, row = with_correct("math500", [4, 2, 0, 1]), with_correct("math500", [4, 4, 1, 0])
+    out = report.paired_change(base, row, LEVELED["math500"], levels=True, replicates=2000, seed=0)
+    # per-problem mean@4 changes 0, +0.5, +0.25, -0.25
+    assert out["mean_change"] == pytest.approx(0.125) and (out["n_problems"], out["k"]) == (4, 4)
+    assert (out["gained_ge2"], out["lost_ge2"]) == (1, 0)  # 2 -> 4 gained two; 1 -> 0 lost only one
+    low, high = out["ci"]
+    assert -0.25 <= low < 0.125 < high <= 0.5
+    assert out["by_level"]["1"]["mean_change"] == pytest.approx(0.25) and out["by_level"]["1"]["n_problems"] == 2
+    assert out["by_level"]["3"]["mean_change"] == pytest.approx(0.0)
+    up = report.paired_change(with_correct("g", [0, 0, 2]), with_correct("g", [1, 1, 3]), {}, levels=False,
+                              replicates=500, seed=0)
+    assert (up["mean_change"], up["ci"], "by_level" in up) == (0.25, [0.25, 0.25], False)  # every problem +1 of 4
+    mixed = report.paired_change(with_correct("g", [1, 3]), with_correct("g", [3, 0]), {}, levels=False,
+                                 replicates=500, seed=0)
+    assert (mixed["mean_change"], mixed["gained_ge2"], mixed["lost_ge2"]) == (-0.125, 1, 1)
+    with pytest.raises(ValueError, match="cover different problems: 1 only in the baseline"):
+        report.paired_change(base, row[:3], {}, levels=False, replicates=10, seed=0)
+    with pytest.raises(ValueError, match="different numbers of samples"):
+        report.paired_change(base, with_correct("math500", [4, 4, 1, 0], k=8), {}, levels=False, replicates=10,
+                             seed=0)
+
+
+def test_main_pairs_every_row_with_the_baseline_including_extra_files(tmp_path, monkeypatch, caplog):
+    run = tmp_path / "runs" / "phaseA" / "van-s0"
+    base = {"math500": with_correct("math500", [4, 2, 0, 1]), "gsm8k": with_correct("gsm8k", [1, 3])}
+    later = {"math500": with_correct("math500", [4, 4, 1, 0]), "gsm8k": with_correct("gsm8k", [3, 0])}
+    _quick_eval(run / "eval" / "step_0025" / "quick_eval_2026-12-05_22-00-00.json", later)
+    step0 = _quick_eval(tmp_path / "phase0" / "quick_eval_step0.json", base)
+    rerun = run / "eval" / "step_0000_a100"  # not a step_<n> folder: only --extra brings it in
+    _quick_eval(rerun / "quick_eval_2026-12-06_09-00-00.json", later)
+    _quick_eval(rerun / "quick_eval_2026-12-06_10-00-00.json", base)  # the newest match of the glob
+    monkeypatch.setattr(report, "load_references", lambda cfg: (LEVELED, {}))
+    monkeypatch.setattr(report.grading, "GradingPool", Pool)
+    out = tmp_path / "out"
+    args = ["--run_dir", str(run), "--step0", str(step0), "--out", str(out), "--replicates", "2000",
+            "--extra", f"step0_a100={rerun.as_posix()}/quick_eval_*.json"]
+    assert report.main(args) == 0
+    rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert list(rep["steps"]) == ["0", "25", "step0_a100"]
+    assert rep["steps"]["step0_a100"]["source"].endswith("10-00-00.json")
+    paired = rep["paired"]
+    assert (paired["baseline"], paired["replicates"], paired["seed"]) == ("0", 2000, 0)
+    m, g = paired["rows"]["25"]["math500"], paired["rows"]["25"]["gsm8k"]
+    assert m["mean_change"] == pytest.approx(0.125) and (m["gained_ge2"], m["lost_ge2"]) == (1, 0)
+    assert set(m["by_level"]) == {"1", "3"} and "by_level" not in g
+    assert g["mean_change"] == pytest.approx(-0.125) and (g["gained_ge2"], g["lost_ge2"]) == (1, 1)
+    assert paired["rows"]["step0_a100"]["math500"]["ci"] == [0.0, 0.0]  # the same samples as the baseline
+    md = (out / "report.md").read_text(encoding="utf-8")
+    assert "## Paired change in mean@k vs 0" in md and "| 25 | +0.125 [" in md
+    assert "| step0_a100 | +0.000 [0.000, 0.000] | 0 | 0 | 4 |" in md and "| row | level 1 | level 3 |" in md
+
+    assert report.main([*args, "--baseline", "step0_a100"]) == 0
+    paired = json.loads((out / "report.json").read_text(encoding="utf-8"))["paired"]
+    assert paired["baseline"] == "step0_a100" and set(paired["rows"]) == {"0", "25"}
+    with pytest.raises(SystemExit):
+        report.main([*args, "--baseline", "step_9"])  # not a row
+    _quick_eval(run / "eval" / "step_0050" / "quick_eval_2026-12-05_23-00-00.json",
+                {"math500": later["math500"][:3], "gsm8k": later["gsm8k"]})
+    caplog.clear()
+    assert report.main(args) == 2 and "cover different problems" in caplog.text  # refused, not misreported
