@@ -336,14 +336,55 @@ def test_config_hash_ignores_operational_settings_only(phase_a_cfg):
     cfg["train"].update(steps=200, micro_batch_tokens=4096, eval_steps=[10], gradient_checkpointing=False)
     cfg["hub"]["push_every"] = 5
     cfg["engine"]["gpu_memory_utilization"] = 0.3
+    cfg["grading"]["num_workers"] = 2
     cfg["run_dir"] = "runs/elsewhere"
     assert train_opsd.config_hash(cfg) == h
     for section, key, value in [("train", "lr", 1.0e-5), ("train", "arm", "sq"), ("train", "seed", 1),
                                 ("train", "warmup_steps", 0), ("train", "exclude_ids", []), ("lora", "r", 32),
-                                ("sampling", "max_new_tokens", 1024)]:
+                                ("sampling", "max_new_tokens", 1024), ("grading", "timeout_s", 30),
+                                ("engine", "extra_kwargs", {"dtype": "float16"})]:
         cfg = copy.deepcopy(phase_a_cfg)
         cfg[section][key] = value
         assert train_opsd.config_hash(cfg) != h, key
+    # a5c1e99's formula left the whole grading section and engine.extra_kwargs out
+    cfg = copy.deepcopy(phase_a_cfg)
+    cfg["grading"]["timeout_s"] = 30
+    cfg["engine"]["extra_kwargs"] = {"dtype": "float16"}
+    assert train_opsd.config_hash_v1(cfg) == train_opsd.config_hash_v1(phase_a_cfg) != h
+
+
+def test_resume_needs_the_same_grading_timeout_but_not_the_same_worker_count(env):
+    train_opsd.train(env.cfg)
+    meta = checkpoint.read_state_meta(env.run_dir / "resume")
+    assert (meta["hash_version"], meta["config_hash"]) == (train_opsd.HASH_VERSION, train_opsd.config_hash(env.cfg))
+    env.cfg["train"]["steps"] = 4
+    env.cfg["grading"]["timeout_s"] = 30  # a slow answer that scored 0 at 10 s may now score 1: other rewards
+    with pytest.raises(train_opsd.ResumeError, match="config_hash"):
+        train_opsd.train(env.cfg)
+    env.cfg["grading"].update(timeout_s=10, num_workers=3)  # the worker count does not change any reward
+    train_opsd.train(env.cfg)
+    assert [r["step"] for r in read_rows(env.run_dir / "metrics.jsonl")] == [1, 2, 3, 4]
+
+
+def test_a_resume_state_written_by_a5c1e99_still_resumes_with_the_same_settings(env):
+    train_opsd.train(env.cfg)
+    path = env.run_dir / "resume" / "state.json"
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    del legacy["hash_version"]  # what a5c1e99 wrote: no hash_version, the old formula's hash
+    legacy["config_hash"] = train_opsd.config_hash_v1(env.cfg)
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    env.cfg["train"]["steps"] = 4
+    env.cfg["grading"]["timeout_s"] = 30  # the old hash ignores it; run_meta.json recorded 10
+    with pytest.raises(train_opsd.ResumeError, match="grading.timeout_s: 10 in run_meta.json, now 30"):
+        train_opsd.train(env.cfg)
+    env.cfg["grading"]["timeout_s"] = 10
+    env.cfg["train"]["lr"] = 2.0e-3  # in both formulas
+    with pytest.raises(train_opsd.ResumeError, match="a5c1e99 formula"):
+        train_opsd.train(env.cfg)
+    env.cfg["train"]["lr"] = 1.0e-3
+    train_opsd.train(env.cfg)
+    assert [r["step"] for r in read_rows(env.run_dir / "metrics.jsonl")] == [1, 2, 3, 4]
+    assert checkpoint.read_state_meta(env.run_dir / "resume")["hash_version"] == train_opsd.HASH_VERSION
 
 
 def test_summarize_step_and_top_tokens():

@@ -69,16 +69,43 @@ ADAPTER_IDENTITY_ATOL = 1e-6  # step 0: adapter on (B = 0) vs adapter off, same 
 TIMING_KEYS = ("generate", "grade", "probe", "teacher", "student_fwd_bwd", "optimizer", "save", "eval", "push")
 # Never uploaded: the per-step adapter copy, half-written or superseded directories, local W&B files.
 HUB_EXCLUDE = (f"{ADAPTER_CURRENT}/**", "*.tmp/**", "**/*.tmp/**", "*.old/**", "**/*.old/**", "wandb/**")
-# Settings a resume may change because they do not change the trajectory: run length, evals, logging, Hub,
-# grading, and how the step is split into micro-batches (exact either way; a smaller micro-batch after an OOM).
+# Settings a resume may change: none of them can change the trajectory beyond floating-point reduction order.
 # Everything else, and PROMPT_VERSION, is in the config hash that a resume must match.
 OPERATIONAL_KEYS = (
+    "run_dir",                        # where the outputs go
+    "train.steps",                    # run length: the warmup-then-constant LR and the prompt order ignore it
+    "train.eval_steps",               # when evals run: an eval only reads the adapter and samples with its own seed
+    "train.eval_limit",               # eval set size: evals never feed training
+    "train.checkpoint_every",         # when adapters and resume states are saved: saving reads state, changes none
+    "train.fork_step",                # which step's state is kept for Phase B: saving only
+    "train.probe_every",              # probe_D / kl_to_base: no-grad forwards of stored rollouts, no RNG draws
+    "train.probe_rollouts",           # how many stored rollouts the probe scores: measurement only
+    "train.probe_flat_step",          # step of the LR-too-low warning: logging only
+    "train.probe_flat_drop",          # threshold of the LR-too-low warning: logging only
+    "train.sampler_gap_warn",         # threshold of the sampler-gap warning: logging only
+    "train.top_tokens",               # rows of top_tokens.jsonl: logging only
+    "train.top_tokens_context",       # context of top_tokens.jsonl: logging only
+    "train.micro_batch_tokens",       # the micro-batch split: gradients are normalized after accumulation
+    "train.gradient_checkpointing",   # recomputes the same forward during backward
+    "train.chunk_size",               # fp32 loss chunks are summed: only the summation order changes
+    "train.step0_eval",               # Phase 0's step-0 eval copied into evals.jsonl: reporting only
+    "hub",                            # Hub pushes: upload only
+    "grading.num_workers",            # worker count: each job's timeout starts when a worker picks it up
+    "eval",                           # eval sets and settings: evals never feed training
+    "engine.gpu_memory_utilization",  # vLLM's KV-cache budget: batch composition, so floating-point order only
+)
+HASH_VERSION = 2  # recorded in resume states; a state without it predates it (see resume_point)
+# a5c1e99's hash left out the whole grading section (grading.timeout_s changes rewards) and engine.extra_kwargs
+# (any vllm.LLM argument, e.g. dtype or quantization). Both are hashed now; a resume state from before (no
+# hash_version) continues only if its old hash matches and these settings equal its run's run_meta.json config.
+OPERATIONAL_KEYS_V1 = (
     "run_dir", "train.steps", "train.eval_steps", "train.eval_limit", "train.checkpoint_every", "train.fork_step",
     "train.probe_every", "train.probe_rollouts", "train.probe_flat_step", "train.probe_flat_drop",
     "train.sampler_gap_warn", "train.top_tokens", "train.top_tokens_context", "train.micro_batch_tokens",
     "train.gradient_checkpointing", "train.chunk_size", "train.step0_eval", "hub", "grading", "eval",
     "engine.gpu_memory_utilization", "engine.extra_kwargs",
 )
+HASHED_SINCE_V2 = ("grading.timeout_s", "engine.extra_kwargs")
 _INDEXED_RE = re.compile(r"(?:fork_)?step_?(\d+)(?:\.parquet)?(?:\.tmp|\.old)?")
 
 
@@ -165,10 +192,9 @@ def run_dir_for(cfg: Mapping) -> Path:
     return resolve_path(cfg.get("run_dir") or f"runs/phaseA/{tc['arm']}-s{tc['seed']}")
 
 
-def config_hash(cfg: Mapping) -> str:
-    """Hash of every setting that shapes the training trajectory (all but OPERATIONAL_KEYS) + PROMPT_VERSION."""
+def _hash_without(cfg: Mapping, operational: Sequence[str]) -> str:
     trimmed = copy.deepcopy(dict(cfg))
-    for dotted in OPERATIONAL_KEYS:
+    for dotted in operational:
         *parents, last = dotted.split(".")
         node = trimmed
         for part in parents:
@@ -177,6 +203,28 @@ def config_hash(cfg: Mapping) -> str:
             node.pop(last, None)
     payload = json.dumps({"config": trimmed, "prompt_version": prompts.PROMPT_VERSION}, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def config_hash(cfg: Mapping) -> str:
+    """Hash of every setting that shapes the training trajectory (all but OPERATIONAL_KEYS) + PROMPT_VERSION."""
+    return _hash_without(cfg, OPERATIONAL_KEYS)
+
+
+def config_hash_v1(cfg: Mapping) -> str:
+    """config_hash as a5c1e99 computed it (OPERATIONAL_KEYS_V1), for resume states without hash_version."""
+    return _hash_without(cfg, OPERATIONAL_KEYS_V1)
+
+
+_MISSING = object()
+
+
+def _dotted(cfg: object, dotted: str) -> object:
+    node = cfg
+    for part in dotted.split("."):
+        if not isinstance(node, Mapping) or part not in node:
+            return _MISSING
+        node = node[part]
+    return node
 
 
 def _rel(path: str | os.PathLike, base: str | os.PathLike | None = None) -> str:
@@ -594,18 +642,50 @@ def check_run_dir(run_dir: Path, arm: str, seed: int) -> None:
                           f"refusing to write train.arm={arm} train.seed={seed} into it. Use another run_dir.")
 
 
-def resume_point(run_dir: Path, *, arm: str, seed: int, chash: str, pool_fingerprint: str) -> dict | None:
-    """The resume state's meta, or None if there is none. Raises ResumeError if it cannot continue this run."""
+def _v1_state_diffs(run_dir: Path, cfg: Mapping, meta: Mapping) -> list[str]:
+    """Why a resume state without hash_version (a5c1e99 or earlier) cannot continue this run: its hash, with the
+    old formula, must match, and the settings that formula left out (HASHED_SINCE_V2) must equal the ones in the
+    run's run_meta.json, the config the run last started with."""
+    diffs = []
+    old = config_hash_v1(cfg)
+    if meta.get("config_hash") != old:
+        diffs.append(f"config_hash (a5c1e99 formula; the state has no hash_version): saved "
+                     f"{meta.get('config_hash')!r}, now {old!r}")
+    recorded = ((runmeta.read_run_meta(run_dir).get("stages") or {}).get(STAGE) or {}).get("config")
+    for dotted in HASHED_SINCE_V2:
+        then, now = _dotted(recorded, dotted), _dotted(cfg, dotted)
+        if then is _MISSING or then != now:
+            shown = f"not recorded in {runmeta.RUN_META}" if then is _MISSING else f"{then!r} in {runmeta.RUN_META}"
+            diffs.append(f"{dotted}: {shown}, now {'missing' if now is _MISSING else repr(now)}")
+    return diffs
+
+
+def resume_point(run_dir: Path, cfg: Mapping, *, arm: str, seed: int, chash: str,
+                 pool_fingerprint: str) -> dict | None:
+    """The resume state's meta, or None if there is none. Raises ResumeError if it cannot continue this run.
+
+    The state's config_hash must equal ``chash`` (its hash_version, HASH_VERSION). A state without hash_version was
+    written by a5c1e99 or earlier: see _v1_state_diffs."""
     meta = checkpoint.read_state_meta(run_dir / RESUME_DIR)
     if meta is None:
         return None
-    expected = {"arm": arm, "seed": seed, "config_hash": chash, "pool_fingerprint": pool_fingerprint}
+    expected = {"arm": arm, "seed": seed, "pool_fingerprint": pool_fingerprint}
     diffs = [f"{key}: saved {meta.get(key)!r}, now {value!r}" for key, value in expected.items()
              if meta.get(key) != value]
+    version = meta.get("hash_version")
+    if version is None:
+        diffs += _v1_state_diffs(run_dir, cfg, meta)
+    elif version != HASH_VERSION or meta.get("config_hash") != chash:
+        diffs.append(f"config_hash: saved {meta.get('config_hash')!r} (hash_version {version}), now {chash!r} "
+                     f"(hash_version {HASH_VERSION})")
     if diffs:
         raise ResumeError(f"refusing to resume from {run_dir / RESUME_DIR}: {'; '.join(diffs)}. A resume continues "
                           "the same run (arm, seed, pool and every setting outside train_opsd.OPERATIONAL_KEYS). "
                           "Use a new run_dir, or delete resume/ to start over.")
+    if version is None:
+        logger.warning("%s has no hash_version (written by a5c1e99 or earlier): accepted, since its config hash "
+                       "(old formula) matches and %s equal the run's run_meta.json; new states record hash_version "
+                       "%d", run_dir / RESUME_DIR, ", ".join(HASHED_SINCE_V2), HASH_VERSION)
     return meta
 
 
@@ -696,8 +776,8 @@ class Trainer:
     def save_state(self, path: Path, step: int) -> None:
         checkpoint.save_state(path, model=self.model, optimizer=self.optimizer, scheduler=self.scheduler, meta={
             "step": step, "arm": self.arm, "seed": self.seed, "config_hash": self.chash,
-            "pool_fingerprint": self.pool_stats["fingerprint"], "prompt_version": prompts.PROMPT_VERSION,
-            "saved_at": runmeta.now_iso(),
+            "hash_version": HASH_VERSION, "pool_fingerprint": self.pool_stats["fingerprint"],
+            "prompt_version": prompts.PROMPT_VERSION, "saved_at": runmeta.now_iso(),
         })
 
     def restore(self, path: Path) -> dict:
@@ -1030,7 +1110,7 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
         logger.warning("%d steps x %d prompts = %d > %d pool prompts: the order wraps into a new shuffle per epoch",
                        tc["steps"], tc["prompts_per_step"], needed, len(pool))
     chash = config_hash(cfg)
-    state = resume_point(run_dir, arm=arm, seed=seed, chash=chash, pool_fingerprint=pool_stats["fingerprint"])
+    state = resume_point(run_dir, cfg, arm=arm, seed=seed, chash=chash, pool_fingerprint=pool_stats["fingerprint"])
     start = int(state["step"]) if state else 0
     if state is None and (run_dir / METRICS).exists():
         logger.warning("%s has outputs but no resume state: starting again from step 0 and replacing them", run_dir)
@@ -1044,8 +1124,9 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
                            "; ".join(problems))
 
     meta = runmeta.collect(cfg, stage=STAGE, config_path=config_path, overrides=overrides, with_platform=False)
-    meta.update(status="running", phaseA={"run_dir": _rel(run_dir), "config_hash": chash, "pool": pool_stats,
-                                          "start_step": start, "hf_path": hub.path_in_repo if hf_repo else None})
+    meta.update(status="running", phaseA={"run_dir": _rel(run_dir), "config_hash": chash,
+                                          "hash_version": HASH_VERSION, "pool": pool_stats, "start_step": start,
+                                          "hf_path": hub.path_in_repo if hf_repo else None})
     runmeta.write_stage_meta(run_dir, meta)
     wandb_run = _start_wandb(wandb_project, cfg, run_dir, chash) if wandb_project else None
     wall = time.time()

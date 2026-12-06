@@ -170,8 +170,12 @@ done; done
 **Resume.** Rerun the same command. The run continues from `resume/`, which is written every 10 steps; steps
 after it are redone and their metrics rows and parquet files replaced. It refuses to resume if the arm, seed,
 pool or any setting that shapes the trajectory differs (a config hash). Settings that don't shape it may change,
-e.g. more `train.steps`, or a smaller `train.micro_batch_tokens` after an out-of-memory error
-(`train_opsd.OPERATIONAL_KEYS`). After losing the machine, run
+e.g. more `train.steps`, `grading.num_workers`, or a smaller `train.micro_batch_tokens` after an out-of-memory
+error (`train_opsd.OPERATIONAL_KEYS`, each with a comment saying why it cannot change numbers beyond
+floating-point order). `grading.timeout_s` (which changes rewards) and `engine.extra_kwargs` are in the hash
+since its `hash_version` 2; a resume state without `hash_version` (a5c1e99 or earlier) still resumes if its
+old-formula hash matches and those two settings equal the ones in the run's `run_meta.json`. After losing the
+machine, run
 `python scripts/hub_sync.py pull --repo <hf-user>/critic-handoff-runs --path phaseA/van-s0 --dest runs`, then
 the same command.
 
