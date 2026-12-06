@@ -100,7 +100,7 @@ LOCAL_ONLY = ("*.tmp/**", "**/*.tmp/**", "*.old/**", "**/*.old/**")  # never upl
 OPERATIONAL_KEYS = ("trunk_root", "out_root", "smoke_root", "window", "fork_step", "lrs", "micro_batch_tokens",
                     "min_micro_batch_tokens", "gradient_checkpointing", "checkpoint_every", "heldout_samples",
                     "heldout_file", "selection_tolerance", "gate_ev", "bottleneck_ev", "ladder", "position_bins",
-                    "relative_bins", "calibration_bins", "smoke")
+                    "relative_bins", "calibration_bins", "bootstrap_replicates", "bootstrap_seed", "smoke")
 _OOM = tuple(e for e in {getattr(torch, "OutOfMemoryError", None), getattr(torch.cuda, "OutOfMemoryError", None)}
              if e is not None)
 _MISSING = object()
@@ -160,7 +160,8 @@ def validate_config(cfg: Mapping) -> None:
         raise ConfigError(f"critic.betas must be two numbers in [0, 1), got {betas!r}")
     for key, low in (("warmup_steps", 0), ("minibatches_per_step", 1), ("val_prompts_per_step", 1),
                      ("micro_batch_tokens", 1), ("min_micro_batch_tokens", 1), ("checkpoint_every", 1),
-                     ("heldout_samples", 2), ("relative_bins", 1), ("calibration_bins", 1)):
+                     ("heldout_samples", 2), ("relative_bins", 1), ("calibration_bins", 1),
+                     ("bootstrap_replicates", 1), ("bootstrap_seed", 0)):
         integer(key, low)
     if cc["min_micro_batch_tokens"] > cc["micro_batch_tokens"]:
         raise ConfigError("critic.min_micro_batch_tokens must be <= critic.micro_batch_tokens")
@@ -1090,7 +1091,9 @@ class Replay:
         base = self.heldout["p_hat_base"]
         has_base = ~np.isnan(base)
         report = v0_report(self.heldout["p_hat_k"], v0, self.heldout["sources"], self.heldout["levels"])
+        macro = stats.rollout_mse_macro([it["reward"] for it in val], values)
         row = {"step": step, "val_token_mse": stats.mse(R, V), "val_token_ev": stats.explained_variance(R, V),
+               "val_rollout_mse_macro": macro["mse"], "val_n_rollouts_empty": macro["n_empty"],
                "val_ev_v0": ev_v0(val, values), "val_token_by_reward": token_errors_by_reward(R, V),
                "val_n_rollouts": len(val), "val_n_tokens": int(R.size),
                "heldout_ev_pK": stats.explained_variance(self.heldout["p_hat_k"], v0),
@@ -1253,8 +1256,10 @@ def token_errors_by_reward(R, V) -> dict:
                        "mae": stats.mae(R[R == r], V[R == r])} for r in (0, 1)}
 
 
-def final_evaluation(replay: Replay, vm: ValueModel) -> dict:
-    """critic_eval.json's numbers for one critic on the held-out rollouts (heldout_pK)."""
+def final_evaluation(replay: Replay, vm: ValueModel) -> tuple[dict, list[dict]]:
+    """critic_eval.json's numbers for one critic on the held-out rollouts (heldout_pK), and its per-prompt rows
+    (critic_eval_prompts.parquet: every report-only statistic can be recomputed from them). The bootstrap CIs, the
+    macro MSE and the rows are report-only: neither selection nor the decision reads them."""
     cc, h = replay.cc, replay.heldout
     v0 = predict_states(vm, h["prompt_ids"], replay.budget)
     p_k, base = h["p_hat_k"], h["p_hat_base"]
@@ -1268,19 +1273,36 @@ def final_evaluation(replay: Replay, vm: ValueModel) -> dict:
     T = np.concatenate([np.full(len(v), len(v)) for v in values])
     abs_idx, abs_labels = stats.position_bins(t, cc["position_bins"])
     rel_idx, rel_labels = stats.relative_bins(t, T, cc["relative_bins"])
-    return {
+    boot = (cc["bootstrap_replicates"], cc["bootstrap_seed"])
+    macro = stats.rollout_mse_macro([it["reward"] for it in h["items"]], values)
+    report = {
         "EV_heldout": ev, "noise_ceiling": ceiling,
         "ev_over_ceiling": ev / ceiling if ev is not None and ceiling else None,
+        "EV_heldout_bootstrap": stats.bootstrap_ci(stats.explained_variance_rows, (p_k, v0), *boot),
         "ev_vs_base_p_hat": stats.explained_variance(base[has_base], v0[has_base]),
-        "mse_vs_p_hat_k": stats.mse(p_k, v0), "v0_mean": float(v0.mean()), "p_hat_k_mean": float(p_k.mean()),
+        "mse_vs_p_hat_k": stats.mse(p_k, v0),
+        "mse_vs_p_hat_k_bootstrap": stats.bootstrap_ci(stats.mse_rows, (p_k, v0), *boot),
+        "v0_mean": float(v0.mean()), "p_hat_k_mean": float(p_k.mean()),
         "n_prompts": len(v0), "n_samples": h["n_samples"], "n_rollouts": len(h["items"]),
         "token_ev_vs_R": stats.explained_variance(R, V), "token_mse_vs_R": stats.mse(R, V), "n_tokens": int(R.size),
+        "heldout_rollout_mse_macro": macro["mse"], "heldout_n_rollouts_empty": macro["n_empty"],
         "ev_by_position": {"absolute": stats.ev_by_bin(abs_idx, abs_labels, R, V),
                            "relative": stats.ev_by_bin(rel_idx, rel_labels, R, V)},
         "calibration": stats.calibration(v0, p_k, cc["calibration_bins"]),
         **{f"heldout_v0_{k}_pK": v for k, v in v0_report(p_k, v0, h["sources"], h["levels"]).items()},
         "heldout_token_by_reward": token_errors_by_reward(R, V),
     }
+    rows = [{"prompt_id": pid, "source": src, "level": lv, "p_hat_k": float(pk),
+             "p_hat_base": None if np.isnan(pb) else float(pb), "v0": float(v)}
+            for pid, src, lv, pk, pb, v in zip(h["ids"], h["sources"], h["levels"], p_k, base, v0)]
+    return report, rows
+
+
+def prompt_rows_schema():
+    import pyarrow as pa
+
+    return pa.schema([("prompt_id", pa.string()), ("source", pa.string()), ("level", pa.int64()),
+                      ("p_hat_k", pa.float64()), ("p_hat_base", pa.float64()), ("v0", pa.float64())])
 
 
 def decide(ev: float | None, *, run: str, k: int, window: tuple[int, int], lr: float, cc: Mapping,
@@ -1436,7 +1458,8 @@ def run_pipeline(cfg: Mapping, plan: Plan, *, config_path: str, overrides: Seque
             vm = ValueModel.from_dir(scoring.load_model(cfg, chplatform.device()), ckpt,
                                      gradient_checkpointing=cc["gradient_checkpointing"])
         t0 = time.perf_counter()
-        evaluation = final_evaluation(replay, vm)
+        evaluation, prompt_rows = final_evaluation(replay, vm)
+        train_opsd._write_parquet(prompt_rows, prompt_rows_schema(), plan.window_dir / CRITIC_EVAL_PROMPTS)
         eval_seconds = time.perf_counter() - t0
         decision = decide(evaluation["EV_heldout"], run=plan.run, k=plan.k, window=plan.window, lr=selected, cc=cc,
                           hf_repo=hf_repo, smoke=plan.smoke)
@@ -1482,7 +1505,8 @@ def final_push_deletes(plan: Plan, selected: float, every: int) -> list[str]:
 
 
 def push_final(plan: Plan, hub: CriticHub, selected: float, every: int) -> None:
-    """The window's selection.json, critic_eval.json, run_meta.json and timing.json, plus final_push_deletes."""
+    """The window's selection.json, critic_eval.json + critic_eval_prompts.parquet, run_meta.json and timing.json,
+    plus final_push_deletes."""
     hub.upload(plan.window_dir, plan.out_dir.parent, f"critic {plan.run} {plan.window_dir.name} done",
                exclude=["lr_*/**"], delete=final_push_deletes(plan, selected, every))
 
@@ -1515,9 +1539,10 @@ def print_decision(report: Mapping) -> None:
         f"  EV_heldout (V(s_0) vs p_hat_K, {report['n_prompts']} prompts) = {_fmt(report['EV_heldout'])}   "
         f"noise ceiling {_fmt(report['noise_ceiling'])}   EV/ceiling {_fmt(report['ev_over_ceiling'])}   "
         f"EV vs base p_hat {_fmt(report['ev_vs_base_p_hat'])}",
-        f"  report only (no gate): bias {_fmt(report['heldout_v0_bias_pK'])}   MAE {_fmt(report['heldout_v0_mae_pK'])}"
-        f"   OLS p_hat_K = {_fmt(report['heldout_v0_ols_intercept_pK'])} + {_fmt(report['heldout_v0_ols_slope_pK'])}"
-        " x V(s_0)",
+        f"  report only (no gate): EV_heldout 95% bootstrap CI {_fmt(report['EV_heldout_bootstrap']['low'])}.."
+        f"{_fmt(report['EV_heldout_bootstrap']['high'])}   bias {_fmt(report['heldout_v0_bias_pK'])}   MAE "
+        f"{_fmt(report['heldout_v0_mae_pK'])}   OLS p_hat_K = {_fmt(report['heldout_v0_ols_intercept_pK'])} + "
+        f"{_fmt(report['heldout_v0_ols_slope_pK'])} x V(s_0)",
         f"  DECISION: {d['decision']}: {d['message']}",
         f"  next command: {d['next_command'] or '(none: see the decision)'}",
         "=" * 100, "",

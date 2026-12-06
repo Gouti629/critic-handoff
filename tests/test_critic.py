@@ -405,6 +405,43 @@ def test_both_credit_agreement_views_by_hand_per_source_and_for_constant_inputs(
     assert by_source["math"]["td_spearman_pooled"] != overall["td_spearman_pooled"]
 
 
+def test_bootstrap_cis_known_cases_and_degenerate_resamples():
+    p = np.arange(9) / 8
+    ev = stats.bootstrap_ci(stats.explained_variance_rows, (p, p + 0.5), 2000, 0)  # V = p + 0.5: EV 1 in every
+    mse = stats.bootstrap_ci(stats.mse_rows, (p, p + 0.5), 2000, 0)  # replicate, and MSE exactly 0.25
+    assert (ev["low"], ev["high"], mse["low"], mse["high"]) == (pytest.approx(1.0), pytest.approx(1.0), 0.25, 0.25)
+    assert (mse["replicates"], mse["seed"], mse["percentiles"], mse["n_degenerate"]) == (2000, 0, [2.5, 97.5], 0)
+
+    # a known CI: the MSE is a mean of squared errors, so its bootstrap CI ~ mean +- 1.96 sd / sqrt(n)
+    rng = np.random.default_rng(5)
+    t = rng.integers(0, 9, size=400) / 8
+    err = rng.normal(0, 0.2, size=400)
+    ci = stats.bootstrap_ci(stats.mse_rows, (t, t + err), 10000, 0)
+    half = 1.96 * (err**2).std() / math.sqrt(400)
+    assert ci["low"] == pytest.approx((err**2).mean() - half, abs=0.1 * half)
+    assert ci["high"] == pytest.approx((err**2).mean() + half, abs=0.1 * half)
+    assert stats.bootstrap_ci(stats.mse_rows, (t, t + err), 10000, 0) == ci  # the seed fixes it
+    assert stats.bootstrap_ci(stats.mse_rows, (t, t + err), 10000, 1)["low"] != ci["low"]
+
+    # degenerate resamples: with 2 prompts, a replicate that drew one prompt twice has a constant p_hat
+    p2, v2 = np.array([0.0, 1.0]), np.array([0.1, 0.8])
+    deg = stats.bootstrap_ci(stats.explained_variance_rows, (p2, v2), 1000, 3)
+    idx = np.random.default_rng(3).integers(0, 2, size=(1000, 2))  # the same draws
+    assert deg["n_degenerate"] == int((idx[:, 0] == idx[:, 1]).sum()) and 400 < deg["n_degenerate"] < 600
+    assert deg["low"] == deg["high"] == pytest.approx(stats.explained_variance(p2, v2))  # = 0.91: both prompts
+    flat = stats.bootstrap_ci(stats.explained_variance_rows, ([0.5] * 3, [0.4, 0.5, 0.6]), 100, 0)
+    assert (flat["low"], flat["high"], flat["n_degenerate"]) == (None, None, 100)  # every replicate dropped
+
+
+def test_rollout_macro_mse_weighs_every_rollout_the_same():
+    rewards = [1, 0, 1]
+    values = [np.zeros(1), np.zeros(9), np.zeros(0)]  # a short rollout far off, a long one exact, an empty one
+    assert stats.rollout_mse_macro(rewards, values) == {"mse": 0.5, "n_rollouts": 2, "n_empty": 1}
+    R = np.concatenate([np.full(len(v), float(r)) for r, v in zip(rewards, values)])
+    assert stats.mse(R, np.concatenate(values)) == pytest.approx(0.1)  # token-weighted: the long rollout dominates
+    assert stats.rollout_mse_macro([1], [np.zeros(0)]) == {"mse": None, "n_rollouts": 0, "n_empty": 1}
+
+
 def test_report_only_v0_metrics_on_synthetic_data():
     p = np.array([0.1, 0.4, 0.6, 0.9, 0.3, 0.7])
     sources = ["gsm8k", "math", "math", "gsm8k", "math", "math"]
@@ -938,7 +975,21 @@ def test_pipeline_resumes_from_the_hub_after_a_disconnect_and_matches_an_uninter
     assert set(report["heldout_v0_by_source_pK"]) == {"gsm8k"} and report["heldout_v0_by_level_pK"] == {}
     assert set(report["heldout_token_by_reward"]) == {"R=0", "R=1"}
     last_eval = read_rows(win / "lr_0.01" / "evals.jsonl")[-1]
-    assert {"val_token_by_reward", "heldout_v0_bias_pK", "heldout_v0_by_source_pK"} <= set(last_eval)
+    assert {"val_token_by_reward", "heldout_v0_bias_pK", "heldout_v0_by_source_pK", "val_rollout_mse_macro",
+            "val_n_rollouts_empty"} <= set(last_eval)
+    # report-only diagnostics: bootstrap CIs, macro MSE, and per-prompt rows that reproduce the numbers offline
+    for key in ("EV_heldout_bootstrap", "mse_vs_p_hat_k_bootstrap"):
+        assert (report[key]["replicates"], report[key]["seed"], report[key]["percentiles"]) == (10000, 0, [2.5, 97.5])
+    mse_ci = report["mse_vs_p_hat_k_bootstrap"]
+    assert mse_ci["low"] <= report["mse_vs_p_hat_k"] <= mse_ci["high"] and mse_ci["n_degenerate"] == 0
+    assert report["heldout_rollout_mse_macro"] > 0 and report["heldout_n_rollouts_empty"] == 0
+    rows = pq.read_table(win / "critic_eval_prompts.parquet").to_pylist()
+    assert [r["prompt_id"] for r in rows] == HELDOUT_IDS
+    assert set(rows[0]) == {"prompt_id", "source", "level", "p_hat_k", "p_hat_base", "v0"}
+    p_k, v0 = np.array([r["p_hat_k"] for r in rows]), np.array([r["v0"] for r in rows])
+    assert stats.explained_variance(p_k, v0) == pytest.approx(report["EV_heldout"])
+    assert stats.mse(p_k, v0) == pytest.approx(report["mse_vs_p_hat_k"])
+    assert [r["p_hat_base"] for r in rows] == [0.125 * (i + 1) for i in range(6)]
     assert [b["bin"] for b in report["ev_by_position"]["absolute"]][0] == "[0]"
     assert len(report["ev_by_position"]["relative"]) == 10 and report["calibration"]["mean_abs_gap"] is not None
     decision = report["decision"]
@@ -955,6 +1006,7 @@ def test_pipeline_resumes_from_the_hub_after_a_disconnect_and_matches_an_uninter
     # the Hub: every LR's final checkpoint, the selected LR's whole history, no other optimizer state
     rw = remote / "w0-3"
     assert (rw / "selection.json").is_file() and (rw / "critic_eval.json").is_file()
+    assert (rw / "critic_eval_prompts.parquet").is_file()
     assert sorted(x.name for x in (rw / selected / "checkpoints").iterdir()) == ["step_0002", "step_0004"]
     assert (rw / selected / "resume" / "state.json").is_file()
     assert sorted(x.name for x in (rw / other / "checkpoints").iterdir()) == ["step_0004"]

@@ -274,8 +274,9 @@ agreement H5 with r_t = teacher - student log-prob of the sampled token: Spearma
 error delta_t (V(s_{t+1}) - V(s_t), and R - V(s_{T-1}) last) (`td_*`), and Spearman(r_t, A_t) with
 A_t = R - V(s_t), the sum of the remaining deltas (`adv_*`). Each is pooled over tokens and averaged per
 sequence, over all rollouts and per source (gsm8k / math). **Every 10 rollout steps**: a checkpoint,
-validation token MSE and EV (and MSE/MAE split by R = 0 / 1), held-out EV of V(s_0) against p_hat_50 and
-against the Phase 0 base p_hat, the report-only held-out numbers below, a resume state, a Hub push.
+validation token MSE and EV (and, report-only, MSE/MAE split by R = 0 / 1 and the macro MSE: each rollout's
+MSE, averaged over rollouts, empty ones counted apart), held-out EV of V(s_0) against p_hat_50 and against the
+Phase 0 base p_hat, the report-only held-out numbers below, a resume state, a Hub push.
 
 **Selection (pre-registered):** the lowest final validation token MSE; if several LRs are within 1% of it, the
 smallest of them. Never the held-out prompts. **Final evaluation** of the selected critic on the 1,600 held-out
@@ -285,7 +286,12 @@ against the base p_hat, EV of V(s_t) against R by absolute position ([0], [1,16)
 [256,1024), [1024,2048]) and by relative-position decile, calibration (10 equal-count bins of V(s_0)), and every
 LR's final numbers. Report-only, with no gate or threshold (`heldout_v0_*_pK`, `heldout_token_by_reward`): the
 bias mean V(s_0) - mean p_hat_50, the MAE, the OLS line p_hat_50 = intercept + slope x V(s_0), EV/MSE of V(s_0)
-per source and per MATH level, and token MSE/MAE split by R = 0 / 1.
+per source and per MATH level, token MSE/MAE split by R = 0 / 1, the macro rollout MSE next to the token MSE,
+and prompt-level bootstrap CIs (2.5/97.5 percentiles; the 200 prompts resampled with replacement, 10,000
+replicates, `critic.bootstrap_seed`; replicates with a constant p_hat_50 are dropped and counted) for EV_heldout
+(`EV_heldout_bootstrap`) and the MSE against p_hat_50. `critic_eval_prompts.parquet` holds the per-prompt
+arrays (prompt id, source, level, p_hat_50, base p_hat, V(s_0)), so all of these can be recomputed offline.
+None of it feeds selection or the decision.
 
 **Decision (pre-registered, printed with the exact next command, never run automatically):**
 - EV_heldout >= 0.20: PASS, fork at K = 50 with this critic.
@@ -331,6 +337,7 @@ In `runs/critic/<run>/`, pushed to `critic/<run>/` in the Hub repo:
 | `w0-49/lr_<lr>/checkpoints/step_00NN/` | Adapter "v" (PEFT format) + value head after rollout steps < NN. The Hub keeps all of the selected LR's, and the final one of the others |
 | `w0-49/lr_<lr>/resume/` | The latest full state (adapter, head, optimizer, scheduler, RNG, next step). Only the selected LR's stays on the Hub |
 | `w0-49/selection.json`, `critic_eval.json` | The LR choice and its rule; the final evaluation and the decision |
+| `w0-49/critic_eval_prompts.parquet` | The selected critic per held-out prompt: prompt id, source, level, p_hat_50, base p_hat, V(s_0) |
 | `run_meta.json`, `timing.json` | Provenance (git commit and diff, config hash, packages, grader id) and timings with projections |
 
 ## Data

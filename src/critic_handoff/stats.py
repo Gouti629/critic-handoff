@@ -1,7 +1,8 @@
 """Pure statistics for the critic (numpy, float64, no torch). A statistic that is undefined returns None.
 
 explained_variance   EV = 1 - Var(target - pred) / Var(target): 1 for perfect predictions, 0 for any constant
-mse / mae            mean squared / absolute error
+mse / mae            mean squared / absolute error; rollout_mse_macro: the mean over rollouts of each one's MSE
+bootstrap_ci         percentile bootstrap over resampled rows (with *_rows statistics: one value per replicate)
 ols                  slope and intercept of the least-squares line y = intercept + slope * x
 binomial_noise_ceiling  the EV a perfect predictor of p reaches against p_hat estimated from n samples
 spearman             rank correlation, ties averaged
@@ -51,6 +52,51 @@ def mse(target, pred) -> float | None:
 def mae(target, pred) -> float | None:
     t, p = _pair(target, pred)
     return float(np.mean(np.abs(t - p))) if t.size else None
+
+
+def rollout_mse_macro(rewards: Sequence[float], values: Sequence) -> dict:
+    """Each rollout's MSE of V(s_t) against its reward R, then the mean over rollouts: every rollout weighs the same,
+    where the token-pooled MSE weighs long ones more. Empty rollouts are left out and counted."""
+    per = [float(np.mean((float(r) - _arr(v)) ** 2)) for r, v in zip(rewards, values) if v is not None and len(v)]
+    return {"mse": float(np.mean(per)) if per else None, "n_rollouts": len(per),
+            "n_empty": sum(1 for v in values if v is None or not len(v))}
+
+
+def explained_variance_rows(target: np.ndarray, pred: np.ndarray) -> np.ndarray:
+    """explained_variance of each row (bootstrap replicates); NaN where the row's target is constant."""
+    flat = np.ptp(target, axis=1) == 0  # tested exactly, as in ols
+    var = np.where(flat, 1.0, target.var(axis=1))
+    return np.where(flat, np.nan, 1.0 - (target - pred).var(axis=1) / var)
+
+
+def mse_rows(target: np.ndarray, pred: np.ndarray) -> np.ndarray:
+    return ((target - pred) ** 2).mean(axis=1)
+
+
+def mean_rows(x: np.ndarray) -> np.ndarray:
+    return x.mean(axis=1)
+
+
+def bootstrap_ci(statistic, arrays: Sequence, replicates: int, seed: int,
+                 percentiles: tuple[float, float] = (2.5, 97.5), chunk: int = 1000) -> dict:
+    """Percentile bootstrap: resample the rows (prompts, problems) of ``arrays`` together, with replacement,
+    ``replicates`` times from numpy's default_rng(seed). ``statistic`` takes the resampled arrays, each shaped
+    (replicates in this chunk, n), and returns one value per replicate; NaN marks a degenerate replicate (e.g. a
+    constant target), which is dropped and counted. Returns low/high (None if every replicate is degenerate)."""
+    data = [_arr(a) for a in arrays]
+    n = data[0].size
+    if n == 0 or any(a.size != n for a in data):
+        raise ValueError(f"bootstrap needs equal, non-empty arrays, got sizes {[a.size for a in data]}")
+    rng = np.random.default_rng(seed)
+    values = []
+    for start in range(0, replicates, chunk):
+        idx = rng.integers(0, n, size=(min(chunk, replicates - start), n))
+        values.append(np.asarray(statistic(*[a[idx] for a in data]), dtype=np.float64))
+    v = np.concatenate(values)
+    kept = v[np.isfinite(v)]
+    low, high = [float(x) for x in np.percentile(kept, percentiles)] if kept.size else [None, None]
+    return {"low": low, "high": high, "percentiles": list(percentiles), "replicates": replicates, "seed": seed,
+            "n_degenerate": int(v.size - kept.size)}
 
 
 def ols(x, y) -> tuple[float | None, float | None]:
