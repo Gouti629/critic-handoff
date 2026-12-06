@@ -1,0 +1,47 @@
+# The sideways critic (README, "Critic"): a value model for a Phase A trunk, trained offline on its rollouts.
+#   python scripts/train_critic.py --run van-s0 --hf_repo USER/REPO        [--window 25-49] [--k 80] [--lrs 3e-5]
+# Inherits phaseA.yaml for the base model (same revision) and the LoRA settings: adapter "v" uses exactly the
+# policy's (r 64, alpha 128, dropout 0, the 7 projections, fp32 weights). Phase A's train/hub sections are unused.
+# Floats need a dot (1.0e-5): YAML 1.1 reads 1e-5 as a string, and the config check rejects it.
+base: phaseA.yaml
+
+engine:
+  gpu_memory_utilization: 0.85  # held-out targets only: vLLM runs alone, in its own child process
+
+critic:
+  trunk_root: runs/phaseA       # <trunk_root>/<run>/rollouts/step_XXXX.parquet and adapters/step_XXXX/
+  out_root: runs/critic         # <out_root>/<run>/heldout_pK.parquet, w<lo>-<hi>/lr_<lr>/...
+  smoke_root: runs/critic_smoke
+  window: [0, 49]               # rollout steps (policy updates before sampling) to train on; --window lo-hi
+  fork_step: 50                 # K: adapters/step_00K0 samples the held-out targets; the window ends before it
+  lrs: [1.0e-5, 3.0e-5, 1.0e-4] # adapter LR grid; the seed-1 trunk reuses seed 0's choice (--lrs)
+  head_lr_mult: 10              # the value head's LR = 10 x the adapter's
+  betas: [0.9, 0.999]           # AdamW
+  eps: 1.0e-8
+  weight_decay: 0.0
+  warmup_steps: 10              # optimizer steps of linear warmup, then constant
+  grad_clip: 1.0                # global norm over adapter + head; the pre-clip norm is logged
+  head_init_bias: 0.483         # mean p_hat of data/filtered_pool.jsonl: V starts there everywhere (weight 0)
+  minibatches_per_step: 4       # per rollout step: 4 optimizer steps of ~29 sequences, 1 epoch
+  val_prompts_per_step: 3       # of the step's 32 prompts, held out with all 4 rollouts: LR selection only
+  micro_batch_tokens: 16384     # padded tokens per micro-batch (no logits here); halved on CUDA OOM, logged
+  min_micro_batch_tokens: 1024  # give up below this
+  gradient_checkpointing: true  # non-reentrant
+  checkpoint_every: 10          # rollout steps: checkpoint, validation + held-out evals, resume state, Hub push
+  heldout_samples: 8            # per critic_heldout prompt, from the fork adapter: p_hat_K
+  heldout_file: data/heldout.json  # critic_heldout: 200 {id, source, level, p_hat} (p_hat: Phase 0 base policy)
+  selection_tolerance: 0.01     # LRs within 1% of the lowest final validation token MSE: the smallest wins
+  gate_ev: 0.20                 # EV_heldout >= gate_ev: PASS, fork at K with this critic
+  bottleneck_ev: 0.10           # last rung below this: Phase B runs anyway, the critic is reported as the bottleneck
+  ladder:                       # pre-registered: below the gate, the next rung (a fresh critic, same LR)
+    - {fork_step: 50, window: [0, 49]}
+    - {fork_step: 50, window: [25, 49]}
+    - {fork_step: 80, window: [0, 79]}
+  position_bins: [0, 1, 16, 64, 256, 1024, 2048]  # EV by absolute position: [0], [1,16), ..., [1024,2048]
+  relative_bins: 10             # EV by relative position t/T: deciles
+  calibration_bins: 10          # equal-count bins of V(s_0): mean V vs mean p_hat_K
+  smoke:                        # --smoke: an end-to-end A100 check in ~10 min (runs/critic_smoke, no push)
+    steps: 2                    # rollout steps from the window's start
+    lr: 3.0e-5                  # one LR (or the first of --lrs)
+    heldout_prompts: 20
+    heldout_samples: 2

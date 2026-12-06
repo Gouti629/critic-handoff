@@ -78,6 +78,23 @@ def completion_targets(completion_ids_batch: Sequence[Sequence[int]], device=Non
     return out.to(device) if device is not None else out
 
 
+def prepare_inputs(
+    model, prompt_ids_batch: Sequence[Sequence[int]], completion_ids_batch: Sequence[Sequence[int]]
+) -> tuple[dict[str, torch.Tensor | bool], torch.Tensor, int, int]:
+    """(forward kwargs, completion mask (B, T) bool, P, T) on the model's device: build_batch plus
+    position_ids = (mask.cumsum(-1) - 1).clamp(min=0), so every row sees the positions it would see alone.
+
+    Every teacher-forced pass uses these inputs: completion_logits through the LM head, and critic.ValueModel
+    through the backbone alone. Column P-1 is the last prompt token of every row.
+    """
+    batch = build_batch(prompt_ids_batch, completion_ids_batch, _pad_token_id(model))
+    device = next(model.parameters()).device
+    attention_mask = batch["attention_mask"].to(device)
+    kwargs = {"input_ids": batch["input_ids"].to(device), "attention_mask": attention_mask,
+              "position_ids": (attention_mask.cumsum(-1) - 1).clamp(min=0), "use_cache": False}
+    return kwargs, batch["completion_mask"].to(device), batch["P"], batch["T"]
+
+
 def completion_logits(
     model, prompt_ids_batch: Sequence[Sequence[int]], completion_ids_batch: Sequence[Sequence[int]]
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -87,18 +104,10 @@ def completion_logits(
     padding and position_ids = (mask.cumsum(-1) - 1).clamp(min=0), so every row sees the positions it would
     see alone. Returns logits[:, P-1 : P-1+T]: row t predicts completion token t.
     """
-    batch = build_batch(prompt_ids_batch, completion_ids_batch, _pad_token_id(model))
-    device = next(model.parameters()).device
-    input_ids = batch["input_ids"].to(device)
-    attention_mask = batch["attention_mask"].to(device)
-    completion_mask = batch["completion_mask"].to(device)
-    P, T = batch["P"], batch["T"]
+    kwargs, completion_mask, P, T = prepare_inputs(model, prompt_ids_batch, completion_ids_batch)
     if T == 0:
         vocab = model.get_output_embeddings().weight.shape[0]
-        return torch.zeros((len(prompt_ids_batch), 0, vocab), device=device), completion_mask
-    position_ids = (attention_mask.cumsum(-1) - 1).clamp(min=0)
-    kwargs = {"input_ids": input_ids, "attention_mask": attention_mask, "position_ids": position_ids,
-              "use_cache": False}
+        return torch.zeros((len(prompt_ids_batch), 0, vocab), device=completion_mask.device), completion_mask
     if _supports_logits_to_keep(model):
         # Last T+1 positions = columns P-1 .. P+T-1; dropping the final one leaves P-1 .. P+T-2.
         logits = model(**kwargs, logits_to_keep=T + 1).logits[:, :T]

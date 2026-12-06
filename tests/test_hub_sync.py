@@ -81,3 +81,29 @@ def test_pull_fails_loudly_when_the_repo_cannot_be_read(tmp_path, monkeypatch):
     assert downloads == []
     assert hub_sync.pull("me/runs", "phase0", tmp_path, api=FakeApi()) == tmp_path / "phase0"
     assert downloads[0]["repo_id"] == "me/runs" and downloads[0]["allow_patterns"] == ["phase0/**"]
+
+
+def test_pull_can_take_only_some_files_and_push_can_delete_remote_ones(tmp_path, monkeypatch):
+    """The critic pulls a window's rollout files (not the whole run) and prunes non-selected LRs on the Hub."""
+    import huggingface_hub
+
+    downloads = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **kwargs: downloads.append(kwargs))
+    hub_sync.pull("me/runs", "phaseA/van-s0", tmp_path, api=FakeApi(),
+                  include=["rollouts/step_0000.parquet", "adapters/step_0050/**"])
+    assert downloads[-1]["allow_patterns"] == ["phaseA/van-s0/rollouts/step_0000.parquet",
+                                               "phaseA/van-s0/adapters/step_0050/**"]
+    hub_sync.pull("me/runs", "phase0", tmp_path, api=FakeApi())
+    assert downloads[-1]["allow_patterns"] == ["phase0/**"]  # unchanged without include
+    api = FakeApi()
+    hub_sync.push("me/runs", tmp_path, path_in_repo="critic/van-s0/w0-49", api=api, delete=["lr_1e-05/resume/**"])
+    assert api.calls[-1][1]["delete_patterns"] == ["lr_1e-05/resume/**"]
+    hub_sync.push("me/runs", tmp_path, api=api)
+    assert "delete_patterns" not in api.calls[-1][1]
+    seen = {}
+    monkeypatch.setattr(hub_sync, "pull", lambda *args, **kwargs: seen.update(pull=kwargs) or tmp_path)
+    monkeypatch.setattr(hub_sync, "push", lambda *args, **kwargs: seen.update(push=kwargs) or "x")
+    assert hub_sync.main(["pull", "--repo", "me/runs", "--path", "phaseA/van-s0", "--include", "a", "--include",
+                          "b/**"]) == 0
+    assert hub_sync.main(["push", "--repo", "me/runs", "--path", str(tmp_path), "--delete", "x/**"]) == 0
+    assert seen["pull"]["include"] == ["a", "b/**"] and seen["push"]["delete"] == ["x/**"]
