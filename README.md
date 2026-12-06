@@ -177,7 +177,8 @@ the same command.
 
 **Clean tree.** `train_opsd.py` and `train_critic.py` refuse to start from uncommitted code (`git status
 --porcelain` not empty), so every result maps to a commit. `--allow_dirty` overrides it, and run_meta.json then
-records the porcelain status and `git diff HEAD --stat`.
+records the porcelain status and `git diff HEAD --stat`. `*.log` is git-ignored, so a log that
+`... | tee van-s0.log` creates in the repo root before the script starts does not count.
 
 **The step-0 eval row.** `evals.jsonl` copies its step-0 row from `train.step0_eval` (default
 `data/phase0/summary_eval_step0.json`), but only if that eval used this run's model and revision, sampling (cap
