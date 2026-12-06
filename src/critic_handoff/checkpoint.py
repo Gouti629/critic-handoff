@@ -7,6 +7,9 @@
                         state.json (step, arm, seed, config hash, ...). state.json is written last: a directory
                         without it is incomplete and is never loaded.
 
+save_state/load_state take a PEFT model (its trainable adapter goes to adapter/) or any object with
+save_checkpoint_weights(dir) / load_checkpoint_weights(dir), such as critic.ValueModel (adapter "v" + value head).
+
 Directories are written as <name>.tmp and renamed into place. A previous version is first renamed to <name>.old
 and deleted after the swap, so a crash leaves either the old or the new version; read_state_meta() puts the old
 one back if the crash hit between the two renames.
@@ -17,8 +20,9 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import shutil
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import numpy as np
@@ -62,6 +66,16 @@ def recover(final: str | os.PathLike) -> None:
             shutil.rmtree(leftover)
 
 
+def write_dir_atomic(path: str | os.PathLike, write: Callable[[Path], None]) -> Path:
+    """Run ``write(tmp_dir)`` on a fresh <path>.tmp, then swap it into place (see the module docstring)."""
+    path = Path(path)
+    tmp = _fresh_tmp(path)
+    tmp.mkdir(parents=True)
+    write(tmp)
+    _replace_dir(tmp, path)
+    return path
+
+
 def save_adapter(model, path: str | os.PathLike, atomic: bool = True) -> Path:
     """PEFT save_pretrained (safetensors) of the trainable adapter into ``path``."""
     path = Path(path)
@@ -73,16 +87,23 @@ def save_adapter(model, path: str | os.PathLike, atomic: bool = True) -> Path:
     return path
 
 
-def load_adapter_weights(model, adapter_dir: str | os.PathLike) -> None:
-    """Load a saved adapter's weights into a PEFT model that already has the same LoRA layout."""
+def adapter_parameter_names(model, adapter_name: str = "default") -> list[str]:
+    """Names of one adapter's LoRA parameters (PEFT names them ...lora_A.<adapter>.weight)."""
+    pattern = re.compile(rf"\.lora_[A-Za-z_]+\.{re.escape(adapter_name)}(\.|$)")
+    return [n for n, _ in model.named_parameters() if pattern.search(n)]
+
+
+def load_adapter_weights(model, adapter_dir: str | os.PathLike, adapter_name: str = "default") -> None:
+    """Load a saved adapter's weights into adapter ``adapter_name`` of a PEFT model with the same LoRA layout."""
     from peft import set_peft_model_state_dict
     from safetensors.torch import load_file
 
     state = load_file(str(Path(adapter_dir) / ADAPTER_WEIGHTS))
-    lora_params = [n for n, _ in model.named_parameters() if "lora_" in n]
+    lora_params = adapter_parameter_names(model, adapter_name)
     if len(state) != len(lora_params):
-        raise RuntimeError(f"{adapter_dir}: {len(state)} saved tensors for {len(lora_params)} LoRA parameters")
-    result = set_peft_model_state_dict(model, state)
+        raise RuntimeError(f"{adapter_dir}: {len(state)} saved tensors for {len(lora_params)} LoRA parameters of "
+                           f"adapter {adapter_name!r}")
+    result = set_peft_model_state_dict(model, state, adapter_name=adapter_name)
     unexpected = list(getattr(result, "unexpected_keys", None) or [])
     if unexpected:
         raise RuntimeError(f"{adapter_dir}: tensors that match no LoRA parameter: {unexpected[:5]}")
@@ -108,7 +129,10 @@ def save_state(path: str | os.PathLike, *, model, optimizer, scheduler, meta: Ma
     path = Path(path)
     tmp = _fresh_tmp(path)
     tmp.mkdir(parents=True)
-    save_adapter(model, tmp / ADAPTER_SUBDIR, atomic=False)
+    if hasattr(model, "save_checkpoint_weights"):
+        model.save_checkpoint_weights(tmp / ADAPTER_SUBDIR)
+    else:
+        save_adapter(model, tmp / ADAPTER_SUBDIR, atomic=False)
     torch.save(optimizer.state_dict(), tmp / "optimizer.pt")
     torch.save(scheduler.state_dict(), tmp / "scheduler.pt")
     torch.save(rng_state(), tmp / "rng.pt")
@@ -133,7 +157,10 @@ def load_state(path: str | os.PathLike, *, model, optimizer, scheduler) -> dict:
     meta = read_state_meta(path)
     if meta is None:
         raise FileNotFoundError(f"no complete training state in {path}")
-    load_adapter_weights(model, path / ADAPTER_SUBDIR)
+    if hasattr(model, "load_checkpoint_weights"):
+        model.load_checkpoint_weights(path / ADAPTER_SUBDIR)
+    else:
+        load_adapter_weights(model, path / ADAPTER_SUBDIR)
     # Our own files: weights_only=False is needed for the python/numpy RNG states.
     optimizer.load_state_dict(torch.load(path / "optimizer.pt", map_location="cpu", weights_only=False))
     scheduler.load_state_dict(torch.load(path / "scheduler.pt", map_location="cpu", weights_only=False))

@@ -2,11 +2,14 @@
 """Push run directories to, or pull them from, a private Hugging Face dataset repo.
 
   python scripts/hub_sync.py push  --repo USER/critic-handoff-runs [--path runs/phase0] [--message MSG]
-                                   [--path_in_repo DIR] [--exclude PATTERN ...]
+                                   [--path_in_repo DIR] [--exclude PATTERN ...] [--delete PATTERN ...]
   python scripts/hub_sync.py pull  --repo USER/critic-handoff-runs [--path phase0] [--dest runs]
+                                   [--include PATTERN ...]
   python scripts/hub_sync.py check --repo USER/critic-handoff-runs
 
 A local run dir runs/<name> is stored at <name>/ in the repo, so `pull --path <name>` restores runs/<name>.
+Patterns are globs relative to the run dir: --exclude skips local files, --delete removes remote files in the
+same commit, --include pulls only the matching files.
 The repo is created private if missing (create_repo(exist_ok=True)); if it already exists and is public,
 uploads are refused. Auth: the HF_TOKEN environment variable or `huggingface-cli login`. `pull` first checks
 that the repo is reachable, so a missing login fails instead of "pulling" nothing.
@@ -44,10 +47,11 @@ def ensure_private_repo(repo_id: str, api=None) -> None:
 
 
 def push(repo_id: str, path: str | Path = "runs/phase0", path_in_repo: str | None = None,
-         message: str | None = None, api=None, exclude: Sequence[str] = ()) -> str:
+         message: str | None = None, api=None, exclude: Sequence[str] = (), delete: Sequence[str] = ()) -> str:
     """Upload a local run dir to <path_in_repo> (default: the dir's name) in the dataset repo.
 
     ``exclude``: extra glob patterns (relative to the run dir, e.g. "resume/**") that are not uploaded.
+    ``delete``: glob patterns (relative to <path_in_repo>) of remote files deleted in the same commit.
     """
     api = _api(api)
     local = Path(path)
@@ -55,6 +59,7 @@ def push(repo_id: str, path: str | Path = "runs/phase0", path_in_repo: str | Non
         raise HubError(f"{local} is not a directory")
     ensure_private_repo(repo_id, api)
     target = path_in_repo or local.resolve().name
+    kwargs = {"delete_patterns": list(delete)} if delete else {}
     api.upload_folder(
         repo_id=repo_id,
         repo_type="dataset",
@@ -62,12 +67,17 @@ def push(repo_id: str, path: str | Path = "runs/phase0", path_in_repo: str | Non
         path_in_repo=target,
         commit_message=message or f"sync {target}",
         ignore_patterns=[*IGNORE_PATTERNS, *exclude],
+        **kwargs,
     )
     return target
 
 
-def pull(repo_id: str, path: str | None = "phase0", dest: str | Path = "runs", api=None) -> Path:
-    """Download <path>/ from the dataset repo into <dest>/<path> (everything if path is empty)."""
+def pull(repo_id: str, path: str | None = "phase0", dest: str | Path = "runs", api=None,
+         include: Sequence[str] = ()) -> Path:
+    """Download <path>/ from the dataset repo into <dest>/<path> (everything if path is empty).
+
+    ``include``: glob patterns relative to <path> (e.g. "rollouts/step_0000.parquet"); only those are pulled.
+    """
     # Without this check a missing login is silent: snapshot_download falls back to whatever is already in
     # the local folder and returns as if it had pulled.
     try:
@@ -77,7 +87,11 @@ def pull(repo_id: str, path: str | None = "phase0", dest: str | Path = "runs", a
                        "`huggingface-cli login` or set HF_TOKEN, and check the repo name.") from exc
     from huggingface_hub import snapshot_download
 
-    allow = [f"{path.strip('/')}/**"] if path else None
+    base = path.strip("/") if path else ""
+    if include:
+        allow = [f"{base}/{p.lstrip('/')}" if base else p.lstrip("/") for p in include]
+    else:
+        allow = [f"{base}/**"] if base else None
     snapshot_download(repo_id=repo_id, repo_type="dataset", local_dir=str(dest), allow_patterns=allow)
     return Path(dest) / (path or "")
 
@@ -100,20 +114,25 @@ def main(argv: list[str] | None = None) -> int:
     p_push.add_argument("--message", default=None)
     p_push.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
                         help="glob relative to the run dir that is not uploaded (repeatable), e.g. 'resume/**'")
+    p_push.add_argument("--delete", action="append", default=[], metavar="PATTERN",
+                        help="glob relative to --path_in_repo of remote files to delete in the same commit")
     p_pull = sub.add_parser("pull", help="download a run dir")
     p_pull.add_argument("--repo", required=True)
     p_pull.add_argument("--path", default="phase0", help="folder in the repo (default phase0; '' = all)")
     p_pull.add_argument("--dest", default="runs", help="local parent dir (default runs)")
+    p_pull.add_argument("--include", action="append", default=[], metavar="PATTERN",
+                        help="glob relative to --path: pull only matching files (repeatable)")
     p_check = sub.add_parser("check", help="verify auth and that the repo is private")
     p_check.add_argument("--repo", required=True)
     args = parser.parse_args(argv)
 
     try:
         if args.action == "push":
-            target = push(args.repo, args.path, args.path_in_repo, args.message, exclude=args.exclude)
+            target = push(args.repo, args.path, args.path_in_repo, args.message, exclude=args.exclude,
+                          delete=args.delete)
             print(f"pushed {args.path} -> {args.repo}:{target}")
         elif args.action == "pull":
-            local = pull(args.repo, args.path, args.dest)
+            local = pull(args.repo, args.path, args.dest, include=args.include)
             print(f"pulled {args.repo}:{args.path or '/'} -> {local}")
         else:
             user = check(args.repo)

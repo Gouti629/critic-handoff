@@ -5,9 +5,6 @@ from __future__ import annotations
 import copy
 import json
 import random
-import re
-import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,82 +14,17 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("peft")
 pq = pytest.importorskip("pyarrow.parquet")
 
-from conftest import StubChatTokenizer, make_tiny_qwen3  # noqa: E402
+from conftest import (  # noqa: E402
+    EOS,
+    FakeEngine,
+    FakeGradingPool,
+    StubChatTokenizer,
+    install_fake_vllm,
+    make_tiny_qwen3,
+)
 from critic_handoff import checkpoint, data, evaluation, grading, rollout, runmeta, scoring, train_opsd  # noqa: E402
 from critic_handoff.config import ConfigError, derive_seed, resolve_path, revisions  # noqa: E402
 from critic_handoff.train_opsd import read_rows  # noqa: E402
-
-EOS = 3
-
-
-# ------------------------------------------------------------------------------------------------ fakes
-
-
-class FakeSamplingParams:
-    def __init__(self, **kwargs):
-        self.__dict__.update(kwargs)
-
-
-class FakeLoRARequest:
-    def __init__(self, name, lora_int_id, path):
-        self.name, self.lora_int_id, self.path = name, lora_int_id, path
-
-
-class FakeEngine:
-    """vLLM stand-in. Sample j of a prompt with seed s comes from Random(s + j), like vLLM's per-sample seeds:
-    2-6 tokens then EOS, except sample 0, which is cut off (finish_reason "length", no EOS). It answers right when
-    s + j is even. One {token: Logprob} per sampled token, as vLLM returns with logprobs=0."""
-
-    def __init__(self):
-        self.tokenizer = StubChatTokenizer()
-        self.calls = []
-
-    def get_tokenizer(self):
-        return self.tokenizer
-
-    def generate(self, inputs, sampling, **kwargs):
-        lora = kwargs.get("lora_request")
-        self.calls.append({"prompts": [list(x["prompt_token_ids"]) for x in inputs],
-                           "seeds": [sp.seed for sp in sampling], "n": {sp.n for sp in sampling},
-                           "logprobs": {getattr(sp, "logprobs", None) for sp in sampling},
-                           "lora_path": lora.path, "lora_id": lora.lora_int_id})
-        outputs = []
-        for x, sp in zip(inputs, sampling):
-            answer = re.search(r"Q(\d+)", "".join(chr(t) for t in x["prompt_token_ids"])).group(1)
-            completions = []
-            for j in range(sp.n):
-                rng = random.Random(sp.seed + j)
-                ids = [rng.randint(40, 120) for _ in range(rng.randint(2, 6))] + ([EOS] if j else [])
-                text = f"so \\boxed{{{answer if (sp.seed + j) % 2 == 0 else 'no'}}}"
-                completions.append(SimpleNamespace(
-                    index=j, token_ids=ids, text=text, finish_reason="stop" if j else "length",
-                    logprobs=[{t: SimpleNamespace(logprob=-0.5 - 0.01 * k)} for k, t in enumerate(ids)]))
-            outputs.append(SimpleNamespace(outputs=completions))
-        return outputs
-
-
-class FakeGradingPool:
-    instances: list = []
-
-    def __init__(self, cfg=None, **kwargs):
-        self._counts = {"graded": 0, "timeouts": 0, "crashes": 0}
-        FakeGradingPool.instances.append(self)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return None
-
-    def grade_many(self, completions, answers, detail=False):
-        out = []
-        for completion, answer in zip(completions, answers):
-            self._counts["graded"] += 1
-            out.append((int(data.last_boxed(completion) == str(answer)), "ok"))
-        return out if detail else [score for score, _ in out]
-
-    def counts(self):
-        return dict(self._counts)
 
 
 def make_pool(n=6):
@@ -103,10 +35,7 @@ def make_pool(n=6):
 
 @pytest.fixture
 def env(phase_a_cfg, tmp_path, monkeypatch):
-    vllm, lora, request = (types.ModuleType(m) for m in ("vllm", "vllm.lora", "vllm.lora.request"))
-    vllm.SamplingParams, request.LoRARequest = FakeSamplingParams, FakeLoRARequest
-    for module in (vllm, lora, request):
-        monkeypatch.setitem(sys.modules, module.__name__, module)
+    install_fake_vllm(monkeypatch)
     monkeypatch.setattr(grading, "GradingPool", FakeGradingPool)
     monkeypatch.setattr(FakeGradingPool, "instances", [])
     pool = make_pool()

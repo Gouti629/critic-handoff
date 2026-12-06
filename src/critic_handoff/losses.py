@@ -1,4 +1,5 @@
-"""Training losses. Phase A: on-policy self-distillation (OPSD). The PPO losses are Phase B TODO stubs.
+"""Training losses. Phase A: on-policy self-distillation (OPSD); the critic: value_loss. The PPO policy loss is a
+Phase B TODO stub.
 
 OPSD, per completion position t, over the full vocabulary:
 
@@ -118,6 +119,17 @@ def opsd_backward(
     )
 
 
+def normalize_grads(params: Iterable[torch.Tensor], denom: float, what: str = "gradient") -> float:
+    """Deferred normalization: divide every accumulated ``.grad`` by ``denom`` (> 0, finite); returns it."""
+    denom = float(denom)
+    if not (math.isfinite(denom) and denom > 0):
+        raise ValueError(f"cannot normalize the {what}: denominator {denom}")
+    for p in params:
+        if p.grad is not None:
+            p.grad.div_(denom)
+    return denom
+
+
 def finalize_grads(params: Iterable[torch.Tensor], arm: str, N: int, S: float) -> float:
     """Divide every accumulated ``.grad`` by the step's normalizer, N (van) or S = sum D (sq); returns it.
 
@@ -127,10 +139,7 @@ def finalize_grads(params: Iterable[torch.Tensor], arm: str, N: int, S: float) -
     denom = float(N) if arm == "van" else float(S)
     if not (math.isfinite(denom) and denom > 0):
         raise ValueError(f"cannot normalize the {arm} gradient: N={N}, S={S}")
-    for p in params:
-        if p.grad is not None:
-            p.grad.div_(denom)
-    return denom
+    return normalize_grads(params, denom, f"{arm} gradient")
 
 
 def loss_value(arm: str, N: int, sum_D: float, sum_D2: float) -> float:
@@ -163,5 +172,25 @@ def ppo_policy_loss(*args, **kwargs):
     raise NotImplementedError("losses.ppo_policy_loss is a Phase B TODO")
 
 
-def value_loss(*args, **kwargs):
-    raise NotImplementedError("losses.value_loss is a Phase B TODO (see 0e critic LR and G test)")
+def value_loss(values: torch.Tensor, mask: torch.Tensor, returns: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """The critic's masked squared error, un-normalized: (sum_t m_t (V_t - R)^2, number of valid positions).
+
+    values: (B, T) V(s_t), part of the autograd graph (critic.ValueModel.values). mask: (B, T) bool, True on
+    completion tokens. returns: (B,) per-rollout return, broadcast over the positions (gamma = lambda = 1: every
+    position's target is the final reward R), or (B, T) per-position targets.
+
+    The loss is sum / N with N the valid positions of the whole optimizer minibatch. Call ``.backward()`` on the
+    sum of every micro-batch, then normalize_grads(params, N) once (deferred normalization, as finalize_grads
+    does for OPSD): the gradient is then exactly that of the minibatch's masked MSE, however it was split.
+    """
+    if values.dim() != 2 or tuple(mask.shape) != tuple(values.shape):
+        raise ValueError(f"values {tuple(values.shape)} and mask {tuple(mask.shape)} must both be (B, T)")
+    mask = mask.to(device=values.device, dtype=torch.bool)
+    target = returns.to(device=values.device, dtype=values.dtype)
+    if target.dim() == 1:
+        target = target.unsqueeze(-1).expand_as(values)
+    elif tuple(target.shape) != tuple(values.shape):
+        raise ValueError(f"returns {tuple(returns.shape)} must be (B,) or {tuple(values.shape)}")
+    # where() rather than a multiply: a non-finite value at a padded position must not leak into the sum
+    err = torch.where(mask, values - target, torch.zeros((), dtype=values.dtype, device=values.device))
+    return (err * err).sum(), int(mask.sum())

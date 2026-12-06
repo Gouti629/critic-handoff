@@ -316,21 +316,28 @@ def rollout_seed(seed: int, step: int, prompt_id: str) -> int:
 # ----------------------------------------------------------------------------------- model and optimizer
 
 
+def lora_config(cfg: Mapping):
+    """peft.LoraConfig from cfg["lora"]: the policy's adapter, and the critic's adapter "v" (same settings)."""
+    from peft import LoraConfig
+
+    lc = cfg["lora"]
+    return LoraConfig(r=lc["r"], lora_alpha=lc["alpha"], lora_dropout=lc["dropout"],
+                      target_modules=list(lc["target_modules"]), bias="none", task_type="CAUSAL_LM")
+
+
 def build_policy(cfg: Mapping, device: str):
     """Frozen base (scoring.load_model: cfg dtype, SDPA) wrapped with a seeded LoRA adapter whose B is 0.
 
     B = 0 makes the step-0 policy exactly the base model; A is drawn from derive_seed(train.seed, "phaseA",
     "lora_init"), so the same seed gives the same initial adapter in both arms.
     """
-    from peft import LoraConfig, get_peft_model
+    from peft import get_peft_model
 
     lc, tc = cfg["lora"], cfg["train"]
     base = scoring.load_model(cfg, device)
     base.requires_grad_(False)
-    lora_config = LoraConfig(r=lc["r"], lora_alpha=lc["alpha"], lora_dropout=lc["dropout"],
-                             target_modules=list(lc["target_modules"]), bias="none", task_type="CAUSAL_LM")
     torch.manual_seed(derive_seed(tc["seed"], "phaseA", "lora_init"))
-    model = get_peft_model(base, lora_config)
+    model = get_peft_model(base, lora_config(cfg))
     trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     if not trainable or any("lora_" not in n for n, _ in trainable):
         raise RuntimeError(f"expected only LoRA parameters to be trainable, got {[n for n, _ in trainable][:5]}")
@@ -1087,6 +1094,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--wandb", action="store_true",
                         help="mirror metrics to Weights & Biases (optional: pip install -e '.[wandb]')")
     parser.add_argument("--wandb_project", default="critic-handoff")
+    parser.add_argument("--allow_dirty", action="store_true",
+                        help="start even if the git tree has uncommitted changes (run_meta records git diff --stat)")
     return parser
 
 
@@ -1102,6 +1111,11 @@ def main(argv: list[str] | None = None) -> int:
         validate_config(cfg)
     except ConfigError as exc:
         parser.error(str(exc))
+    try:
+        runmeta.require_clean_tree(args.allow_dirty)
+    except runmeta.DirtyTreeError as exc:
+        logger.error("%s", exc)
+        return 2
     try:
         train(cfg, config_path=args.config, overrides=args.overrides, hf_repo=args.hf_repo,
               wandb_project=args.wandb_project if args.wandb else None)

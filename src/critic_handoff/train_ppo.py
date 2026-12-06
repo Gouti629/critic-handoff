@@ -1,6 +1,6 @@
 """TODO (Phase B, not implemented): PPO handoff from an OPSD checkpoint.
 
-Job: continue from a Phase A adapter with PPO (losses.ppo_policy_loss + critic.Critic) on the 0/1 reward
+Job: continue from a Phase A adapter with PPO (losses.ppo_policy_loss + critic.ValueModel) on the 0/1 reward
 from grading.grade, ramping from the distillation signal to the PPO objective, and evaluate with
 evaluation.eval_checkpoint.
 

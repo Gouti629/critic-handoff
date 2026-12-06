@@ -4,9 +4,9 @@ Compares on-policy self-distillation (OPSD) with a PPO handoff on **Qwen3-1.7B**
 In OPSD the teacher is the same model, given the reference solution in its prompt.
 
 **Status.** Phase 0 (inference only) is done: it checked that the experiment is worth running, built the
-training set and recorded step-0 baselines (`data/`). Phase A (OPSD training, arms van and sq) is implemented
-and tested on CPU but has not run on a GPU yet: start with its pilot (see "Phase A"). Phase B (PPO handoff) and
-the critic are TODO stubs.
+training set and recorded step-0 baselines (`data/`). Phase A (OPSD training, arms van and sq) has run van-s0.
+The sideways critic (see "Critic") is implemented and tested on CPU; start it with its smoke test. Phase B (PPO
+handoff) is a TODO stub.
 
 ## Setup
 
@@ -175,6 +175,10 @@ e.g. more `train.steps`, or a smaller `train.micro_batch_tokens` after an out-of
 `python scripts/hub_sync.py pull --repo <hf-user>/critic-handoff-runs --path phaseA/van-s0 --dest runs`, then
 the same command.
 
+**Clean tree.** `train_opsd.py` and `train_critic.py` refuse to start from uncommitted code (`git status
+--porcelain` not empty), so every result maps to a commit. `--allow_dirty` overrides it, and run_meta.json then
+records the porcelain status and `git diff HEAD --stat`.
+
 **The step-0 eval row.** `evals.jsonl` copies its step-0 row from `train.step0_eval` (default
 `data/phase0/summary_eval_step0.json`), but only if that eval used this run's model and revision, sampling (cap
 included), samples per prompt, eval limit and dataset pins; otherwise the run warns and goes on without one.
@@ -205,6 +209,81 @@ every 10 steps:
   LoRA.
 - `kl_to_base` is KL(pi_theta || pi_0), the adapter on vs off on the student prompt, over the step's first 16
   rollouts. It is exactly 0 at step 0.
+
+## Critic (Phase A -> critic -> Phase B)
+
+A value model for a Phase A trunk's policy, trained offline on the trunk's logged rollouts, so that Phase B can
+fork at K = 50 with a critic that already works. Every number is in `configs/critic.yaml`; the model is
+`critic.ValueModel`, the pipeline `train_critic.py`, the statistics `stats.py`.
+
+- **Model.** The frozen bf16 base (phaseA.yaml's revision) with LoRA adapter "v" (the policy's LoRA settings,
+  fp32) and a linear value head (hidden_size -> 1, fp32) on the backbone's final-norm hidden state. Only the
+  decoder stack runs, never the LM head or the 151k-vocab logits. V(s_t) for completion token t is read at the
+  position before t, so V(s_0) is the last prompt token, aligned like `scoring.completion_logits`. Inputs are
+  the student prompt and the completion; the critic never sees the teacher prompt.
+- **Target and loss.** gamma = lambda = 1: every position's target is the rollout's reward R in {0, 1};
+  truncated rollouts keep their graded reward (as in Phase B). The loss is the masked MSE over the optimizer
+  minibatch's valid tokens, with OPSD's deferred normalization, so micro-batching is exact.
+- **Start.** Head weight 0, bias 0.483 (the filtered pool's mean p_hat), LoRA B = 0: V = 0.483 everywhere.
+- **Training.** AdamW (0.9, 0.999), weight decay 0, the head's LR 10x the adapter's, 10 warmup steps then
+  constant, clip 1.0, gradient checkpointing, micro-batches of 16384 padded tokens (halved and retried on a CUDA
+  OOM). Adapter LR grid {1e-5, 3e-5, 1e-4}; adapter init seeded with derive_seed(trunk seed, "critic", lr).
+- **Data.** Rollout steps 0-49 of the trunk (50 x 128 = 6,400 rollouts; `--window` changes it). In each step 3
+  of the 32 prompts, with all 4 rollouts, are validation (600 rollouts, LR selection only). None of the 200
+  `critic_heldout` prompts may appear: the run refuses. A chronological replay: each step's 116 training
+  rollouts in 4 shuffled minibatches, 1 epoch, so 200 optimizer steps per LR.
+- **Held-out targets.** A child process (vLLM's memory goes when it exits) samples 8 completions per
+  critic_heldout prompt from the fork adapter `adapters/step_0050` (student prompt, T 1.0, top_p 1.0, 2048
+  tokens, thinking off), grades them, and writes `heldout_p50.parquet`; p_hat_50 is each prompt's mean reward.
+  It is skipped when the file exists with the same adapter sha256.
+
+**Logged per rollout step**, from each minibatch's own forward pass before its update (out of sample): token
+MSE and EV against R, EV of V(s_0) against the prompt's mean reward, and credit agreement H5: Spearman of
+r_t = teacher - student log-prob against the TD error delta_t (V(s_{t+1}) - V(s_t), and R - V(s_{T-1}) last),
+pooled over tokens and averaged per sequence. **Every 10 rollout steps**: a checkpoint, validation token MSE and
+EV, held-out EV of V(s_0) against p_hat_50 and against the Phase 0 base p_hat, a resume state, a Hub push.
+
+**Selection (pre-registered):** the lowest final validation token MSE; if several LRs are within 1% of it, the
+smallest of them. Never the held-out prompts. **Final evaluation** of the selected critic on the 1,600 held-out
+rollouts: EV_heldout = 1 - Var(p_hat_50 - V(s_0)) / Var(p_hat_50) over the 200 prompts (the gate number), the
+binomial noise ceiling 1 - mean(p(1 - p) / (n - 1)) / Var(p) with n = 8 and EV / ceiling (reported only), EV
+against the base p_hat, EV of V(s_t) against R by absolute position ([0], [1,16), [16,64), [64,256),
+[256,1024), [1024,2048]) and by relative-position decile, calibration (10 equal-count bins of V(s_0)), and every
+LR's final numbers.
+
+**Decision (pre-registered, printed with the exact next command, never run automatically):**
+- EV_heldout >= 0.20: PASS, fork at K = 50 with this critic.
+- Below: a fresh critic with the same LR on window 25-49 at K = 50, evaluated the same way; >= 0.20 there:
+  PASS with that critic.
+- Still below: K = 80, window 0-79, held-out targets from `adapters/step_0080`, same LR. Phase B then runs at
+  K = 80 whatever the EV; below 0.10 the critic is reported as the bottleneck.
+
+### Commands
+
+```bash
+python scripts/train_critic.py --run van-s0 --smoke --hf_repo <hf-user>/critic-handoff-runs  # ~10 min, no push
+python scripts/train_critic.py --run van-s0 --hf_repo <hf-user>/critic-handoff-runs          # the LR grid
+python scripts/train_critic.py --run van-s1 --lrs <selected lr> --hf_repo <hf-user>/critic-handoff-runs
+```
+
+The smoke test runs everything end to end on 2 rollout steps, 1 LR and 20 held-out prompts x 2 samples, into
+`runs/critic_smoke/` without pushing, and prints the measured tokens/s and the projected full-grid time. Every
+run prints the same after its first 2 rollout steps. **Resume:** rerun the same command; each LR continues from
+its `resume/` state, pulled from the Hub first if the machine was lost.
+
+### Outputs
+
+In `runs/critic/<run>/`, pushed to `critic/<run>/` in the Hub repo:
+
+| Path | Contents |
+|---|---|
+| `heldout_p50.parquet`, `.json` | The held-out rollouts (rollout schema without the trainer/teacher columns) and p_hat_50 per prompt |
+| `w0-49/lr_<lr>/metrics.jsonl` | One row per rollout step: online MSE/EV, EV(V(s_0)), H5, grad norms, LRs, tokens/s, memory |
+| `w0-49/lr_<lr>/evals.jsonl` | Every 10 rollout steps: validation MSE/EV, held-out EV vs p_hat_50 and vs base p_hat |
+| `w0-49/lr_<lr>/checkpoints/step_00NN/` | Adapter "v" (PEFT format) + value head after rollout steps < NN. The Hub keeps all of the selected LR's, and the final one of the others |
+| `w0-49/lr_<lr>/resume/` | The latest full state (adapter, head, optimizer, scheduler, RNG, next step). Only the selected LR's stays on the Hub |
+| `w0-49/selection.json`, `critic_eval.json` | The LR choice and its rule; the final evaluation and the decision |
+| `run_meta.json`, `timing.json` | Provenance (git commit and diff, config hash, packages, grader id) and timings with projections |
 
 ## Data
 
@@ -325,6 +404,30 @@ is unreliable. It is the only prompt in the pool with any grading timeout. Every
 file, so a misspelt id stops the run at start. The list is part of the config hash, and run_meta records it
 under `phaseA.pool.excluded_ids`.
 
+### Critic
+
+**Common random numbers across LRs.** The validation split (per rollout step) and the minibatch shuffle come
+from the trunk seed, not from the LR, so every LR trains and is selected on the same data in the same order.
+Only the adapter init uses the spec's derive_seed(trunk seed, "critic", lr).
+
+**The next rung keeps the selected LR, at K = 80 too.** The spec says so for window 25-49; for K = 80 it does
+not say, and re-running the grid would cost about an hour.
+
+**Adapter "v" is saved with an exact key mapping.** PEFT's `get_peft_model_state_dict` strips the adapter name
+with `str.replace(".v", "")`, which also turns `.v_proj` into `_proj`: `save_pretrained` would write keys no
+loader matches. `ValueModel.save` writes PEFT's key format itself (PEFT's own loaders read it; a test checks).
+
+**Hub layout `critic/<run>/`,** like Phase A's `phaseA/<run>/`: a repo path is the local path below `runs/`, so
+`hub_sync.py pull --path critic/van-s0 --dest runs` restores `runs/critic/van-s0`.
+
+**Out-of-memory halving is the critic's.** On a CUDA OOM, the minibatch's partial gradient is discarded, the
+micro-batch budget halved (logged, kept for the rest of the run) and the minibatch redone; exact, since the
+normalization is deferred. Phase A has no automatic halving: a smaller `train.micro_batch_tokens` on resume.
+
+**Start-up checks on the GPU.** Before training, each LR checks that only adapter "v" trains, that its weights
+and the head are fp32 and that V = 0.483 exactly on real rollouts; after the first rollout step, that LoRA B has
+moved (the gradient reaches the adapter, not just the head). They fail within a minute instead of hours later.
+
 ## eval-anything 0.2: how it is called
 
 `critic_handoff.evaluation.eval_checkpoint(cfg, adapter_path=None, llm=None, ...)` calls eval-anything's
@@ -371,7 +474,7 @@ install.
 ## Layout
 
 ```
-configs/      base.yaml (fixed settings), phase0.yaml, phaseA.yaml, evals.yaml + evals_code.yaml (eval-anything)
+configs/      base.yaml (fixed settings), phase0.yaml, phaseA.yaml, critic.yaml, evals.yaml + evals_code.yaml
 src/critic_handoff/
   config.py      YAML inheritance (base:) + key=value overrides; derive_seed; `python -m critic_handoff.config --get`
   prompts.py     the only place prompts are defined; PROMPT_VERSION
@@ -380,14 +483,17 @@ src/critic_handoff/
   rollout.py     make_llm (vLLM, LoRA), generate (one llm.generate call; optional sampled-token log-probs)
   scoring.py     completion_logits, per_token_fkl (fp32, chunked, differentiable), answer_token_mask
   batching.py    token-budget batches (Phase 0 kl stage, Phase A micro-batches)
-  losses.py      opsd_backward (closed-form OPSD gradient, van | sq) + finalize_grads; PPO losses: TODO stubs
+  losses.py      opsd_backward (closed-form OPSD gradient, van | sq) + finalize_grads; value_loss; PPO: TODO stub
   train_opsd.py  Phase A: LoRA policy, teacher = adapter off, the training loop, probes, evals, resume
+  critic.py      ValueModel: adapter "v" + value head on the backbone (co-resident with the policy adapter)
+  train_critic.py  the critic: train_on_items, replay, LR selection, final evaluation, decision, Hub sync
+  stats.py       explained variance, Spearman, binomial noise ceiling, TD deltas, bins, calibration
   checkpoint.py  PEFT adapters and atomic resume/fork states (optimizer, scheduler, RNG)
   evaluation.py  eval_checkpoint (eval-anything quick_eval), sandbox policy for code evals
   platform.py    cuda vs rocm, GPU name
-  runmeta.py     run_meta.json and timing.json
-  critic.py, train_critic.py, train_ppo.py   TODO stubs (Phase B)
-scripts/      phase0.py, promote_phase0.py, train_opsd.py, hub_sync.py, ifeval_step0.sh, check_ifeval_prompts.py
+  runmeta.py     run_meta.json and timing.json; the clean-tree guard
+  train_ppo.py   TODO stub (Phase B)
+scripts/      phase0.py, promote_phase0.py, train_opsd.py, train_critic.py, hub_sync.py, ifeval_step0.sh, ...
 data/         committed, small Phase 0 outputs + provenance (data/README.md)
 runs/         gitignored run outputs (synced to a private HF dataset repo)
 tests/        CPU-only, offline
@@ -396,11 +502,10 @@ tests/        CPU-only, offline
 ## Not implemented yet (Phase B)
 
 Each stub's docstring states its job and the Phase 0 step it unlocks:
-- `critic.py`, `train_critic.py`: 0e, critic LR and G test.
 - `train_ppo.py`: 0f, ramp constant C; 0g, policy LR check.
-- `losses.ppo_policy_loss`, `losses.value_loss`.
+- `losses.ppo_policy_loss`.
 
-Phase A leaves them their inputs: every rollout with its per-token log-probs and D
-(`runs/phaseA/*/rollouts/`, for training the critic offline) and the full state at K = 50 to fork from
-(`fork_step0050/`). Phase 0's step 0c (port check) is done as CPU tests; 0d (training-step timing) is the
+Phase B starts from the full state at K = 50 (`fork_step0050/`) and the critic that `critic_eval.json` passes,
+loaded with `ValueModel.from_dir` next to the policy adapter; its warm-up reuses `train_critic.train_on_items`
+on fresh rollouts. Phase 0's step 0c (port check) is done as CPU tests; 0d (training-step timing) is the
 Phase A pilot.

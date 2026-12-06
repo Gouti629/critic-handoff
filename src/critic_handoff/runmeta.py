@@ -31,24 +31,62 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def git_info(root: Path | None = None) -> dict:
-    root = root or repo_root()
+MAX_GIT_LINES = 200  # cap on the porcelain / diff --stat lines recorded in run_meta.json
 
-    def run(*args: str) -> str:
-        return subprocess.run(
-            ["git", "-C", str(root), *args], capture_output=True, text=True, timeout=30, check=True
-        ).stdout.strip()
 
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, text=True, timeout=30, check=True
+    ).stdout.rstrip()
+
+
+def git_status_lines(root: Path | None = None) -> list[str] | None:
+    """`git status --porcelain` lines (modified, staged and untracked files), or None outside a git checkout."""
     try:
-        commit = run("rev-parse", "HEAD")
+        out = _git(root or repo_root(), "status", "--porcelain")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return [line for line in out.splitlines() if line.strip()]
+
+
+def git_info(root: Path | None = None) -> dict:
+    """Commit, branch and dirty flag; a dirty tree also records its porcelain status and `git diff --stat`."""
+    root = root or repo_root()
+    try:
+        commit = _git(root, "rev-parse", "HEAD")
     except (OSError, subprocess.SubprocessError):
         return {"commit": None, "dirty": None, "branch": None}
+    status = git_status_lines(root)
     try:
-        dirty = bool(run("status", "--porcelain"))
-        branch = run("rev-parse", "--abbrev-ref", "HEAD")
+        branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
     except (OSError, subprocess.SubprocessError):
-        dirty, branch = None, None
-    return {"commit": commit, "dirty": dirty, "branch": branch}
+        branch = None
+    info = {"commit": commit, "dirty": None if status is None else bool(status), "branch": branch}
+    if status:
+        try:
+            diff_stat = _git(root, "diff", "HEAD", "--stat").splitlines()
+        except (OSError, subprocess.SubprocessError):
+            diff_stat = None
+        info.update(status_porcelain=status[:MAX_GIT_LINES],
+                    diff_stat=None if diff_stat is None else diff_stat[:MAX_GIT_LINES])
+    return info
+
+
+class DirtyTreeError(RuntimeError):
+    """The checkout has uncommitted changes and --allow_dirty was not given."""
+
+
+def require_clean_tree(allow_dirty: bool, root: Path | None = None) -> list[str]:
+    """Refuse to start a training stage from uncommitted code unless ``allow_dirty``: a result must map to a
+    commit. Returns the porcelain lines (empty when clean); run_meta records them and `git diff --stat`."""
+    status = git_status_lines(root) or []
+    if status and not allow_dirty:
+        shown = "\n  ".join(status[:20]) + ("\n  ..." if len(status) > 20 else "")
+        raise DirtyTreeError(
+            f"the git tree has uncommitted changes:\n  {shown}\nCommit or stash them, or pass --allow_dirty "
+            "(run_meta.json then records `git diff --stat`)."
+        )
+    return status
 
 
 def _vcs_commit(dist_name: str) -> str | None:
