@@ -16,6 +16,10 @@ dist/
 .venv/
 venv/
 
+# Run logs: Colab tees a run's output to <name>.log in the repo root. tee creates the file before the script
+# starts, and an untracked file would make runmeta.require_clean_tree refuse to start the run.
+*.log
+
 # Tool caches
 .pytest_cache/
 .ruff_cache/

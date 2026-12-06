@@ -11,9 +11,9 @@ Every number is in configs/critic.yaml. The pipeline:
   2. held-out targets, in a child process (vLLM's GPU memory goes when it exits): heldout_samples samples per
      critic_heldout prompt from the fork adapter, graded in the GradingPool -> heldout_pK.parquet, p_hat_K
   3. per LR, a chronological replay of the window (critic.ValueModel, train_on_items): each rollout step's
-     training rollouts in minibatches_per_step minibatches, 1 epoch; online metrics from each minibatch's own
-     forward pass, before its update; checkpoint, validation and held-out EVs and a resume state every
-     checkpoint_every rollout steps
+     training prompts shuffled into minibatches_per_step minibatches, each prompt with all of its rollouts, 1
+     epoch; online metrics from each minibatch's own forward pass, before its update, so out of sample;
+     checkpoint, validation and held-out EVs and a resume state every checkpoint_every rollout steps
   4. selection: the lowest final validation token MSE, the smaller LR within selection_tolerance (never the
      held-out prompts)
   5. final evaluation of the selected critic on heldout_pK -> critic_eval.json
@@ -510,23 +510,42 @@ def online_metrics(items: Sequence[Mapping], values: Sequence[np.ndarray]) -> di
     return out
 
 
+def prompt_minibatches(items: Sequence[Mapping], minibatches: int, seed: int) -> list[list[int]]:
+    """Item indices per minibatch, by prompt: the sorted prompt ids are shuffled with ``seed`` and np.array_split
+    into ``minibatches`` groups, and each group takes all of its prompts' rollouts (prompt by prompt, each prompt's
+    in item order). Which prompts share a minibatch does not depend on the order of ``items``. Groups left empty
+    (fewer prompts than minibatches) are dropped."""
+    by_prompt: dict = defaultdict(list)
+    for i, it in enumerate(items):
+        if it["prompt_id"] is None:
+            raise ValueError(f"item {i} has no prompt_id: critic minibatches are built by prompt")
+        by_prompt[it["prompt_id"]].append(i)
+    prompt_ids = sorted(by_prompt)
+    random.Random(seed).shuffle(prompt_ids)
+    groups = [[i for k in chunk for i in by_prompt[prompt_ids[k]]]
+              for chunk in np.array_split(np.arange(len(prompt_ids)), minibatches)]
+    return [g for g in groups if g]
+
+
 def train_on_items(value_model: ValueModel, optimizer, scheduler, items: Sequence[Mapping], *, grad_clip: float,
                    minibatches: int, seed: int, budget: TokenBudget) -> dict:
     """One epoch of critic training on ``items``: a replayed rollout step's training rollouts, or freshly
     generated ones (B3's warm-up critic on frozen pi_K rollouts). Items need student_prompt_ids,
     completion_token_ids, reward and prompt_id; r (teacher - student log-probs per token) is optional (H5).
 
-    The items are shuffled with ``seed`` and split into ``minibatches`` near-equal minibatches. Per minibatch,
-    inside value_model.activated() (forward AND backward): forward with grad and masked-MSE backward per token-budget
-    micro-batch; then the deferred normalization by the minibatch's valid tokens (exact however it is split), clip
-    (pre-clip norm logged), AdamW, scheduler. The online metrics come from those same forward passes, before each
-    minibatch's update, so they are out of sample. A CUDA OOM discards the minibatch's partial gradient, halves
+    Minibatches are built by prompt (prompt_minibatches): the sorted prompt ids are shuffled with ``seed`` and split
+    into ``minibatches`` groups, and all of a prompt's rollouts go to its group; with fewer prompts than
+    ``minibatches``, the empty groups are skipped. Per minibatch, inside value_model.activated() (forward AND
+    backward): forward with grad and masked-MSE backward per token-budget micro-batch; then the deferred
+    normalization by the minibatch's valid tokens (exact however it is split), clip (pre-clip norm logged), AdamW,
+    scheduler. The online metrics (ev_token, ev_v0, H5) come from those same forward passes, before the
+    minibatch's update. No prompt spans two minibatches, so every rollout's V is computed before any update on its
+    prompt and the metrics are out of sample; split by rollout, a prompt's rollouts in later minibatches would be
+    scored after training on its other rollouts. A CUDA OOM discards the minibatch's partial gradient, halves
     ``budget`` and redoes the minibatch.
     """
     params = value_model.parameters()
-    order = list(range(len(items)))
-    random.Random(seed).shuffle(order)
-    groups = [[int(i) for i in g] for g in np.array_split(np.asarray(order, dtype=np.int64), minibatches) if len(g)]
+    groups = prompt_minibatches(items, minibatches, seed)
     values: list = [None] * len(items)
     grad_norms, lrs, n_micro = [], [], 0
     lr_head = None
