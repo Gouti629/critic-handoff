@@ -215,6 +215,19 @@ every 10 steps:
 - `kl_to_base` is KL(pi_theta || pi_0), the adapter on vs off on the student prompt, over the step's first 16
   rollouts. It is exactly 0 at step 0.
 
+### Eval robustness report
+
+`python scripts/eval_report.py --run_dir runs/phaseA/van-s0` reads the run's `eval/step_XXXX/quick_eval_*.json`
+and step 0 from Phase 0's samples: the file `data/phase0/summary_eval_step0.json` names, under the Phase 0
+run_dir its `run_meta.json` records (`runs/phase0_2048/eval_step0/`; pull `phase0_2048` from the Hub, or pass
+`--step0`). It changes nothing in training or eval. Per step, for MATH-500 and GSM8K: graded accuracy (mean@4),
+multi-box and no-box rates, truncation, and a lenient accuracy that also counts a wrong-marked sample if (a) an
+earlier `\boxed{}` is graded correct by the same grader (math_verify in the GradingPool), or (b) it has no
+`\boxed{}` and the normalized reference answer appears in its last 300 characters, not inside a longer number
+(an approximate string rule), with how many samples each rule adds; and MATH-500 accuracy by level (levels from the pinned MATH-500 revision,
+matched to the eval's example ids). With only a summary for step 0, it reports what the summary has and lists
+the metrics it lacks. Output: `eval_report/report.json` and `eval_report/report.md` in the run dir.
+
 ## Critic (Phase A -> critic -> Phase B)
 
 A value model for a Phase A trunk's policy, trained offline on the trunk's logged rollouts, so that Phase B can
@@ -522,7 +535,7 @@ src/critic_handoff/
   platform.py    cuda vs rocm, GPU name
   runmeta.py     run_meta.json and timing.json; the clean-tree guard
   train_ppo.py   TODO stub (Phase B)
-scripts/      phase0.py, promote_phase0.py, train_opsd.py, train_critic.py, hub_sync.py, ifeval_step0.sh, ...
+scripts/      phase0.py, promote_phase0.py, train_opsd.py, train_critic.py, eval_report.py, hub_sync.py, ...
 data/         committed, small Phase 0 outputs + provenance (data/README.md)
 runs/         gitignored run outputs (synced to a private HF dataset repo)
 tests/        CPU-only, offline
