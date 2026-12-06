@@ -235,21 +235,28 @@ fork at K = 50 with a critic that already works. Every number is in `configs/cri
   OOM). Adapter LR grid {1e-5, 3e-5, 1e-4}; adapter init seeded with derive_seed(trunk seed, "critic", lr).
 - **Data.** Rollout steps 0-49 of the trunk (50 x 128 = 6,400 rollouts; `--window` changes it). In each step 3
   of the 32 prompts, with all 4 rollouts, are validation (600 rollouts, LR selection only). None of the 200
-  `critic_heldout` prompts may appear: the run refuses. A chronological replay: each step's 29 training
-  prompts are shuffled into 4 minibatches of whole prompts (8, 7, 7 and 7 prompts, each with all 4 of its
-  rollouts), 1 epoch, so 200 optimizer steps per LR.
+  `critic_heldout` prompts may appear, and each prompt must be in exactly one rollout step of the window (so
+  the per-step validation split is prompt-disjoint): the run refuses otherwise. A chronological replay: each
+  step's 29 training prompts are shuffled into 4 minibatches of whole prompts (8, 7, 7 and 7 prompts, each
+  with all 4 of its rollouts), 1 epoch, so 200 optimizer steps per LR.
 - **Held-out targets.** A child process (vLLM's memory goes when it exits) samples 8 completions per
   critic_heldout prompt from the fork adapter `adapters/step_0050` (student prompt, T 1.0, top_p 1.0, 2048
   tokens, thinking off), grades them, and writes `heldout_p50.parquet`; p_hat_50 is each prompt's mean reward.
-  It is skipped when the file exists with the same adapter sha256.
+  `heldout_p50.json` records its manifest: the adapter sha256, model revision, prompt version and fingerprint,
+  sampling, seed inputs (trunk seed, K), grader id and timeout, heldout.json's revisions and a sha256 of the
+  ids, and the sizes. The file is reused only if that manifest matches and every prompt has exactly samples
+  0..7; otherwise it is regenerated (~5 min) and the log names what changed.
 
-**Logged per rollout step**, from each minibatch's own forward pass before its update: token MSE and EV
-against R, EV of V(s_0) against the prompt's mean reward, and credit agreement H5: Spearman of
-r_t = teacher - student log-prob against the TD error delta_t (V(s_{t+1}) - V(s_t), and R - V(s_{T-1}) last),
-pooled over tokens and averaged per sequence. These are out of sample: a prompt's rollouts share a minibatch,
-so each is scored before any update on its prompt (split by rollout, a prompt's later rollouts would be scored
-after training on its earlier ones), and no prompt repeats within a window. **Every 10 rollout steps**: a checkpoint, validation token MSE and
-EV, held-out EV of V(s_0) against p_hat_50 and against the Phase 0 base p_hat, a resume state, a Hub push.
+**Logged per rollout step** (`online_pre_update_*`), from each minibatch's own forward pass before its update.
+This is progressive validation: each prompt is scored before the critic has trained on it (a prompt's rollouts
+share a minibatch, and no prompt repeats in a window), but on the training stream, which is not the held-out
+set. Token MSE and EV against R, EV of V(s_0) against the prompt's mean reward, and two views of credit
+agreement H5 with r_t = teacher - student log-prob of the sampled token: Spearman(r_t, delta_t) with the TD
+error delta_t (V(s_{t+1}) - V(s_t), and R - V(s_{T-1}) last) (`td_*`), and Spearman(r_t, A_t) with
+A_t = R - V(s_t), the sum of the remaining deltas (`adv_*`). Each is pooled over tokens and averaged per
+sequence, over all rollouts and per source (gsm8k / math). **Every 10 rollout steps**: a checkpoint,
+validation token MSE and EV (and MSE/MAE split by R = 0 / 1), held-out EV of V(s_0) against p_hat_50 and
+against the Phase 0 base p_hat, the report-only held-out numbers below, a resume state, a Hub push.
 
 **Selection (pre-registered):** the lowest final validation token MSE; if several LRs are within 1% of it, the
 smallest of them. Never the held-out prompts. **Final evaluation** of the selected critic on the 1,600 held-out
@@ -257,7 +264,9 @@ rollouts: EV_heldout = 1 - Var(p_hat_50 - V(s_0)) / Var(p_hat_50) over the 200 p
 binomial noise ceiling 1 - mean(p(1 - p) / (n - 1)) / Var(p) with n = 8 and EV / ceiling (reported only), EV
 against the base p_hat, EV of V(s_t) against R by absolute position ([0], [1,16), [16,64), [64,256),
 [256,1024), [1024,2048]) and by relative-position decile, calibration (10 equal-count bins of V(s_0)), and every
-LR's final numbers.
+LR's final numbers. Report-only, with no gate or threshold (`heldout_v0_*_pK`, `heldout_token_by_reward`): the
+bias mean V(s_0) - mean p_hat_50, the MAE, the OLS line p_hat_50 = intercept + slope x V(s_0), EV/MSE of V(s_0)
+per source and per MATH level, and token MSE/MAE split by R = 0 / 1.
 
 **Decision (pre-registered, printed with the exact next command, never run automatically):**
 - EV_heldout >= 0.20: PASS, fork at K = 50 with this critic.
@@ -277,7 +286,14 @@ python scripts/train_critic.py --run van-s1 --lrs <selected lr> --hf_repo <hf-us
 The smoke test runs everything end to end on 2 rollout steps, 1 LR and 20 held-out prompts x 2 samples, into
 `runs/critic_smoke/` without pushing, and prints the measured tokens/s and the projected full-grid time. Every
 run prints the same after its first 2 rollout steps. **Resume:** rerun the same command; each LR continues from
-its `resume/` state, pulled from the Hub first if the machine was lost.
+its `resume/` state, pulled from the Hub first if the machine was lost. Each LR directory's `manifest.json`
+records what its results depend on: the config hash and the settings behind it, run, window, K, LR, the trunk
+(arm, seed, git commit, Phase A config hash), a sha256 over the window's rollout files, the validation prompt
+ids and the held-out file's sha256, and the critic code commit. A finished LR is reused, or a stopped one
+resumed, only if all of these match and none of `critic.py`, `train_critic.py`, `losses.py`, `stats.py`,
+`scoring.py`, `batching.py` changed between that commit and HEAD (a later commit without such changes is
+logged and recorded). Anything else, a missing manifest included, stops the run with the differing fields:
+delete that LR directory to redo it.
 
 ### Outputs
 
@@ -285,9 +301,10 @@ In `runs/critic/<run>/`, pushed to `critic/<run>/` in the Hub repo:
 
 | Path | Contents |
 |---|---|
-| `heldout_p50.parquet`, `.json` | The held-out rollouts (rollout schema without the trainer/teacher columns) and p_hat_50 per prompt |
-| `w0-49/lr_<lr>/metrics.jsonl` | One row per rollout step: online MSE/EV, EV(V(s_0)), H5, grad norms, LRs, tokens/s, memory |
-| `w0-49/lr_<lr>/evals.jsonl` | Every 10 rollout steps: validation MSE/EV, held-out EV vs p_hat_50 and vs base p_hat |
+| `heldout_p50.parquet`, `.json` | The held-out rollouts (rollout schema without the trainer/teacher columns); p_hat_50 per prompt and the manifest the file is checked against |
+| `w0-49/lr_<lr>/manifest.json` | What the LR directory's results depend on (see Resume above) |
+| `w0-49/lr_<lr>/metrics.jsonl` | One row per rollout step: the `online_pre_update_*` metrics (token MSE/EV, EV(V(s_0)), both H5 views, per source), grad norms, LRs, tokens/s, memory |
+| `w0-49/lr_<lr>/evals.jsonl` | Every 10 rollout steps: validation MSE/EV (and by R), held-out EV vs p_hat_50 and vs base p_hat, the report-only held-out numbers |
 | `w0-49/lr_<lr>/checkpoints/step_00NN/` | Adapter "v" (PEFT format) + value head after rollout steps < NN. The Hub keeps all of the selected LR's, and the final one of the others |
 | `w0-49/lr_<lr>/resume/` | The latest full state (adapter, head, optimizer, scheduler, RNG, next step). Only the selected LR's stays on the Hub |
 | `w0-49/selection.json`, `critic_eval.json` | The LR choice and its rule; the final evaluation and the decision |
@@ -436,6 +453,10 @@ normalization is deferred. Phase A has no automatic halving: a smaller `train.mi
 and the head are fp32 and that V = 0.483 exactly on real rollouts; after the first rollout step, that LoRA B has
 moved (the gradient reaches the adapter, not just the head). They fail within a minute instead of hours later.
 
+**K is in the manifest, not in the path.** An LR directory is `w<lo>-<hi>/lr_<lr>`: window 0-49 trained for K =
+50 has the same path in a `--k 80 --window 0-49` run, whose evals rows would compare against other held-out
+targets. The manifest's K and held-out sha256 refuse that reuse.
+
 ## eval-anything 0.2: how it is called
 
 `critic_handoff.evaluation.eval_checkpoint(cfg, adapter_path=None, llm=None, ...)` calls eval-anything's
@@ -494,8 +515,8 @@ src/critic_handoff/
   losses.py      opsd_backward (closed-form OPSD gradient, van | sq) + finalize_grads; value_loss; PPO: TODO stub
   train_opsd.py  Phase A: LoRA policy, teacher = adapter off, the training loop, probes, evals, resume
   critic.py      ValueModel: adapter "v" + value head on the backbone (co-resident with the policy adapter)
-  train_critic.py  the critic: train_on_items, replay, LR selection, final evaluation, decision, Hub sync
-  stats.py       explained variance, Spearman, binomial noise ceiling, TD deltas, bins, calibration
+  train_critic.py  the critic: train_on_items, replay, manifests, LR selection, final evaluation, decision, Hub
+  stats.py       explained variance, MSE/MAE, OLS, Spearman, noise ceiling, TD deltas and advantages, bins
   checkpoint.py  PEFT adapters and atomic resume/fork states (optimizer, scheduler, RNG)
   evaluation.py  eval_checkpoint (eval-anything quick_eval), sandbox policy for code evals
   platform.py    cuda vs rocm, GPU name

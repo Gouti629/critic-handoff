@@ -12,8 +12,9 @@ Every number is in configs/critic.yaml. The pipeline:
      critic_heldout prompt from the fork adapter, graded in the GradingPool -> heldout_pK.parquet, p_hat_K
   3. per LR, a chronological replay of the window (critic.ValueModel, train_on_items): each rollout step's
      training prompts shuffled into minibatches_per_step minibatches, each prompt with all of its rollouts, 1
-     epoch; online metrics from each minibatch's own forward pass, before its update, so out of sample;
-     checkpoint, validation and held-out EVs and a resume state every checkpoint_every rollout steps
+     epoch; online_pre_update_ metrics from each minibatch's own forward pass, before its update (progressive
+     validation on the training stream); checkpoint, validation and held-out EVs and a resume state every
+     checkpoint_every rollout steps; manifest.json records what the LR directory's results depend on
   4. selection: the lowest final validation token MSE, the smaller LR within selection_tolerance (never the
      held-out prompts)
   5. final evaluation of the selected critic on heldout_pK -> critic_eval.json
@@ -38,7 +39,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -74,9 +75,13 @@ CHECKPOINTS = "checkpoints"
 RESUME = "resume"
 SELECTION = "selection.json"
 CRITIC_EVAL = "critic_eval.json"
+MANIFEST = "manifest.json"  # per LR directory: what its results depend on (Replay.check_manifest)
+# A finished or resumable LR directory is refused if any of these changed since it started (git diff vs HEAD).
+CRITIC_CODE = tuple(f"src/critic_handoff/{name}" for name in
+                    ("critic.py", "train_critic.py", "losses.py", "stats.py", "scoring.py", "batching.py"))
 EVAL_SPEEDUP = 3.0  # projections: a no-grad forward vs a checkpointed forward + backward, per token
-ROLLOUT_COLUMNS = ("step", "prompt_id", "sample_idx", "student_prompt_ids", "completion_token_ids", "reward",
-                   "truncated", "student_logprob_sampled", "teacher_logprob_sampled")
+ROLLOUT_COLUMNS = ("step", "prompt_id", "sample_idx", "source", "student_prompt_ids", "completion_token_ids",
+                   "reward", "truncated", "student_logprob_sampled", "teacher_logprob_sampled")
 LOCAL_ONLY = ("*.tmp/**", "**/*.tmp/**", "*.old/**", "**/*.old/**")  # never uploaded
 # critic.* settings that do not change a replay's trajectory: a resume may change them.
 OPERATIONAL_KEYS = ("trunk_root", "out_root", "smoke_root", "window", "fork_step", "lrs", "micro_batch_tokens",
@@ -85,6 +90,7 @@ OPERATIONAL_KEYS = ("trunk_root", "out_root", "smoke_root", "window", "fork_step
                     "relative_bins", "calibration_bins", "smoke")
 _OOM = tuple(e for e in {getattr(torch, "OutOfMemoryError", None), getattr(torch.cuda, "OutOfMemoryError", None)}
              if e is not None)
+_MISSING = object()
 
 
 class ResumeError(RuntimeError):
@@ -169,12 +175,15 @@ def validate_config(cfg: Mapping) -> None:
     number("lr", 0, strict=True, where=sm, prefix="critic.smoke")
 
 
-def config_hash(cfg: Mapping) -> str:
+def config_payload(cfg: Mapping) -> dict:
     """What shapes a replay: model, LoRA, data pins, PROMPT_VERSION and critic.* outside OPERATIONAL_KEYS."""
     cc = {k: v for k, v in cfg["critic"].items() if k not in OPERATIONAL_KEYS}
-    payload = {"model": cfg["model"], "lora": cfg["lora"], "revisions": config_revisions(cfg), "critic": cc,
-               "prompt_version": prompts.PROMPT_VERSION}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+    return {"model": cfg["model"], "lora": cfg["lora"], "revisions": config_revisions(cfg), "critic": cc,
+            "prompt_version": prompts.PROMPT_VERSION}
+
+
+def config_hash(cfg: Mapping) -> str:
+    return hashlib.sha256(json.dumps(config_payload(cfg), sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
 
 def parse_window(text: str) -> tuple[int, int]:
@@ -281,17 +290,49 @@ def make_plan(cfg: Mapping, run: str, *, window: tuple[int, int] | None = None, 
 
 
 def trunk_identity(trunk_dir: Path, run: str) -> dict:
-    """arm, seed and resolved config of the Phase A trunk, from its run_meta.json (or the run name <arm>-s<seed>)."""
+    """arm, seed, resolved config, git info and Phase A config hash of the trunk, from its run_meta.json (or arm
+    and seed from the run name <arm>-s<seed>)."""
     stage = (runmeta.read_run_meta(trunk_dir).get("stages") or {}).get(train_opsd.STAGE) or {}
     tc = (stage.get("config") or {}).get("train") or {}
     if "seed" in tc:
         return {"arm": tc.get("arm"), "seed": int(tc["seed"]), "config": stage.get("config"),
-                "git": stage.get("git"), "source": "run_meta.json"}
+                "git": stage.get("git"), "phaseA_config_hash": (stage.get(train_opsd.STAGE) or {}).get("config_hash"),
+                "source": "run_meta.json"}
     arm, sep, seed = run.rpartition("-s")
     if not (sep and seed.isdigit()):
         raise ValueError(f"cannot tell the trunk seed of {run!r}: no {trunk_dir / runmeta.RUN_META} and the run name "
                          "is not <arm>-s<seed>")
-    return {"arm": arm, "seed": int(seed), "config": None, "git": None, "source": "run name"}
+    return {"arm": arm, "seed": int(seed), "config": None, "git": None, "phaseA_config_hash": None,
+            "source": "run name"}
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run_identity(cfg: Mapping, plan: Plan, trunk: Mapping, steps: Mapping[int, tuple[list, list]]) -> dict:
+    """What an LR directory's results depend on, besides its LR and the critic code (manifest.json): the config,
+    run, window and K, the trunk (arm, seed, git commit, Phase A config hash), the window's rollout files (sha256
+    over each file's sha256, in step order), the validation split (sorted validation prompt ids) and the held-out
+    targets (sha256 of heldout_pK.parquet)."""
+    train_data = hashlib.sha256()
+    for s in range(plan.window[0], plan.window[1] + 1):
+        train_data.update(file_sha256(rollout_path(plan.trunk_dir, s)).encode("ascii"))
+    val_ids = sorted({it["prompt_id"] for _, val in steps.values() for it in val})
+    return {
+        "config_hash": config_hash(cfg), "config": config_payload(cfg),
+        "run": plan.run, "window": list(plan.window), "k": plan.k,
+        "trunk": {"arm": trunk.get("arm"), "seed": trunk["seed"], "git_commit": (trunk.get("git") or {}).get("commit"),
+                  "phaseA_config_hash": trunk.get("phaseA_config_hash")},
+        "train_data_sha256": train_data.hexdigest(),
+        "val_prompt_ids_sha256": hashlib.sha256(json.dumps(val_ids).encode("utf-8")).hexdigest(),
+        "n_val_prompts": len(val_ids),
+        "heldout_sha256": file_sha256(plan.heldout_path),
+    }
 
 
 def check_same_model_and_lora(cfg: Mapping, trunk: Mapping) -> None:
@@ -329,20 +370,36 @@ def load_rollout_step(path: Path, step: int) -> list[dict]:
         if s is not None and t is not None and len(s) == len(t) == n:
             r = np.asarray(t, dtype=np.float32) - np.asarray(s, dtype=np.float32)
         items.append({"step": step, "prompt_id": row["prompt_id"], "sample_idx": row.get("sample_idx"),
-                      "student_prompt_ids": list(row["student_prompt_ids"]),
+                      "source": row.get("source"), "student_prompt_ids": list(row["student_prompt_ids"]),
                       "completion_token_ids": list(row["completion_token_ids"]), "reward": int(row["reward"]),
                       "truncated": bool(row.get("truncated")), "r": r})
     return items
 
 
+def rollout_path(trunk_dir: Path, step: int) -> Path:
+    return trunk_dir / train_opsd.ROLLOUTS_DIR / f"{train_opsd.step_name(step)}.parquet"
+
+
 def load_window(trunk_dir: Path, window: tuple[int, int]) -> dict[int, list[dict]]:
+    """The window's rollout steps. Refuses a window where a prompt appears in more than one step: the per-step
+    validation split would no longer be prompt-disjoint (Phase A's order repeats a prompt only in a later epoch)."""
     lo, hi = window
     out = {}
     for s in range(lo, hi + 1):
-        path = trunk_dir / train_opsd.ROLLOUTS_DIR / f"{train_opsd.step_name(s)}.parquet"
+        path = rollout_path(trunk_dir, s)
         if not path.is_file():
             raise FileNotFoundError(f"{path} is missing (pull it with --hf_repo, or check the window)")
         out[s] = load_rollout_step(path, s)
+    steps_of: dict[str, set[int]] = defaultdict(set)
+    for s, items in out.items():
+        for it in items:
+            steps_of[it["prompt_id"]].add(s)
+    repeated = {pid: sorted(steps) for pid, steps in sorted(steps_of.items()) if len(steps) > 1}
+    if repeated:
+        shown = ", ".join(f"{pid} (steps {steps})" for pid, steps in list(repeated.items())[:5])
+        raise ValueError(f"{len(repeated)} prompts appear in more than one rollout step of window {lo}-{hi}: {shown}. "
+                         "Each prompt must be in exactly one step, or the per-step validation split is not "
+                         "prompt-disjoint; refusing this window.")
     return out
 
 
@@ -476,38 +533,62 @@ def _minibatch_backward(value_model: ValueModel, items: Sequence[Mapping], max_t
     return values, sse, n_valid, len(batches)
 
 
-def online_metrics(items: Sequence[Mapping], values: Sequence[np.ndarray]) -> dict:
-    """Out-of-sample metrics of a rollout step from V computed before each minibatch's own update.
-
-    ev_token: EV of V(s_t) vs R pooled over the step's tokens. ev_v0: EV of V(s_0) vs the mean reward of the
-    prompt's rollouts in the step. H5 (credit agreement): Spearman(r_t, delta_t) pooled over tokens, and the mean of
-    per-sequence Spearman, r_t = teacher - student log-prob of the sampled token, delta_t = TD error (stats.td_deltas).
-    """
-    kept = [(it, v) for it, v in zip(items, values) if v is not None and len(v)]
-    out = {"loss": None, "ev_token": None, "ev_v0": None, "v_mean": None, "h5_spearman_pooled": None,
-           "h5_spearman_seq_mean": None, "h5_n_seq": 0}
-    if not kept:
-        return out
-    R_tok = np.concatenate([np.full(len(v), float(it["reward"])) for it, v in kept])
-    V_tok = np.concatenate([np.asarray(v, dtype=np.float64) for _, v in kept])
+def ev_v0(items: Sequence[Mapping], values: Sequence[np.ndarray | None]) -> float | None:
+    """EV of V(s_0) (each item's first value) against the mean reward of its prompt's rollouts among ``items``."""
     by_prompt: dict[str, list[float]] = defaultdict(list)
     for it in items:
         by_prompt[it["prompt_id"]].append(float(it["reward"]))
-    prompt_mean = {pid: float(np.mean(r)) for pid, r in by_prompt.items()}
-    out.update(loss=stats.mse(R_tok, V_tok), ev_token=stats.explained_variance(R_tok, V_tok),
-               v_mean=float(V_tok.mean()),
-               ev_v0=stats.explained_variance([prompt_mean[it["prompt_id"]] for it, _ in kept],
-                                              [float(v[0]) for _, v in kept]))
-    with_r = [(it, v) for it, v in kept if it.get("r") is not None and len(it["r"]) == len(v)]
-    if with_r:
-        deltas = [stats.td_deltas(v, it["reward"]) for it, v in with_r]
-        out["h5_spearman_pooled"] = stats.spearman(np.concatenate([it["r"] for it, _ in with_r]),
-                                                   np.concatenate(deltas))
-        per_seq = [stats.spearman(it["r"], d) for (it, _), d in zip(with_r, deltas)]
-        per_seq = [x for x in per_seq if x is not None]
-        out["h5_spearman_seq_mean"] = float(np.mean(per_seq)) if per_seq else None
-        out["h5_n_seq"] = len(per_seq)
+    kept = [(it, v) for it, v in zip(items, values) if v is not None and len(v)]
+    return stats.explained_variance([float(np.mean(by_prompt[it["prompt_id"]])) for it, _ in kept],
+                                    [float(v[0]) for _, v in kept])
+
+
+def credit_agreement(items: Sequence[Mapping], values: Sequence[np.ndarray | None]) -> dict:
+    """H5, two views of how V's credit agrees with the teacher's r_t (teacher - student log-prob of the sampled
+    token), over the items that have r:
+      td:  Spearman(r_t, delta_t), delta_t the TD error (stats.td_deltas)
+      adv: Spearman(r_t, A_t), A_t = R - V(s_t), the sum of delta_j for j >= t (stats.td_advantages)
+    Each pooled over all tokens, and as the mean of per-sequence Spearman over the n_seq sequences where it is
+    defined (a constant vector has none: stats.spearman gives None)."""
+    pairs = [(it, v) for it, v in zip(items, values)
+             if v is not None and len(v) and it.get("r") is not None and len(it["r"]) == len(v)]
+    out: dict = {}
+    for view, signal in (("td", stats.td_deltas), ("adv", stats.td_advantages)):
+        x = [signal(v, it["reward"]) for it, v in pairs]
+        per_seq = [rho for rho in (stats.spearman(it["r"], xi) for (it, _), xi in zip(pairs, x)) if rho is not None]
+        out[f"{view}_spearman_pooled"] = (stats.spearman(np.concatenate([it["r"] for it, _ in pairs]),
+                                                         np.concatenate(x)) if pairs else None)
+        out[f"{view}_spearman_seq_mean"] = float(np.mean(per_seq)) if per_seq else None
+        out[f"{view}_n_seq"] = len(per_seq)
     return out
+
+
+ONLINE = "online_pre_update_"
+
+
+def online_metrics(items: Sequence[Mapping], values: Sequence[np.ndarray | None]) -> dict:
+    """A rollout step's metrics from the V each minibatch computed before its own update, keys prefixed ONLINE.
+
+    Progressive validation on the training stream: each prompt is scored before the critic has trained on it, but
+    these are training prompts, not the held-out set. token_mse / token_ev: V(s_t) against R over the step's
+    tokens; ev_v0 (ev_v0); v_mean; the two H5 views (credit_agreement) over all rollouts, and per rollout source
+    (gsm8k / math, the rollout's source column) in h5_by_source.
+    """
+    kept = [(it, v) for it, v in zip(items, values) if v is not None and len(v)]
+    out: dict = {"token_mse": None, "token_ev": None, "ev_v0": None, "v_mean": None}
+    if kept:
+        R = np.concatenate([np.full(len(v), float(it["reward"])) for it, v in kept])
+        V = np.concatenate([np.asarray(v, dtype=np.float64) for _, v in kept])
+        out.update(token_mse=stats.mse(R, V), token_ev=stats.explained_variance(R, V), v_mean=float(V.mean()),
+                   ev_v0=ev_v0(items, values))
+    out.update(credit_agreement(items, values))
+    by_source: dict[str, list[int]] = defaultdict(list)
+    for i, it in enumerate(items):
+        if it.get("source") is not None:
+            by_source[it["source"]].append(i)
+    out["h5_by_source"] = {src: credit_agreement([items[i] for i in idx], [values[i] for i in idx])
+                           for src, idx in sorted(by_source.items())}
+    return {ONLINE + key: value for key, value in out.items()}
 
 
 def prompt_minibatches(items: Sequence[Mapping], minibatches: int, seed: int) -> list[list[int]]:
@@ -538,11 +619,11 @@ def train_on_items(value_model: ValueModel, optimizer, scheduler, items: Sequenc
     ``minibatches``, the empty groups are skipped. Per minibatch, inside value_model.activated() (forward AND
     backward): forward with grad and masked-MSE backward per token-budget micro-batch; then the deferred
     normalization by the minibatch's valid tokens (exact however it is split), clip (pre-clip norm logged), AdamW,
-    scheduler. The online metrics (ev_token, ev_v0, H5) come from those same forward passes, before the
+    scheduler. The online_pre_update_ metrics (online_metrics) come from those same forward passes, before the
     minibatch's update. No prompt spans two minibatches, so every rollout's V is computed before any update on its
-    prompt and the metrics are out of sample; split by rollout, a prompt's rollouts in later minibatches would be
-    scored after training on its other rollouts. A CUDA OOM discards the minibatch's partial gradient, halves
-    ``budget`` and redoes the minibatch.
+    prompt: progressive validation on the training stream (split by rollout, a prompt's rollouts in later
+    minibatches would be scored after training on its other rollouts). A CUDA OOM discards the minibatch's partial
+    gradient, halves ``budget`` and redoes the minibatch.
     """
     params = value_model.parameters()
     groups = prompt_minibatches(items, minibatches, seed)
@@ -646,21 +727,92 @@ def heldout_schema():
     return pa.schema([f for f in train_opsd.rollout_schema() if f.name not in skip])
 
 
-def heldout_ready(plan: Plan, expected_ids: Sequence[str]) -> bool:
-    """heldout_pK.parquet exists, was sampled with this fork adapter, and has every prompt x sample."""
+def heldout_manifest(cfg: Mapping, plan: Plan, trunk: Mapping, records: Sequence[Mapping]) -> dict:
+    """What heldout_pK.parquet depends on. generate_heldout stores it in heldout_pK.json; heldout_ready compares."""
+    s = cfg["sampling"]
+    heldout = runmeta.read_json(resolve_path(cfg["critic"]["heldout_file"])) or {}
+    ids = [r["id"] for r in records]
+    return {
+        "adapter_sha256": rollout.adapter_sha256(plan.adapter_dir),
+        "model": {"name": cfg["model"]["name"], "revision": cfg["model"]["revision"]},  # the tokenizer's revision too
+        "prompt_version": prompts.PROMPT_VERSION, "prompt_fingerprint": prompts.prompt_fingerprint(),
+        "sampling": {"temperature": s["temperature"], "top_p": s["top_p"], "max_new_tokens": s["max_new_tokens"],
+                     "enable_thinking": cfg["model"]["enable_thinking"]},
+        "seed_inputs": {"trunk_seed": trunk["seed"], "k": plan.k},  # heldout_seed(trunk seed, K, prompt id)
+        "grader_id": grading.grader_id(), "grading_timeout_s": cfg["grading"]["timeout_s"],
+        "heldout_revisions": heldout.get("revisions"),
+        "critic_heldout_ids_sha256": hashlib.sha256(json.dumps(ids).encode("utf-8")).hexdigest(),
+        "n_prompts": len(ids), "n_samples": plan.heldout_samples,
+    }
+
+
+def changed_fields(saved: Mapping, now: Mapping, prefix: str = "") -> list[str]:
+    """'key: saved X, now Y' for every dotted key whose value differs between two manifests (or is on one side
+    only). ``now`` goes through JSON first, as the saved side did."""
+    now = json.loads(json.dumps(now, default=str))
+    out = []
+    for key in sorted(set(saved) | set(now), key=str):
+        a, b = saved.get(key, _MISSING), now.get(key, _MISSING)
+        if isinstance(a, Mapping) and isinstance(b, Mapping):
+            out += changed_fields(a, b, f"{prefix}{key}.")
+        elif a != b:
+            shown = ["nothing" if x is _MISSING else repr(x) for x in (a, b)]
+            out.append(f"{prefix}{key}: saved {shown[0]}, now {shown[1]}")
+    return out
+
+
+def heldout_row_problems(rows: Sequence[Mapping], expected_ids: Sequence[str], n_samples: int,
+                         critic_heldout_ids: set[str], adapter_sha: str) -> list[str]:
+    """Why heldout_pK.parquet's rows are not exactly sample_idx 0..n_samples-1, once each, of every expected prompt
+    (no other prompts, all of them critic_heldout prompts, all sampled with the fork adapter)."""
+    by_prompt: dict[str, list] = defaultdict(list)
+    for row in rows:
+        by_prompt[row["prompt_id"]].append(row["sample_idx"])
+    problems = []
+    outside = sorted(set(by_prompt) - set(critic_heldout_ids))
+    if outside:
+        problems.append(f"{len(outside)} prompts that are not critic_heldout prompts: {outside[:5]}")
+    extra = sorted(set(by_prompt) - set(expected_ids) - set(outside))
+    if extra:
+        problems.append(f"{len(extra)} prompts this run does not use: {extra[:5]}")
+    missing = [pid for pid in expected_ids if pid not in by_prompt]
+    if missing:
+        problems.append(f"{len(missing)} prompts missing: {missing[:5]}")
+    want = set(range(n_samples))
+    bad = []
+    for pid in expected_ids:
+        if pid in by_prompt:
+            counts = Counter(by_prompt[pid])
+            dup = sorted((i for i, c in counts.items() if c > 1), key=str)
+            lost, stray = sorted(want - set(counts)), sorted(set(counts) - want, key=str)
+            if dup or lost or stray:
+                bad.append(f"{pid} (duplicated {dup}, missing {lost}, out of range {stray})")
+    if bad:
+        problems.append(f"{len(bad)} prompts without exactly sample_idx 0..{n_samples - 1}: {'; '.join(bad[:5])}")
+    adapters = {row.get("adapter_id") for row in rows}
+    if rows and adapters != {adapter_sha}:
+        problems.append(f"rows sampled with adapters {sorted(map(str, adapters))[:3]}, expected {adapter_sha}")
+    return problems
+
+
+def heldout_ready(cfg: Mapping, plan: Plan, trunk: Mapping, records: Sequence[Mapping]) -> bool:
+    """heldout_pK.parquet can be reused: the manifest in heldout_pK.json equals heldout_manifest() and the rows pass
+    heldout_row_problems. Otherwise logs what changed and returns False: the caller regenerates it (~5 min)."""
     import pyarrow.parquet as pq
 
     if not plan.heldout_path.is_file() or not (plan.adapter_dir / checkpoint.ADAPTER_WEIGHTS).is_file():
         return False
-    table = pq.read_table(plan.heldout_path, columns=["prompt_id", "adapter_id"])
-    sha = rollout.adapter_sha256(plan.adapter_dir)
-    if set(table.column("adapter_id").to_pylist()) != {sha}:
-        logger.warning("%s was sampled with another adapter than %s: regenerating", plan.heldout_path, plan.adapter_dir)
+    sidecar = runmeta.read_json(plan.heldout_path.with_suffix(".json")) or {}
+    expected = heldout_manifest(cfg, plan, trunk, records)
+    changed = changed_fields(sidecar.get("manifest") or {}, expected)
+    if changed:
+        logger.warning("%s: regenerating, these changed since it was made: %s", plan.heldout_path, "; ".join(changed))
         return False
-    ids = table.column("prompt_id").to_pylist()
-    if sorted(set(ids)) != sorted(expected_ids) or len(ids) != len(expected_ids) * plan.heldout_samples:
-        logger.warning("%s does not hold %d prompts x %d samples: regenerating", plan.heldout_path, len(expected_ids),
-                       plan.heldout_samples)
+    rows = pq.read_table(plan.heldout_path, columns=["prompt_id", "sample_idx", "adapter_id"]).to_pylist()
+    problems = heldout_row_problems(rows, [r["id"] for r in records], plan.heldout_samples,
+                                    {r["id"] for r in heldout_records(cfg)}, expected["adapter_sha256"])
+    if problems:
+        logger.warning("%s: regenerating, its rows are wrong: %s", plan.heldout_path, "; ".join(problems))
         return False
     return True
 
@@ -705,7 +857,8 @@ def generate_heldout(cfg: Mapping, plan: Plan, trunk: Mapping, records: Sequence
                "n_prompts": len(examples), "n_samples": plan.heldout_samples, "p_hat_k_mean": float(np.mean(list(
                    p_hat.values()))), "truncation_rate": float(np.mean([r["truncated"] for r in rows])),
                "grading": counts, "generation": outs.stats, "wall_seconds": round(time.perf_counter() - started, 1),
-               "created_at": runmeta.now_iso(), "p_hat_k": p_hat}
+               "created_at": runmeta.now_iso(), "manifest": heldout_manifest(cfg, plan, trunk, records),
+               "p_hat_k": p_hat}
     runmeta.atomic_write_json(plan.heldout_path.with_suffix(".json"), summary)
     logger.info("held-out targets: %d prompts x %d samples from %s, mean p_hat_K %.3f (truncation %.3f) -> %s",
                 len(examples), plan.heldout_samples, plan.adapter_dir, summary["p_hat_k_mean"],
@@ -730,6 +883,7 @@ def load_heldout(plan: Plan, records: Sequence[Mapping]) -> dict:
         "prompt_ids": [list(by_prompt[pid][0]["student_prompt_ids"]) for pid in ids],
         "p_hat_k": np.array([np.mean([row["reward"] for row in by_prompt[pid]]) for pid in ids], dtype=np.float64),
         "p_hat_base": np.array([float(r["p_hat"]) if r.get("p_hat") is not None else np.nan for r in records]),
+        "sources": [r.get("source") for r in records], "levels": [r.get("level") for r in records],
         "n_samples": plan.heldout_samples,
     }
 
@@ -792,7 +946,7 @@ def outputs_missing(plan: Plan) -> list[str]:
     for lr in plan.lrs:
         rel = f"{window_rel}/{lr_name(lr)}"
         if not (plan.lr_dir(lr) / METRICS).is_file():
-            out += [f"{rel}/{METRICS}", f"{rel}/{EVALS}", f"{rel}/{RESUME}/**",
+            out += [f"{rel}/{METRICS}", f"{rel}/{EVALS}", f"{rel}/{MANIFEST}", f"{rel}/{RESUME}/**",
                     f"{rel}/{CHECKPOINTS}/{train_opsd.step_name(plan.final_step)}/**"]
     return out
 
@@ -838,12 +992,54 @@ class Replay:
     heldout: dict
     hub: CriticHub
     budget: TokenBudget
+    identity: dict  # run_identity(): every LR's manifest.json holds it, with the LR
     full_grid_tokens: float | None = None  # smoke: projected training tokens of one full-window LR
     timings: dict = field(default_factory=dict)
 
     @property
     def cc(self) -> Mapping:
         return self.cfg["critic"]
+
+    def write_manifest(self, lr: float, lr_dir: Path) -> None:
+        git = runmeta.git_info()
+        runmeta.atomic_write_json(lr_dir / MANIFEST, {
+            "identity": {**self.identity, "lr": lr},
+            "code": {"commit": git.get("commit"), "dirty": git.get("dirty"), "later_commits": []},
+            "created_at": runmeta.now_iso()})
+
+    def check_manifest(self, lr: float, lr_dir: Path) -> None:
+        """Before a finished LR is reused or a stopped one resumed: its manifest.json must hold this run's identity
+        (run_identity + lr), and none of CRITIC_CODE may differ between the commit it started at and HEAD. A later
+        commit without such changes is allowed, logged and added to the manifest. Raises ResumeError otherwise."""
+        saved = runmeta.read_json(lr_dir / MANIFEST)
+        if not (isinstance(saved, Mapping) and isinstance(saved.get("identity"), Mapping)):
+            raise ResumeError(f"{lr_dir} holds finished or resumable outputs but no {MANIFEST}: nothing records which "
+                              f"config, trunk, data and held-out targets made them. Delete {lr_dir} to redo this LR.")
+        diffs = changed_fields(saved["identity"], {**self.identity, "lr": lr})
+        if diffs:
+            raise ResumeError(f"{lr_dir} was made from other inputs or settings: {'; '.join(diffs)}. Delete {lr_dir} "
+                              "to redo this LR, or change them back.")
+        code = dict(saved.get("code") or {})
+        recorded, now = code.get("commit"), runmeta.git_info().get("commit")
+        if not (recorded and now):
+            logger.warning("%s: cannot compare the critic code (commit recorded: %s, this checkout: %s)", lr_dir,
+                           recorded, now)
+            return
+        if recorded == now:
+            return
+        changed = runmeta.git_changed_files(recorded, CRITIC_CODE)
+        if changed is None:
+            raise ResumeError(f"{lr_dir} was started at commit {recorded}, which git cannot compare with this "
+                              f"checkout. Fetch that commit, or delete {lr_dir} to redo this LR.")
+        if changed:
+            raise ResumeError(f"the critic code changed since {lr_dir} was started at commit {recorded[:12]}: "
+                              f"{', '.join(changed)}. Delete {lr_dir} to redo this LR with this code, or check out "
+                              f"{recorded[:12]}.")
+        logger.warning("%s was started at commit %s; continuing at %s, which changes none of %s", lr_dir, recorded[:12],
+                       now[:12], ", ".join(Path(p).name for p in CRITIC_CODE))
+        if now not in code.get("later_commits", []):
+            code["later_commits"] = [*code.get("later_commits", []), now]
+            runmeta.atomic_write_json(lr_dir / MANIFEST, {**saved, "code": code, "updated_at": runmeta.now_iso()})
 
     @property
     def val_items(self) -> list[dict]:
@@ -872,13 +1068,15 @@ class Replay:
         v0 = predict_states(vm, self.heldout["prompt_ids"], self.budget)
         base = self.heldout["p_hat_base"]
         has_base = ~np.isnan(base)
+        report = v0_report(self.heldout["p_hat_k"], v0, self.heldout["sources"], self.heldout["levels"])
         row = {"step": step, "val_token_mse": stats.mse(R, V), "val_token_ev": stats.explained_variance(R, V),
-               "val_ev_v0": online_metrics(val, values)["ev_v0"], "val_n_rollouts": len(val),
-               "val_n_tokens": int(R.size), "heldout_ev_pK": stats.explained_variance(self.heldout["p_hat_k"], v0),
+               "val_ev_v0": ev_v0(val, values), "val_token_by_reward": token_errors_by_reward(R, V),
+               "val_n_rollouts": len(val), "val_n_tokens": int(R.size),
+               "heldout_ev_pK": stats.explained_variance(self.heldout["p_hat_k"], v0),
                "heldout_mse_pK": stats.mse(self.heldout["p_hat_k"], v0),
                "heldout_ev_base": stats.explained_variance(base[has_base], v0[has_base]),
-               "heldout_v0_mean": float(v0.mean()), "heldout_n_prompts": len(v0),
-               "checkpoint": f"{CHECKPOINTS}/{train_opsd.step_name(step)}",
+               "heldout_v0_mean": float(v0.mean()), **{f"heldout_v0_{k}_pK": v for k, v in report.items()},
+               "heldout_n_prompts": len(v0), "checkpoint": f"{CHECKPOINTS}/{train_opsd.step_name(step)}",
                "seconds": round(time.perf_counter() - started, 2), "finished_at": runmeta.now_iso()}
         return row
 
@@ -914,13 +1112,16 @@ class Replay:
         final = plan.final_step
         final_ckpt = lr_dir / CHECKPOINTS / train_opsd.step_name(final)
         done = [r for r in train_opsd.read_rows(lr_dir / EVALS) if r.get("step") == final]
-        if done and (final_ckpt / HEAD_WEIGHTS).is_file():
+        finished = bool(done) and (final_ckpt / HEAD_WEIGHTS).is_file()
+        state = checkpoint.read_state_meta(lr_dir / RESUME)
+        if finished or state is not None:
+            self.check_manifest(lr, lr_dir)  # before anything in it is reused, selection included
+        if finished:
             logger.info("%s: already done (final validation MSE %s)", lr_name(lr), _fmt(done[-1]["val_token_mse"]))
             return done[-1], None
         started = time.perf_counter()
         vm = build_value_model(self.cfg, lr_seed(self.trunk["seed"], lr))
         optimizer, scheduler = make_optimizer(self.cfg, vm, lr)
-        state = checkpoint.read_state_meta(lr_dir / RESUME)
         lo, hi = plan.window
         start = lo
         if state is not None:
@@ -932,6 +1133,7 @@ class Replay:
             logger.warning("%s has outputs but no resume state: starting this LR over", lr_dir)
         reset_lr_dir(lr_dir, lo, start)
         if start == lo:
+            self.write_manifest(lr, lr_dir)
             check_fresh_critic(vm, self.steps[lo][0], cc["head_init_bias"])
         rows: list[dict] = []
         ckpts = checkpoint_steps(plan.window, cc["checkpoint_every"])
@@ -948,9 +1150,10 @@ class Replay:
             data.append_jsonl(lr_dir / METRICS, [row])
             rows.append(row)
             clipped = f" ({row['clipped']} clipped)" if row["clipped"] else ""
-            logger.info("%s step %d/%d: online MSE %s EV %s EV(V0) %s H5 rho %s | grad %.3f%s | %d tokens %.1fs "
-                        "(%.0f tok/s, %d micro-batches)", lr_name(lr), s, hi, _fmt(row["loss"]),
-                        _fmt(row["ev_token"]), _fmt(row["ev_v0"]), _fmt(row["h5_spearman_pooled"]),
+            logger.info("%s step %d/%d: pre-update MSE %s EV %s EV(V0) %s H5 rho td %s adv %s | grad %.3f%s | "
+                        "%d tokens %.1fs (%.0f tok/s, %d micro-batches)", lr_name(lr), s, hi,
+                        _fmt(row[ONLINE + "token_mse"]), _fmt(row[ONLINE + "token_ev"]), _fmt(row[ONLINE + "ev_v0"]),
+                        _fmt(row[ONLINE + "td_spearman_pooled"]), _fmt(row[ONLINE + "adv_spearman_pooled"]),
                         max(row["grad_norm_preclip"] or [0.0]), clipped, row["n_input_tokens"], row["seconds"],
                         row["tokens_per_s"] or 0.0, row["n_micro_batches"])
             if len(rows) == 2:
@@ -1003,6 +1206,32 @@ def select_lr(final_mse: Mapping[float, float | None], tolerance: float) -> dict
             "rule": "lowest final validation token MSE; if several are within the tolerance of it, the smallest LR"}
 
 
+def v0_report(p_hat, v0, sources: Sequence, levels: Sequence) -> dict:
+    """Report-only numbers for V(s_0) against p_hat over held-out prompts (no gate, no thresholds): bias = mean
+    V(s_0) - mean p_hat, MAE, the OLS line p_hat = ols_intercept + ols_slope * V(s_0), and EV/MSE per source and
+    per MATH level (critic_heldout's source and level; GSM8K prompts have no level)."""
+    p, v = np.asarray(p_hat, dtype=np.float64), np.asarray(v0, dtype=np.float64)
+    slope, intercept = stats.ols(v, p)
+
+    def group(selected) -> dict:
+        sel = np.asarray(selected, dtype=bool)
+        return {"n_prompts": int(sel.sum()), "ev": stats.explained_variance(p[sel], v[sel]),
+                "mse": stats.mse(p[sel], v[sel])}
+
+    return {"bias": float(v.mean() - p.mean()) if v.size else None, "mae": stats.mae(p, v), "ols_slope": slope,
+            "ols_intercept": intercept,
+            "by_source": {s: group([x == s for x in sources]) for s in sorted({x for x in sources if x is not None})},
+            "by_level": {str(lv): group([x == lv for x in levels])
+                         for lv in sorted({x for x in levels if x is not None})}}
+
+
+def token_errors_by_reward(R, V) -> dict:
+    """Report-only: token-level MSE and MAE of V(s_t) against R, separately over rollouts with R = 0 and R = 1."""
+    R, V = np.asarray(R, dtype=np.float64), np.asarray(V, dtype=np.float64)
+    return {f"R={r}": {"n_tokens": int((R == r).sum()), "mse": stats.mse(R[R == r], V[R == r]),
+                       "mae": stats.mae(R[R == r], V[R == r])} for r in (0, 1)}
+
+
 def final_evaluation(replay: Replay, vm: ValueModel) -> dict:
     """critic_eval.json's numbers for one critic on the held-out rollouts (heldout_pK)."""
     cc, h = replay.cc, replay.heldout
@@ -1028,6 +1257,8 @@ def final_evaluation(replay: Replay, vm: ValueModel) -> dict:
         "ev_by_position": {"absolute": stats.ev_by_bin(abs_idx, abs_labels, R, V),
                            "relative": stats.ev_by_bin(rel_idx, rel_labels, R, V)},
         "calibration": stats.calibration(v0, p_k, cc["calibration_bins"]),
+        **{f"heldout_v0_{k}_pK": v for k, v in v0_report(p_k, v0, h["sources"], h["levels"]).items()},
+        "heldout_token_by_reward": token_errors_by_reward(R, V),
     }
 
 
@@ -1096,7 +1327,7 @@ def _heldout_subset(records: Sequence[Mapping], plan: Plan) -> list[dict]:
 def stage_heldout(cfg: Mapping, plan: Plan) -> int:
     trunk = trunk_identity(plan.trunk_dir, plan.run)
     records = _heldout_subset(heldout_records(cfg), plan)
-    if heldout_ready(plan, [r["id"] for r in records]):
+    if heldout_ready(cfg, plan, trunk, records):
         logger.info("%s is up to date", plan.heldout_path)
         return 0
     meta = runmeta.collect(cfg, stage=f"critic_heldout_p{plan.k}", with_platform=False)
@@ -1133,11 +1364,11 @@ def run_pipeline(cfg: Mapping, plan: Plan, *, config_path: str, overrides: Seque
                 plan.run, trunk["seed"], trunk["source"], plan.window[0], plan.window[1], n_train, n_val, plan.k)
 
     gen_seconds = 0.0
-    if not heldout_ready(plan, [r["id"] for r in records]):
+    if not heldout_ready(cfg, plan, trunk, records):
         t0 = time.perf_counter()
         _child_heldout(plan, config_path, overrides, allow_dirty)
         gen_seconds = time.perf_counter() - t0
-        if not heldout_ready(plan, [r["id"] for r in records]):
+        if not heldout_ready(cfg, plan, trunk, records):
             raise RuntimeError(f"{plan.heldout_path} is missing or incomplete after the held-out generation")
         if not plan.smoke:
             hub.upload(plan.out_dir, plan.out_dir.parent, f"critic {plan.run} held-out targets K={plan.k}",
@@ -1157,7 +1388,7 @@ def run_pipeline(cfg: Mapping, plan: Plan, *, config_path: str, overrides: Seque
     full_tokens = projected_full_window_tokens(plan, cc, steps) if plan.smoke else None
     replay = Replay(cfg=cfg, plan=plan, trunk=trunk, chash=chash, steps=steps, heldout=heldout, hub=hub,
                     budget=TokenBudget(cc["micro_batch_tokens"], cc["min_micro_batch_tokens"]),
-                    full_grid_tokens=full_tokens)
+                    identity=run_identity(cfg, plan, trunk, steps), full_grid_tokens=full_tokens)
     try:
         finals: dict[float, dict] = {}
         live: tuple[float, ValueModel] | None = None  # the last LR's critic, still on the GPU
@@ -1263,6 +1494,9 @@ def print_decision(report: Mapping) -> None:
         f"  EV_heldout (V(s_0) vs p_hat_K, {report['n_prompts']} prompts) = {_fmt(report['EV_heldout'])}   "
         f"noise ceiling {_fmt(report['noise_ceiling'])}   EV/ceiling {_fmt(report['ev_over_ceiling'])}   "
         f"EV vs base p_hat {_fmt(report['ev_vs_base_p_hat'])}",
+        f"  report only (no gate): bias {_fmt(report['heldout_v0_bias_pK'])}   MAE {_fmt(report['heldout_v0_mae_pK'])}"
+        f"   OLS p_hat_K = {_fmt(report['heldout_v0_ols_intercept_pK'])} + {_fmt(report['heldout_v0_ols_slope_pK'])}"
+        " x V(s_0)",
         f"  DECISION: {d['decision']}: {d['message']}",
         f"  next command: {d['next_command'] or '(none: see the decision)'}",
         "=" * 100, "",

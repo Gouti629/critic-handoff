@@ -1,9 +1,12 @@
 """Pure statistics for the critic (numpy, float64, no torch). A statistic that is undefined returns None.
 
 explained_variance   EV = 1 - Var(target - pred) / Var(target): 1 for perfect predictions, 0 for any constant
+mse / mae            mean squared / absolute error
+ols                  slope and intercept of the least-squares line y = intercept + slope * x
 binomial_noise_ceiling  the EV a perfect predictor of p reaches against p_hat estimated from n samples
 spearman             rank correlation, ties averaged
 td_deltas            delta_t = V(s_{t+1}) - V(s_t), last delta_{T-1} = R - V(s_{T-1}) (gamma = lambda = 1)
+td_advantages        A_t = R - V(s_t) = sum of delta_j for j = t..T-1 (gamma = lambda = 1)
 position_bins / relative_bins / ev_by_bin / calibration   the final evaluation's breakdowns
 """
 
@@ -43,6 +46,22 @@ def explained_variance(target, pred) -> float | None:
 def mse(target, pred) -> float | None:
     t, p = _pair(target, pred)
     return float(np.mean((t - p) ** 2)) if t.size else None
+
+
+def mae(target, pred) -> float | None:
+    t, p = _pair(target, pred)
+    return float(np.mean(np.abs(t - p))) if t.size else None
+
+
+def ols(x, y) -> tuple[float | None, float | None]:
+    """(slope, intercept) of the least-squares line y = intercept + slope * x; (None, None) with < 2 points or a
+    constant x."""
+    a, b = _pair(x, y)
+    # a flat x tested exactly: the variance of copies of a value like 0.483 is a rounding residue, not 0
+    if a.size < 2 or not float(np.ptp(a)) > 0:
+        return None, None
+    slope = float(np.mean((a - a.mean()) * (b - b.mean())) / a.var())
+    return slope, float(b.mean() - slope * a.mean())
 
 
 def binomial_noise_ceiling(p_hat, n: int) -> float | None:
@@ -98,6 +117,12 @@ def td_deltas(values, reward: float) -> np.ndarray:
         d[:-1] = v[1:] - v[:-1]
         d[-1] = float(reward) - v[-1]
     return d
+
+
+def td_advantages(values, reward: float) -> np.ndarray:
+    """A_t = R - V(s_t): with gamma = lambda = 1 and no intermediate rewards, the sum of td_deltas from t to the
+    end (the terminal one is R - V(s_{T-1}), as in td_deltas)."""
+    return float(reward) - _arr(values)
 
 
 def position_bins(positions, edges: Sequence[int]) -> tuple[np.ndarray, list[str]]:
