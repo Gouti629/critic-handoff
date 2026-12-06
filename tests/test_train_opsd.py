@@ -15,6 +15,7 @@ pytest.importorskip("peft")
 pq = pytest.importorskip("pyarrow.parquet")
 
 from conftest import (  # noqa: E402
+    DIRTY,
     EOS,
     FakeEngine,
     FakeGradingPool,
@@ -34,7 +35,8 @@ def make_pool(n=6):
 
 
 @pytest.fixture
-def env(phase_a_cfg, tmp_path, monkeypatch):
+def env(phase_a_cfg, tmp_path, monkeypatch, git_checkout):
+    """A tiny Phase A config with fake vLLM, grader, pool and model, and a clean git checkout under test."""
     install_fake_vllm(monkeypatch)
     monkeypatch.setattr(grading, "GradingPool", FakeGradingPool)
     monkeypatch.setattr(FakeGradingPool, "instances", [])
@@ -87,7 +89,7 @@ def env(phase_a_cfg, tmp_path, monkeypatch):
                         pool_file=str(files / "pool.jsonl"), heldout_file=str(files / "heldout.json"),
                         step0_eval=str(files / "step0.json"), exclude_ids=[])  # phaseA.yaml's id is not in this pool
     return SimpleNamespace(cfg=cfg, run_dir=tmp_path / "run", tmp_path=tmp_path, engines=engines,
-                           eval_calls=eval_calls, pool=pool, files=files, monkeypatch=monkeypatch)
+                           eval_calls=eval_calls, pool=pool, files=files, monkeypatch=monkeypatch, git=git_checkout)
 
 
 def _parquet(run_dir, s):
@@ -366,12 +368,62 @@ def test_resume_needs_the_same_grading_timeout_but_not_the_same_worker_count(env
     assert [r["step"] for r in read_rows(env.run_dir / "metrics.jsonl")] == [1, 2, 3, 4]
 
 
+def test_resume_needs_a_clean_tree_and_resume_history_keeps_every_start(env, caplog):
+    train_opsd.train(env.cfg)
+    first = env.git.head()
+    meta = checkpoint.read_state_meta(env.run_dir / "resume")
+    assert (meta["git_commit"], meta["git_dirty"]) == (first, False)  # the checkout the run started from
+    env.cfg["train"]["steps"] = 4
+    for how in DIRTY:  # modified, staged, untracked
+        env.git.make_dirty(how)
+        with pytest.raises(train_opsd.ResumeError, match="the git tree has uncommitted changes"):
+            train_opsd.train(env.cfg)
+        env.git.clean()
+    env.git.write("src/critic_handoff/losses.py", "# changed\n")  # another commit is only logged, never refused
+    second = env.git.commit("change losses.py")
+    caplog.clear()
+    train_opsd.train(env.cfg)
+    assert "changed under src/critic_handoff/: ['src/critic_handoff/losses.py']" in caplog.text
+    assert [r["step"] for r in read_rows(env.run_dir / "metrics.jsonl")] == [1, 2, 3, 4]
+    history = runmeta.read_run_meta(env.run_dir)["stages"]["phaseA"]["resume_history"]
+    assert [(h["start_step"], h["commit"], h["dirty"]) for h in history] == [(0, first, False), (3, second, False)]
+    assert all(h["started_at"] for h in history)  # the refused attempts never started
+
+    # a fresh start from a dirty tree runs (main's --allow_dirty) and records it; its state is never resumed
+    env.git.make_dirty("untracked")
+    env.cfg["run_dir"] = str(env.tmp_path / "dirty")
+    train_opsd.train(env.cfg)
+    assert checkpoint.read_state_meta(env.tmp_path / "dirty" / "resume")["git_dirty"] is True
+    env.git.clean()
+    env.cfg["train"]["steps"] = 5
+    with pytest.raises(train_opsd.ResumeError, match="started with uncommitted changes"):
+        train_opsd.train(env.cfg)
+
+
+def test_states_without_git_fields_resume_as_before_and_history_keeps_the_older_start(env):
+    train_opsd.train(env.cfg)
+    path = env.run_dir / "resume" / "state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    del state["git_commit"], state["git_dirty"]  # what 2666a3e wrote
+    path.write_text(json.dumps(state), encoding="utf-8")
+    meta_path = env.run_dir / "run_meta.json"
+    run_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    del run_meta["stages"]["phaseA"]["resume_history"]  # a run_meta from before the list existed
+    meta_path.write_text(json.dumps(run_meta), encoding="utf-8")
+    env.git.make_dirty("modified")  # no git fields: no clean-tree check, as before
+    env.cfg["train"]["steps"] = 4
+    train_opsd.train(env.cfg)
+    assert [r["step"] for r in read_rows(env.run_dir / "metrics.jsonl")] == [1, 2, 3, 4]
+    history = runmeta.read_run_meta(env.run_dir)["stages"]["phaseA"]["resume_history"]
+    assert [(h["start_step"], h["dirty"]) for h in history] == [(0, False), (3, True)]  # the older start survives
+
+
 def test_a_resume_state_written_by_a5c1e99_still_resumes_with_the_same_settings(env):
     train_opsd.train(env.cfg)
     path = env.run_dir / "resume" / "state.json"
     legacy = json.loads(path.read_text(encoding="utf-8"))
-    del legacy["hash_version"]  # what a5c1e99 wrote: no hash_version, the old formula's hash
-    legacy["config_hash"] = train_opsd.config_hash_v1(env.cfg)
+    del legacy["hash_version"], legacy["git_commit"], legacy["git_dirty"]  # what a5c1e99 wrote, with
+    legacy["config_hash"] = train_opsd.config_hash_v1(env.cfg)  # the old formula's hash
     path.write_text(json.dumps(legacy), encoding="utf-8")
     env.cfg["train"]["steps"] = 4
     env.cfg["grading"]["timeout_s"] = 30  # the old hash ignores it; run_meta.json recorded 10

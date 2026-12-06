@@ -174,15 +174,21 @@ e.g. more `train.steps`, `grading.num_workers`, or a smaller `train.micro_batch_
 error (`train_opsd.OPERATIONAL_KEYS`, each with a comment saying why it cannot change numbers beyond
 floating-point order). `grading.timeout_s` (which changes rewards) and `engine.extra_kwargs` are in the hash
 since its `hash_version` 2; a resume state without `hash_version` (a5c1e99 or earlier) still resumes if its
-old-formula hash matches and those two settings equal the ones in the run's `run_meta.json`. After losing the
-machine, run
+old-formula hash matches and those two settings equal the ones in the run's `run_meta.json`. Resume states also
+record the checkout (`git_commit`, `git_dirty`): one written from a tree with uncommitted changes is never
+resumed, and none is resumed while the tree has uncommitted changes. Another commit never blocks a resume; it is
+logged with the files it changed under `src/critic_handoff/`. States without these fields (2666a3e or earlier)
+resume as before. Every (re)start appends `{start_step, commit, dirty, started_at}` to `resume_history` in the
+stage's run_meta. After losing the machine, run
 `python scripts/hub_sync.py pull --repo <hf-user>/critic-handoff-runs --path phaseA/van-s0 --dest runs`, then
 the same command.
 
 **Clean tree.** `train_opsd.py` and `train_critic.py` refuse to start from uncommitted code (`git status
 --porcelain` not empty), so every result maps to a commit. `--allow_dirty` overrides it, and run_meta.json then
-records the porcelain status and `git diff HEAD --stat`. `*.log` is git-ignored, so a log that
-`... | tee van-s0.log` creates in the repo root before the script starts does not count.
+records the porcelain status and `git diff HEAD --stat`; it only allows fresh starts, though: neither script
+resumes a run or reuses an LR from a dirty tree, or one that started from a dirty tree. `*.log` is
+git-ignored, so a log that `... | tee van-s0.log` creates in the repo root before the script starts does not
+count.
 
 **The step-0 eval row.** `evals.jsonl` copies its step-0 row from `train.step0_eval` (default
 `data/phase0/summary_eval_step0.json`), but only if that eval used this run's model and revision, sampling (cap
@@ -302,11 +308,15 @@ run prints the same after its first 2 rollout steps. **Resume:** rerun the same 
 its `resume/` state, pulled from the Hub first if the machine was lost. Each LR directory's `manifest.json`
 records what its results depend on: the config hash and the settings behind it, run, window, K, LR, the trunk
 (arm, seed, git commit, Phase A config hash), a sha256 over the window's rollout files, the validation prompt
-ids and the held-out file's sha256, and the critic code commit. A finished LR is reused, or a stopped one
-resumed, only if all of these match and none of `critic.py`, `train_critic.py`, `losses.py`, `stats.py`,
-`scoring.py`, `batching.py` changed between that commit and HEAD (a later commit without such changes is
-logged and recorded). Anything else, a missing manifest included, stops the run with the differing fields:
-delete that LR directory to redo it.
+ids and the held-out file's sha256, and the critic code commit and whether the tree was clean. A finished LR is
+reused, or a stopped one resumed, only if all of these match, it started from a clean tree, the tree is clean
+now, and none of the code a replay or its resume runs (`train_critic.CRITIC_CODE`: `critic.py`,
+`train_critic.py`, `losses.py`, `stats.py`, `scoring.py`, `batching.py`, `train_opsd.py`, `checkpoint.py`,
+`config.py`, `platform.py`) changed between that commit and HEAD. A later commit touching any of them blocks
+resuming the LR: check out the recorded commit (`manifest.json` -> `code.commit`) to continue it. A later
+commit touching none of them is logged and recorded. Held-out generation code (`rollout.py`, `grading.py`,
+`prompts.py`, `data.py`) is not on the list: the held-out file's sha256 covers its output. Anything else, a
+missing manifest included, stops the run with the reason: delete that LR directory to redo it.
 
 ### Outputs
 

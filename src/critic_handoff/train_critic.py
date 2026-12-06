@@ -75,10 +75,23 @@ CHECKPOINTS = "checkpoints"
 RESUME = "resume"
 SELECTION = "selection.json"
 CRITIC_EVAL = "critic_eval.json"
+CRITIC_EVAL_PROMPTS = "critic_eval_prompts.parquet"  # per prompt: id, source, level, p_hat_K, base p_hat, V(s_0)
 MANIFEST = "manifest.json"  # per LR directory: what its results depend on (Replay.check_manifest)
-# A finished or resumable LR directory is refused if any of these changed since it started (git diff vs HEAD).
-CRITIC_CODE = tuple(f"src/critic_handoff/{name}" for name in
-                    ("critic.py", "train_critic.py", "losses.py", "stats.py", "scoring.py", "batching.py"))
+# The code a replay or its resume runs: a finished or resumable LR directory is refused if any of these differ between
+# the commit it started at and HEAD (check out that commit to continue it). Not listed: held-out generation-only
+# modules (rollout, grading, prompts, data's pool loading); the manifest holds heldout_pK.parquet's sha256 instead.
+CRITIC_CODE = tuple(f"src/critic_handoff/{name}" for name in (
+    "critic.py",        # ValueModel: adapter "v" and value head, the forward that gives V(s_t), save/load
+    "train_critic.py",  # the replay: data loading, validation split, minibatches, training step, resume
+    "losses.py",        # value_loss, normalize_grads
+    "stats.py",         # the metrics written into the LR directory (metrics.jsonl, evals.jsonl)
+    "scoring.py",       # load_model and prepare_inputs: how the base model is built and fed
+    "batching.py",      # token-budget micro-batches
+    "train_opsd.py",    # lora_config (adapter "v"), warmup_factor (scheduler), rollout paths, row resets on resume
+    "checkpoint.py",    # save_state / load_state / recover (resume states), adapter parameter names
+    "config.py",        # derive_seed: adapter-init, minibatch-shuffle and validation-split seeds; config loading
+    "platform.py",      # device(): where the model and every forward pass run
+))
 EVAL_SPEEDUP = 3.0  # projections: a no-grad forward vs a checkpointed forward + backward, per token
 ROLLOUT_COLUMNS = ("step", "prompt_id", "sample_idx", "source", "student_prompt_ids", "completion_token_ids",
                    "reward", "truncated", "student_logprob_sampled", "teacher_logprob_sampled")
@@ -1009,8 +1022,9 @@ class Replay:
 
     def check_manifest(self, lr: float, lr_dir: Path) -> None:
         """Before a finished LR is reused or a stopped one resumed: its manifest.json must hold this run's identity
-        (run_identity + lr), and none of CRITIC_CODE may differ between the commit it started at and HEAD. A later
-        commit without such changes is allowed, logged and added to the manifest. Raises ResumeError otherwise."""
+        (run_identity + lr), it must have started from a clean tree, the tree must be clean now, and none of
+        CRITIC_CODE may differ between the commit it started at and HEAD. A later commit without such changes is
+        allowed, logged and added to the manifest. Raises ResumeError otherwise."""
         saved = runmeta.read_json(lr_dir / MANIFEST)
         if not (isinstance(saved, Mapping) and isinstance(saved.get("identity"), Mapping)):
             raise ResumeError(f"{lr_dir} holds finished or resumable outputs but no {MANIFEST}: nothing records which "
@@ -1020,7 +1034,14 @@ class Replay:
             raise ResumeError(f"{lr_dir} was made from other inputs or settings: {'; '.join(diffs)}. Delete {lr_dir} "
                               "to redo this LR, or change them back.")
         code = dict(saved.get("code") or {})
-        recorded, now = code.get("commit"), runmeta.git_info().get("commit")
+        if code.get("dirty"):
+            raise ResumeError(f"{lr_dir} started with uncommitted changes; delete {lr_dir} to redo it (no commit "
+                              "records the code that made it).")
+        git = runmeta.git_info()
+        if git.get("dirty"):
+            raise ResumeError(f"the git tree has uncommitted changes, and {lr_dir} is reused or resumed only from a "
+                              f"clean tree: commit or stash them (or delete {lr_dir} to redo this LR).")
+        recorded, now = code.get("commit"), git.get("commit")
         if not (recorded and now):
             logger.warning("%s: cannot compare the critic code (commit recorded: %s, this checkout: %s)", lr_dir,
                            recorded, now)

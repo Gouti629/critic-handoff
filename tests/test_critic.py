@@ -21,8 +21,9 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("peft")
 pq = pytest.importorskip("pyarrow.parquet")
 
-from conftest import FakeEngine, FakeGradingPool, install_fake_vllm, load_script, make_tiny_qwen3  # noqa: E402
+from conftest import DIRTY, FakeEngine, FakeGradingPool, install_fake_vllm, load_script, make_tiny_qwen3  # noqa: E402
 from critic_handoff import (  # noqa: E402
+    checkpoint,
     data,
     grading,
     losses,
@@ -804,9 +805,10 @@ class LocalHub:
 
 
 @pytest.fixture
-def pipeline(tmp_path, monkeypatch, phase_a_cfg):
-    """A tiny critic config on disk, a fake trunk that exists only on a local 'Hub', and in-process stand-ins for
-    vLLM, grading, the train pool, the model and every subprocess (hub_sync.py and the held-out child)."""
+def pipeline(tmp_path, monkeypatch, phase_a_cfg, git_checkout):
+    """A tiny critic config on disk, a fake trunk that exists only on a local 'Hub', in-process stand-ins for vLLM,
+    grading, the train pool, the model and every subprocess (hub_sync.py and the held-out child), and a clean git
+    checkout under test (git_checkout) in place of this one."""
     import huggingface_hub
 
     install_fake_vllm(monkeypatch)
@@ -867,6 +869,7 @@ critic:
         "critic_heldout": [{"id": pid, "source": "gsm8k", "level": None, "p_hat": 0.125 * (i + 1)}
                            for i, pid in enumerate(HELDOUT_IDS)]}), encoding="utf-8")
     return SimpleNamespace(cfg=cfg, config=config, runs=runs, hub=hub, calls=calls, engines=engines, tmp_path=tmp_path,
+                           git=git_checkout,
                            args=["--config", str(config), "--run", "van-s0", "--hf_repo", "me/runs", "--allow_dirty"])
 
 
@@ -982,6 +985,78 @@ def test_smoke_mode_runs_one_lr_on_two_steps_and_projects_the_full_grid(pipeline
 
 
 # ------------------------------------------------------------------------------ manifests: what made what
+
+
+def _disconnect_at_rollout_step_2(monkeypatch):
+    real, count = train_critic.train_on_items, {"n": 0}
+
+    def train_on_items(*args, **kwargs):
+        count["n"] += 1
+        if count["n"] == 3:  # first LR, rollout step 2: right after the step-2 checkpoint and resume state
+            raise RuntimeError("simulated disconnect")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(train_critic, "train_on_items", train_on_items)
+    return real
+
+
+def test_a_later_commit_changing_listed_critic_code_blocks_resuming(pipeline, monkeypatch, caplog):
+    names = {Path(p).name for p in train_critic.CRITIC_CODE}
+    assert {"train_opsd.py", "checkpoint.py", "config.py"} <= names  # warmup_factor and lora_config, resume, seeds
+    assert not names & {"rollout.py", "grading.py", "prompts.py", "data.py"}  # held-out generation only
+    p = pipeline
+    source = resolve_path("src/critic_handoff/train_opsd.py").read_text(encoding="utf-8")
+    p.git.write("src/critic_handoff/train_opsd.py", source)
+    p.git.write("src/critic_handoff/rollout.py", "# held-out generation only\n")
+    recorded = p.git.commit("the code the critic starts from")
+    write_trunk(p.hub.root / "phaseA" / "van-s0", p.cfg, steps=range(4))
+    real = _disconnect_at_rollout_step_2(monkeypatch)
+    with pytest.raises(RuntimeError, match="simulated disconnect"):
+        train_critic.main(p.args)
+    monkeypatch.setattr(train_critic, "train_on_items", real)
+    lr_dir = p.runs / "critic" / "van-s0" / "w0-3" / "lr_0.01"
+    assert json.loads((lr_dir / "manifest.json").read_text(encoding="utf-8"))["code"]["commit"] == recorded
+
+    changed = source.replace("(epoch + 1) / warmup", "epoch / warmup")  # warmup_factor
+    assert changed != source
+    p.git.write("src/critic_handoff/train_opsd.py", changed)
+    p.git.commit("change warmup_factor")
+    caplog.clear()
+    assert train_critic.main(p.args) == 2  # the resume is refused, naming the file
+    assert "the critic code changed since" in caplog.text and "src/critic_handoff/train_opsd.py" in caplog.text
+    assert checkpoint.read_state_meta(lr_dir / "resume")["next_step"] == 2  # untouched
+
+    p.git.git("checkout", "-q", recorded)  # the recorded commit (what the README says to do): it resumes
+    assert train_critic.main(p.args) == 0
+    assert [r["rollout_step"] for r in read_rows(lr_dir / "metrics.jsonl")] == [0, 1, 2, 3]
+    p.git.write("src/critic_handoff/rollout.py", "# changed\n")  # a later commit outside CRITIC_CODE
+    p.git.commit("change rollout.py")
+    caplog.clear()
+    assert train_critic.main(p.args) == 0 and "changes none of critic.py" in caplog.text  # reused, logged
+
+
+def test_dirty_trees_never_reuse_or_resume_a_critic_lr(pipeline, caplog):
+    p = pipeline
+    write_trunk(p.hub.root / "phaseA" / "van-s0", p.cfg, steps=range(4))
+    assert train_critic.main(p.args) == 0
+    for how in DIRTY:  # a clean-started LR directory is not reused from a dirty tree (even with --allow_dirty)
+        p.git.make_dirty(how)
+        caplog.clear()
+        assert train_critic.main(p.args) == 2, how
+        assert "the git tree has uncommitted changes" in caplog.text, how
+        p.git.clean()
+    assert train_critic.main(p.args) == 0  # clean again: reused
+
+    # a fresh start from a dirty tree runs (--allow_dirty) and says so; its LR directories are never reused
+    p.git.make_dirty("staged")
+    dirty_run = [*p.args, f"critic.out_root={(p.runs / 'dirty').as_posix()}"]
+    assert train_critic.main(dirty_run) == 0
+    lr_dir = p.runs / "dirty" / "van-s0" / "w0-3" / "lr_0.01"
+    assert json.loads((lr_dir / "manifest.json").read_text(encoding="utf-8"))["code"]["dirty"] is True
+    p.git.clean()
+    caplog.clear()
+    assert train_critic.main(dirty_run) == 2
+    assert f"{lr_dir} started with uncommitted changes; delete {lr_dir} to redo" in caplog.text
 
 
 def test_heldout_row_checks_find_duplicate_missing_and_foreign_samples():
