@@ -40,6 +40,8 @@ critic:
   position_bins: [0, 1, 16, 64, 256, 1024, 2048]  # EV by absolute position: [0], [1,16), ..., [1024,2048]
   relative_bins: 10             # EV by relative position t/T: deciles
   calibration_bins: 10          # equal-count bins of V(s_0): mean V vs mean p_hat_K
+  bootstrap_replicates: 10000   # report-only: prompt-level percentile bootstrap CIs (2.5/97.5) of EV_heldout, MSE
+  bootstrap_seed: 0             #   fixed and recorded in critic_eval.json
   smoke:                        # --smoke: an end-to-end A100 check in ~10 min (runs/critic_smoke, no push)
     steps: 2                    # rollout steps from the window's start
     lr: 3.0e-5                  # one LR (or the first of --lrs)

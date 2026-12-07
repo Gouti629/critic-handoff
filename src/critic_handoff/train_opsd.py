@@ -660,12 +660,15 @@ def _v1_state_diffs(run_dir: Path, cfg: Mapping, meta: Mapping) -> list[str]:
     return diffs
 
 
-def resume_point(run_dir: Path, cfg: Mapping, *, arm: str, seed: int, chash: str,
-                 pool_fingerprint: str) -> dict | None:
+def resume_point(run_dir: Path, cfg: Mapping, *, arm: str, seed: int, chash: str, pool_fingerprint: str,
+                 git: Mapping | None = None) -> dict | None:
     """The resume state's meta, or None if there is none. Raises ResumeError if it cannot continue this run.
 
     The state's config_hash must equal ``chash`` (its hash_version, HASH_VERSION). A state without hash_version was
-    written by a5c1e99 or earlier: see _v1_state_diffs."""
+    written by a5c1e99 or earlier: see _v1_state_diffs. A state that records its checkout (git_commit, git_dirty)
+    continues only if it was written from a clean tree and ``git`` (this checkout) is clean too; a different commit
+    is only logged, with the files it changes under src/critic_handoff/. States without those fields (2666a3e or
+    earlier) resume as before."""
     meta = checkpoint.read_state_meta(run_dir / RESUME_DIR)
     if meta is None:
         return None
@@ -682,11 +685,38 @@ def resume_point(run_dir: Path, cfg: Mapping, *, arm: str, seed: int, chash: str
         raise ResumeError(f"refusing to resume from {run_dir / RESUME_DIR}: {'; '.join(diffs)}. A resume continues "
                           "the same run (arm, seed, pool and every setting outside train_opsd.OPERATIONAL_KEYS). "
                           "Use a new run_dir, or delete resume/ to start over.")
+    if "git_dirty" in meta:
+        git = git or {}
+        if meta["git_dirty"]:
+            raise ResumeError(f"refusing to resume from {run_dir / RESUME_DIR}: it was written by a run started with "
+                              "uncommitted changes, so no commit records its code. Delete resume/ to start over.")
+        if git.get("dirty"):
+            raise ResumeError(f"refusing to resume from {run_dir / RESUME_DIR}: the git tree has uncommitted changes. "
+                              "A resume continues only from a clean tree: commit or stash them.")
+        then, now = meta.get("git_commit"), git.get("commit")
+        if then and now and then != now:
+            changed = runmeta.git_changed_files(then, ["src/critic_handoff"])
+            logger.warning("resuming %s, written at commit %s, at commit %s; changed under src/critic_handoff/: %s",
+                           run_dir / RESUME_DIR, then[:12], now[:12],
+                           "unknown (git cannot compare the commits)" if changed is None else changed or "nothing")
     if version is None:
         logger.warning("%s has no hash_version (written by a5c1e99 or earlier): accepted, since its config hash "
                        "(old formula) matches and %s equal the run's run_meta.json; new states record hash_version "
                        "%d", run_dir / RESUME_DIR, ", ".join(HASHED_SINCE_V2), HASH_VERSION)
     return meta
+
+
+def start_history(run_dir: Path) -> list[dict]:
+    """The earlier (re)starts of this run, from its run_meta.json: the resume_history list, or for a run_meta written
+    before that list existed, the one start it describes. Each is {start_step, commit, dirty, started_at}."""
+    prev = (runmeta.read_run_meta(run_dir).get("stages") or {}).get(STAGE)
+    if not isinstance(prev, Mapping):
+        return []
+    if "resume_history" in prev:
+        return list(prev["resume_history"] or [])
+    git = prev.get("git") or {}
+    return [{"start_step": (prev.get(STAGE) or {}).get("start_step"), "commit": git.get("commit"),
+             "dirty": git.get("dirty"), "started_at": prev.get("started_at")}]
 
 
 def step0_eval_row(cfg: Mapping) -> tuple[dict | None, list[str]]:
@@ -753,12 +783,13 @@ class Trainer:
     """One Phase A run: holds the engine, the policy, the optimizer and the run directory's outputs."""
 
     def __init__(self, cfg: Mapping, run_dir: Path, *, llm, tokenizer, grader, model, pool: Sequence[Mapping],
-                 pool_stats: Mapping, chash: str, hub: Hub, wandb_run=None):
+                 pool_stats: Mapping, chash: str, hub: Hub, wandb_run=None, git: Mapping | None = None):
         self.cfg, self.run_dir, self.tc = cfg, run_dir, cfg["train"]
         self.arm, self.seed = self.tc["arm"], self.tc["seed"]
         self.llm, self.tok, self.grader, self.model = llm, tokenizer, grader, model
         self.hub, self.wandb = hub, wandb_run
         self.pool_stats, self.chash = pool_stats, chash
+        self.git = dict(git or {})  # the checkout this process started from: the code it runs
         self.by_id = {ex["id"]: ex for ex in pool}
         self.schedule = PromptSchedule(list(self.by_id), self.seed, self.tc["prompts_per_step"])
         self.params = [p for p in model.parameters() if p.requires_grad]
@@ -777,7 +808,8 @@ class Trainer:
         checkpoint.save_state(path, model=self.model, optimizer=self.optimizer, scheduler=self.scheduler, meta={
             "step": step, "arm": self.arm, "seed": self.seed, "config_hash": self.chash,
             "hash_version": HASH_VERSION, "pool_fingerprint": self.pool_stats["fingerprint"],
-            "prompt_version": prompts.PROMPT_VERSION, "saved_at": runmeta.now_iso(),
+            "prompt_version": prompts.PROMPT_VERSION, "git_commit": self.git.get("commit"),
+            "git_dirty": self.git.get("dirty"), "saved_at": runmeta.now_iso(),
         })
 
     def restore(self, path: Path) -> dict:
@@ -1110,7 +1142,9 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
         logger.warning("%d steps x %d prompts = %d > %d pool prompts: the order wraps into a new shuffle per epoch",
                        tc["steps"], tc["prompts_per_step"], needed, len(pool))
     chash = config_hash(cfg)
-    state = resume_point(run_dir, cfg, arm=arm, seed=seed, chash=chash, pool_fingerprint=pool_stats["fingerprint"])
+    git = runmeta.git_info()
+    state = resume_point(run_dir, cfg, arm=arm, seed=seed, chash=chash, pool_fingerprint=pool_stats["fingerprint"],
+                         git=git)
     start = int(state["step"]) if state else 0
     if state is None and (run_dir / METRICS).exists():
         logger.warning("%s has outputs but no resume state: starting again from step 0 and replacing them", run_dir)
@@ -1126,7 +1160,9 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
     meta = runmeta.collect(cfg, stage=STAGE, config_path=config_path, overrides=overrides, with_platform=False)
     meta.update(status="running", phaseA={"run_dir": _rel(run_dir), "config_hash": chash,
                                           "hash_version": HASH_VERSION, "pool": pool_stats, "start_step": start,
-                                          "hf_path": hub.path_in_repo if hf_repo else None})
+                                          "hf_path": hub.path_in_repo if hf_repo else None},
+                resume_history=[*start_history(run_dir), {"start_step": start, "commit": git.get("commit"),
+                                                          "dirty": git.get("dirty"), "started_at": meta["started_at"]}])
     runmeta.write_stage_meta(run_dir, meta)
     wandb_run = _start_wandb(wandb_project, cfg, run_dir, chash) if wandb_project else None
     wall = time.time()
@@ -1137,7 +1173,7 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
             llm = rollout.make_llm(cfg, enable_lora=True)
             model = build_policy(cfg, chplatform.device())
             trainer = Trainer(cfg, run_dir, llm=llm, tokenizer=llm.get_tokenizer(), grader=grader, model=model,
-                              pool=pool, pool_stats=pool_stats, chash=chash, hub=hub, wandb_run=wandb_run)
+                              pool=pool, pool_stats=pool_stats, chash=chash, hub=hub, wandb_run=wandb_run, git=git)
             if state is not None:
                 trainer.restore(run_dir / RESUME_DIR)
             totals = trainer.run(start)

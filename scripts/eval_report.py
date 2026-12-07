@@ -19,12 +19,18 @@ Per step, for MATH-500 and GSM8K:
   lenient_a, lenient_b   samples each rule adds
   by_level           MATH-500 accuracy by level (levels from the pinned HuggingFaceH4/MATH-500 revision, matched to
                      the eval's example ids)
+--extra LABEL=PATH adds eval files outside step_<n> folders as rows (e.g. step0_a100=runs/phaseA/van-s0/eval/
+step_0000_a100/quick_eval_*.json). Against --baseline LABEL (default step 0), every other row gets its paired change
+in per-problem mean@k (problems matched by example id; files that differ in problems are refused): the mean and a
+percentile bootstrap CI over problems (--replicates, --seed; recorded), overall and per MATH level, and how many
+problems gained or lost >= 2 of the k correct samples.
 Writes <out>/report.json and <out>/report.md (default <run_dir>/eval_report/).
 """
 
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import logging
@@ -33,7 +39,9 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from critic_handoff import data, grading, runmeta
+import numpy as np
+
+from critic_handoff import data, grading, runmeta, stats
 from critic_handoff.config import dataset_revisions, load_config, resolve_path
 
 logger = logging.getLogger("eval_report")
@@ -167,6 +175,69 @@ def eval_metrics(examples: Sequence[Mapping], references: Mapping[str, Mapping],
     return out
 
 
+def per_problem(examples: Sequence[Mapping]) -> dict[str, tuple[int, int]]:
+    """example_id -> (samples graded correct, samples), under the eval's own grades."""
+    out = {}
+    for ex in examples:
+        samples = ex.get("samples") or []
+        out[ex["example_id"]] = (sum(float(s.get("score") or 0.0) >= 1.0 for s in samples), len(samples))
+    return out
+
+
+def paired_change(base_examples: Sequence[Mapping], row_examples: Sequence[Mapping], references: Mapping,
+                  *, levels: bool, replicates: int, seed: int) -> dict:
+    """The change in per-problem mean@k from a baseline file to a row's file, problems matched by example id: the
+    mean change and its percentile bootstrap CI over problems, and the problems that gained or lost >= 2 of the k
+    correct samples; per MATH level too with ``levels``. Refuses files that do not cover the same problems, or
+    whose problems differ in k."""
+    base, row = per_problem(base_examples), per_problem(row_examples)
+    if set(base) != set(row):
+        only_base, only_row = sorted(set(base) - set(row)), sorted(set(row) - set(base))
+        raise ValueError(f"the files cover different problems: {len(only_base)} only in the baseline "
+                         f"{only_base[:3]}, {len(only_row)} only in the other {only_row[:3]}")
+    ids = sorted(base)
+    bad = [i for i in ids if base[i][1] != row[i][1] or not base[i][1]]
+    if bad:
+        raise ValueError(f"{len(bad)} problems have different numbers of samples (k), or none: {bad[:3]}")
+    change = np.array([row[i][0] / row[i][1] - base[i][0] / base[i][1] for i in ids])
+    gained = np.array([row[i][0] - base[i][0] for i in ids])
+
+    def summary(sel: np.ndarray) -> dict:
+        ci = stats.bootstrap_ci(stats.mean_rows, (change[sel],), replicates, seed)
+        return {"n_problems": int(sel.sum()), "mean_change": float(change[sel].mean()), "ci": [ci["low"], ci["high"]],
+                "gained_ge2": int((gained[sel] >= 2).sum()), "lost_ge2": int((gained[sel] <= -2).sum())}
+
+    ks = sorted({base[i][1] for i in ids})
+    out = {**summary(np.ones(len(ids), dtype=bool)), "k": ks[0] if len(ks) == 1 else ks}
+    if levels:
+        level = [(references.get(i) or {}).get("level") for i in ids]
+        out["by_level"] = {str(lv): summary(np.array([x == lv for x in level]))
+                           for lv in sorted({x for x in level if x is not None})}
+    return out
+
+
+def paired_report(docs: Mapping[str, Mapping], references: Mapping, baseline: str, replicates: int,
+                  seed: int) -> dict:
+    """paired_change of every other row against ``baseline``, per eval. A row with only a summary has no problems to
+    pair, and neither does a summary-only baseline: both are noted, not computed."""
+    out = {"baseline": baseline, "replicates": replicates, "seed": seed, "percentiles": [2.5, 97.5], "rows": {}}
+    base = docs[baseline].get("examples")
+    if not isinstance(base, Mapping):
+        out["note"] = f"the baseline {baseline} has only a summary (no per-problem samples): no paired changes"
+        return out
+    for label, doc in docs.items():
+        if label == baseline:
+            continue
+        if not isinstance(doc.get("examples"), Mapping):
+            out["rows"][label] = {"note": "only a summary: no per-problem samples to pair"}
+            continue
+        out["rows"][label] = {
+            name: paired_change(base[name], doc["examples"][name], references.get(name) or {},
+                                levels=name == "math500", replicates=replicates, seed=seed)
+            for name in EVALS if name in base and name in doc["examples"]}
+    return out
+
+
 def summary_metrics(summary: Mapping, name: str) -> dict:
     """What a summary_eval json holds for one eval (no samples): graded accuracy, truncation, size."""
     e = (summary.get("evals") or {}).get(name) or {}
@@ -207,11 +278,15 @@ def step0_source(cfg: Mapping) -> tuple[Path | None, str]:
     return summary_path, f"step 0: {summary_path} names no samples file, so only the summary is used"
 
 
-def build_report(sources: Mapping[int, Path], references: Mapping[str, Mapping[str, Mapping]], grader,
-                 score_kwargs: Mapping[str, Mapping]) -> dict:
-    steps = {}
-    for step, path in sorted(sources.items()):
-        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+def build_report(sources, references: Mapping[str, Mapping[str, Mapping]], grader,
+                 score_kwargs: Mapping[str, Mapping], *, baseline: str | None = None, replicates: int = 10000,
+                 seed: int = 0) -> dict:
+    """One entry per source, in order: ``sources`` is (label, path) pairs (or a {step: path} mapping). With
+    ``baseline`` (a label), also every other row's paired change against it (paired_report)."""
+    pairs = sorted(sources.items()) if isinstance(sources, Mapping) else list(sources)
+    steps, docs = {}, {}
+    for step, path in pairs:
+        doc = docs[str(step)] = json.loads(Path(path).read_text(encoding="utf-8"))
         entry: dict = {"source": str(path), "evals": {}}
         if isinstance(doc.get("examples"), Mapping):
             for name in EVALS:
@@ -223,7 +298,10 @@ def build_report(sources: Mapping[int, Path], references: Mapping[str, Mapping[s
             entry["missing"] = list(NOT_IN_SUMMARY)
             entry["note"] = "only a summary: no samples to compute the missing metrics from"
         steps[str(step)] = entry
-    return {"lenient_rules": RULES, "steps": steps}
+    report = {"lenient_rules": RULES, "steps": steps}
+    if baseline is not None:
+        report["paired"] = paired_report(docs, references, baseline, replicates, seed)
+    return report
 
 
 def _cell(x, digits: int = 3) -> str:
@@ -258,6 +336,7 @@ def markdown(report: Mapping) -> str:
                          if lv in by_level else "n/a" for lv in levels]
                 lines.append(f"| {step} | " + " | ".join(cells) + " |")
         lines.append("")
+    lines += paired_markdown(report.get("paired"))
     for step, entry in steps.items():
         if entry.get("missing"):
             lines.append(f"Step {step} has only a summary ({entry['source']}): missing {', '.join(entry['missing'])}.")
@@ -265,6 +344,39 @@ def markdown(report: Mapping) -> str:
         if unmatched:
             lines.append(f"Step {step}: examples not found in the pinned datasets (no lenient rules): {unmatched}.")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _change(entry: Mapping) -> str:
+    low, high = entry["ci"]
+    return f"{entry['mean_change']:+.3f} [{_cell(low)}, {_cell(high)}]"
+
+
+def paired_markdown(paired: Mapping | None) -> list[str]:
+    if not paired:
+        return []
+    lines = [f"## Paired change in mean@k vs {paired['baseline']}", "",
+             f"Per problem (matched by example id), mean and {paired['percentiles'][0]}-{paired['percentiles'][1]} "
+             f"percentile bootstrap CI over problems ({paired['replicates']} replicates, seed {paired['seed']}); "
+             "gained/lost: problems with at least 2 more/fewer of the k samples correct.", ""]
+    if paired.get("note"):
+        return [*lines, paired["note"] + ".", ""]
+    for name in EVALS:
+        rows = {label: r[name] for label, r in paired["rows"].items() if name in r}
+        if not rows:
+            continue
+        lines += [f"### {name}", "", "| row | change [95% CI] | gained >= 2 | lost >= 2 | problems |",
+                  "|---|---|---|---|---|"]
+        lines += [f"| {label} | {_change(e)} | {e['gained_ge2']} | {e['lost_ge2']} | {e['n_problems']} |"
+                  for label, e in rows.items()]
+        levels = sorted({lv for e in rows.values() for lv in e.get("by_level", {})}, key=int)
+        if levels:
+            lines += ["", "| row | " + " | ".join(f"level {lv}" for lv in levels) + " |",
+                      "|---|" + "---|" * len(levels)]
+            lines += [f"| {label} | " + " | ".join(_change(e["by_level"][lv]) if lv in e["by_level"] else "n/a"
+                                                   for lv in levels) + " |" for label, e in rows.items()]
+        lines.append("")
+    lines += [f"Row {label}: {r['note']}." for label, r in paired["rows"].items() if r.get("note")]
+    return lines
 
 
 def write_report(report: Mapping, out_dir: Path) -> tuple[Path, Path]:
@@ -309,32 +421,67 @@ def load_references(cfg: Mapping) -> tuple[dict, dict]:
     return references, kwargs
 
 
+def extra_source(text: str) -> tuple[str, Path]:
+    """--extra LABEL=PATH -> (LABEL, the file). PATH may be a glob: its newest match (names sort by timestamp)."""
+    label, sep, pattern = text.partition("=")
+    if not (sep and label and pattern):
+        raise ValueError(f"--extra must look like LABEL=PATH, got {text!r}")
+    matches = sorted(glob.glob(str(resolve_path(pattern))))
+    if not matches:
+        raise ValueError(f"--extra {label}: nothing matches {pattern}")
+    return label, Path(matches[-1])
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(prog="scripts/eval_report.py", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run_dir", required=True, help="a Phase A run dir, e.g. runs/phaseA/van-s0")
     parser.add_argument("--step0", default=None, help="step 0's quick_eval_*.json or summary json (default: Phase 0's)")
+    parser.add_argument("--extra", action="append", default=[], metavar="LABEL=PATH",
+                        help="another eval file as row LABEL (repeatable); PATH may be a glob (its newest match)")
+    parser.add_argument("--baseline", default=None, help="the row paired changes are measured against (default: 0)")
+    parser.add_argument("--replicates", type=int, default=10000, help="bootstrap replicates for the paired changes")
+    parser.add_argument("--seed", type=int, default=0, help="bootstrap seed, recorded in report.json")
     parser.add_argument("--out", default=None, help="output dir (default <run_dir>/eval_report)")
     parser.add_argument("--config", default="configs/phaseA.yaml", help="config with the data pins and grading")
     args = parser.parse_args(argv)
+    try:
+        extras = [extra_source(text) for text in args.extra]
+    except ValueError as exc:
+        parser.error(str(exc))
     cfg = load_config(args.config)
     run_dir = resolve_path(args.run_dir)
-    sources = step_files(run_dir)
+    steps = step_files(run_dir)
     if args.step0:
         step0, note = resolve_path(args.step0), f"step 0: {args.step0}"
     else:
         step0, note = step0_source(cfg)
     logger.info("%s", note)
     if step0 is not None:
-        sources[0] = step0
+        steps[0] = step0
+    sources = [(str(step), path) for step, path in sorted(steps.items())] + extras
+    labels = [label for label, _ in sources]
+    if len(set(labels)) != len(labels):
+        parser.error(f"row labels must be unique, got {labels}")
     if not sources:
         logger.error("no eval files under %s and no step 0", run_dir / "eval")
         return 2
+    baseline = args.baseline if args.baseline is not None else "0"
+    if baseline not in labels:
+        if args.baseline is not None:
+            parser.error(f"--baseline {args.baseline} is not a row: {labels}")
+        logger.warning("no step 0 row, so no paired changes (pass --baseline LABEL)")
+        baseline = None
     references, kwargs = load_references(cfg)
-    with grading.GradingPool(cfg) as grader:
-        report = build_report(sources, references, grader, kwargs)
-        counts = grader.counts()
+    try:
+        with grading.GradingPool(cfg) as grader:
+            report = build_report(sources, references, grader, kwargs, baseline=baseline,
+                                  replicates=args.replicates, seed=args.seed)
+            counts = grader.counts()
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 2
     report.update(run_dir=str(run_dir), step0_note=note, grader_id=grading.grader_id(), grading=counts,
                   dataset_revisions=dataset_revisions(cfg), created_at=runmeta.now_iso())
     json_path, md_path = write_report(report, resolve_path(args.out) if args.out else run_dir / "eval_report")

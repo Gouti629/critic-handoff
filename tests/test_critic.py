@@ -21,8 +21,9 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("peft")
 pq = pytest.importorskip("pyarrow.parquet")
 
-from conftest import FakeEngine, FakeGradingPool, install_fake_vllm, load_script, make_tiny_qwen3  # noqa: E402
+from conftest import DIRTY, FakeEngine, FakeGradingPool, install_fake_vllm, load_script, make_tiny_qwen3  # noqa: E402
 from critic_handoff import (  # noqa: E402
+    checkpoint,
     data,
     grading,
     losses,
@@ -402,6 +403,43 @@ def test_both_credit_agreement_views_by_hand_per_source_and_for_constant_inputs(
         idx = [i for i, it in enumerate(items) if it["source"] == source]
         assert got == train_critic.credit_agreement([items[i] for i in idx], [values[i] for i in idx])
     assert by_source["math"]["td_spearman_pooled"] != overall["td_spearman_pooled"]
+
+
+def test_bootstrap_cis_known_cases_and_degenerate_resamples():
+    p = np.arange(9) / 8
+    ev = stats.bootstrap_ci(stats.explained_variance_rows, (p, p + 0.5), 2000, 0)  # V = p + 0.5: EV 1 in every
+    mse = stats.bootstrap_ci(stats.mse_rows, (p, p + 0.5), 2000, 0)  # replicate, and MSE exactly 0.25
+    assert (ev["low"], ev["high"], mse["low"], mse["high"]) == (pytest.approx(1.0), pytest.approx(1.0), 0.25, 0.25)
+    assert (mse["replicates"], mse["seed"], mse["percentiles"], mse["n_degenerate"]) == (2000, 0, [2.5, 97.5], 0)
+
+    # a known CI: the MSE is a mean of squared errors, so its bootstrap CI ~ mean +- 1.96 sd / sqrt(n)
+    rng = np.random.default_rng(5)
+    t = rng.integers(0, 9, size=400) / 8
+    err = rng.normal(0, 0.2, size=400)
+    ci = stats.bootstrap_ci(stats.mse_rows, (t, t + err), 10000, 0)
+    half = 1.96 * (err**2).std() / math.sqrt(400)
+    assert ci["low"] == pytest.approx((err**2).mean() - half, abs=0.1 * half)
+    assert ci["high"] == pytest.approx((err**2).mean() + half, abs=0.1 * half)
+    assert stats.bootstrap_ci(stats.mse_rows, (t, t + err), 10000, 0) == ci  # the seed fixes it
+    assert stats.bootstrap_ci(stats.mse_rows, (t, t + err), 10000, 1)["low"] != ci["low"]
+
+    # degenerate resamples: with 2 prompts, a replicate that drew one prompt twice has a constant p_hat
+    p2, v2 = np.array([0.0, 1.0]), np.array([0.1, 0.8])
+    deg = stats.bootstrap_ci(stats.explained_variance_rows, (p2, v2), 1000, 3)
+    idx = np.random.default_rng(3).integers(0, 2, size=(1000, 2))  # the same draws
+    assert deg["n_degenerate"] == int((idx[:, 0] == idx[:, 1]).sum()) and 400 < deg["n_degenerate"] < 600
+    assert deg["low"] == deg["high"] == pytest.approx(stats.explained_variance(p2, v2))  # = 0.91: both prompts
+    flat = stats.bootstrap_ci(stats.explained_variance_rows, ([0.5] * 3, [0.4, 0.5, 0.6]), 100, 0)
+    assert (flat["low"], flat["high"], flat["n_degenerate"]) == (None, None, 100)  # every replicate dropped
+
+
+def test_rollout_macro_mse_weighs_every_rollout_the_same():
+    rewards = [1, 0, 1]
+    values = [np.zeros(1), np.zeros(9), np.zeros(0)]  # a short rollout far off, a long one exact, an empty one
+    assert stats.rollout_mse_macro(rewards, values) == {"mse": 0.5, "n_rollouts": 2, "n_empty": 1}
+    R = np.concatenate([np.full(len(v), float(r)) for r, v in zip(rewards, values)])
+    assert stats.mse(R, np.concatenate(values)) == pytest.approx(0.1)  # token-weighted: the long rollout dominates
+    assert stats.rollout_mse_macro([1], [np.zeros(0)]) == {"mse": None, "n_rollouts": 0, "n_empty": 1}
 
 
 def test_report_only_v0_metrics_on_synthetic_data():
@@ -804,9 +842,10 @@ class LocalHub:
 
 
 @pytest.fixture
-def pipeline(tmp_path, monkeypatch, phase_a_cfg):
-    """A tiny critic config on disk, a fake trunk that exists only on a local 'Hub', and in-process stand-ins for
-    vLLM, grading, the train pool, the model and every subprocess (hub_sync.py and the held-out child)."""
+def pipeline(tmp_path, monkeypatch, phase_a_cfg, git_checkout):
+    """A tiny critic config on disk, a fake trunk that exists only on a local 'Hub', in-process stand-ins for vLLM,
+    grading, the train pool, the model and every subprocess (hub_sync.py and the held-out child), and a clean git
+    checkout under test (git_checkout) in place of this one."""
     import huggingface_hub
 
     install_fake_vllm(monkeypatch)
@@ -867,6 +906,7 @@ critic:
         "critic_heldout": [{"id": pid, "source": "gsm8k", "level": None, "p_hat": 0.125 * (i + 1)}
                            for i, pid in enumerate(HELDOUT_IDS)]}), encoding="utf-8")
     return SimpleNamespace(cfg=cfg, config=config, runs=runs, hub=hub, calls=calls, engines=engines, tmp_path=tmp_path,
+                           git=git_checkout,
                            args=["--config", str(config), "--run", "van-s0", "--hf_repo", "me/runs", "--allow_dirty"])
 
 
@@ -935,7 +975,21 @@ def test_pipeline_resumes_from_the_hub_after_a_disconnect_and_matches_an_uninter
     assert set(report["heldout_v0_by_source_pK"]) == {"gsm8k"} and report["heldout_v0_by_level_pK"] == {}
     assert set(report["heldout_token_by_reward"]) == {"R=0", "R=1"}
     last_eval = read_rows(win / "lr_0.01" / "evals.jsonl")[-1]
-    assert {"val_token_by_reward", "heldout_v0_bias_pK", "heldout_v0_by_source_pK"} <= set(last_eval)
+    assert {"val_token_by_reward", "heldout_v0_bias_pK", "heldout_v0_by_source_pK", "val_rollout_mse_macro",
+            "val_n_rollouts_empty"} <= set(last_eval)
+    # report-only diagnostics: bootstrap CIs, macro MSE, and per-prompt rows that reproduce the numbers offline
+    for key in ("EV_heldout_bootstrap", "mse_vs_p_hat_k_bootstrap"):
+        assert (report[key]["replicates"], report[key]["seed"], report[key]["percentiles"]) == (10000, 0, [2.5, 97.5])
+    mse_ci = report["mse_vs_p_hat_k_bootstrap"]
+    assert mse_ci["low"] <= report["mse_vs_p_hat_k"] <= mse_ci["high"] and mse_ci["n_degenerate"] == 0
+    assert report["heldout_rollout_mse_macro"] > 0 and report["heldout_n_rollouts_empty"] == 0
+    rows = pq.read_table(win / "critic_eval_prompts.parquet").to_pylist()
+    assert [r["prompt_id"] for r in rows] == HELDOUT_IDS
+    assert set(rows[0]) == {"prompt_id", "source", "level", "p_hat_k", "p_hat_base", "v0"}
+    p_k, v0 = np.array([r["p_hat_k"] for r in rows]), np.array([r["v0"] for r in rows])
+    assert stats.explained_variance(p_k, v0) == pytest.approx(report["EV_heldout"])
+    assert stats.mse(p_k, v0) == pytest.approx(report["mse_vs_p_hat_k"])
+    assert [r["p_hat_base"] for r in rows] == [0.125 * (i + 1) for i in range(6)]
     assert [b["bin"] for b in report["ev_by_position"]["absolute"]][0] == "[0]"
     assert len(report["ev_by_position"]["relative"]) == 10 and report["calibration"]["mean_abs_gap"] is not None
     decision = report["decision"]
@@ -952,6 +1006,7 @@ def test_pipeline_resumes_from_the_hub_after_a_disconnect_and_matches_an_uninter
     # the Hub: every LR's final checkpoint, the selected LR's whole history, no other optimizer state
     rw = remote / "w0-3"
     assert (rw / "selection.json").is_file() and (rw / "critic_eval.json").is_file()
+    assert (rw / "critic_eval_prompts.parquet").is_file()
     assert sorted(x.name for x in (rw / selected / "checkpoints").iterdir()) == ["step_0002", "step_0004"]
     assert (rw / selected / "resume" / "state.json").is_file()
     assert sorted(x.name for x in (rw / other / "checkpoints").iterdir()) == ["step_0004"]
@@ -982,6 +1037,78 @@ def test_smoke_mode_runs_one_lr_on_two_steps_and_projects_the_full_grid(pipeline
 
 
 # ------------------------------------------------------------------------------ manifests: what made what
+
+
+def _disconnect_at_rollout_step_2(monkeypatch):
+    real, count = train_critic.train_on_items, {"n": 0}
+
+    def train_on_items(*args, **kwargs):
+        count["n"] += 1
+        if count["n"] == 3:  # first LR, rollout step 2: right after the step-2 checkpoint and resume state
+            raise RuntimeError("simulated disconnect")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(train_critic, "train_on_items", train_on_items)
+    return real
+
+
+def test_a_later_commit_changing_listed_critic_code_blocks_resuming(pipeline, monkeypatch, caplog):
+    names = {Path(p).name for p in train_critic.CRITIC_CODE}
+    assert {"train_opsd.py", "checkpoint.py", "config.py"} <= names  # warmup_factor and lora_config, resume, seeds
+    assert not names & {"rollout.py", "grading.py", "prompts.py", "data.py"}  # held-out generation only
+    p = pipeline
+    source = resolve_path("src/critic_handoff/train_opsd.py").read_text(encoding="utf-8")
+    p.git.write("src/critic_handoff/train_opsd.py", source)
+    p.git.write("src/critic_handoff/rollout.py", "# held-out generation only\n")
+    recorded = p.git.commit("the code the critic starts from")
+    write_trunk(p.hub.root / "phaseA" / "van-s0", p.cfg, steps=range(4))
+    real = _disconnect_at_rollout_step_2(monkeypatch)
+    with pytest.raises(RuntimeError, match="simulated disconnect"):
+        train_critic.main(p.args)
+    monkeypatch.setattr(train_critic, "train_on_items", real)
+    lr_dir = p.runs / "critic" / "van-s0" / "w0-3" / "lr_0.01"
+    assert json.loads((lr_dir / "manifest.json").read_text(encoding="utf-8"))["code"]["commit"] == recorded
+
+    changed = source.replace("(epoch + 1) / warmup", "epoch / warmup")  # warmup_factor
+    assert changed != source
+    p.git.write("src/critic_handoff/train_opsd.py", changed)
+    p.git.commit("change warmup_factor")
+    caplog.clear()
+    assert train_critic.main(p.args) == 2  # the resume is refused, naming the file
+    assert "the critic code changed since" in caplog.text and "src/critic_handoff/train_opsd.py" in caplog.text
+    assert checkpoint.read_state_meta(lr_dir / "resume")["next_step"] == 2  # untouched
+
+    p.git.git("checkout", "-q", recorded)  # the recorded commit (what the README says to do): it resumes
+    assert train_critic.main(p.args) == 0
+    assert [r["rollout_step"] for r in read_rows(lr_dir / "metrics.jsonl")] == [0, 1, 2, 3]
+    p.git.write("src/critic_handoff/rollout.py", "# changed\n")  # a later commit outside CRITIC_CODE
+    p.git.commit("change rollout.py")
+    caplog.clear()
+    assert train_critic.main(p.args) == 0 and "changes none of critic.py" in caplog.text  # reused, logged
+
+
+def test_dirty_trees_never_reuse_or_resume_a_critic_lr(pipeline, caplog):
+    p = pipeline
+    write_trunk(p.hub.root / "phaseA" / "van-s0", p.cfg, steps=range(4))
+    assert train_critic.main(p.args) == 0
+    for how in DIRTY:  # a clean-started LR directory is not reused from a dirty tree (even with --allow_dirty)
+        p.git.make_dirty(how)
+        caplog.clear()
+        assert train_critic.main(p.args) == 2, how
+        assert "the git tree has uncommitted changes" in caplog.text, how
+        p.git.clean()
+    assert train_critic.main(p.args) == 0  # clean again: reused
+
+    # a fresh start from a dirty tree runs (--allow_dirty) and says so; its LR directories are never reused
+    p.git.make_dirty("staged")
+    dirty_run = [*p.args, f"critic.out_root={(p.runs / 'dirty').as_posix()}"]
+    assert train_critic.main(dirty_run) == 0
+    lr_dir = p.runs / "dirty" / "van-s0" / "w0-3" / "lr_0.01"
+    assert json.loads((lr_dir / "manifest.json").read_text(encoding="utf-8"))["code"]["dirty"] is True
+    p.git.clean()
+    caplog.clear()
+    assert train_critic.main(dirty_run) == 2
+    assert f"{lr_dir} started with uncommitted changes; delete {lr_dir} to redo" in caplog.text
 
 
 def test_heldout_row_checks_find_duplicate_missing_and_foreign_samples():

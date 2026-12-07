@@ -174,15 +174,21 @@ e.g. more `train.steps`, `grading.num_workers`, or a smaller `train.micro_batch_
 error (`train_opsd.OPERATIONAL_KEYS`, each with a comment saying why it cannot change numbers beyond
 floating-point order). `grading.timeout_s` (which changes rewards) and `engine.extra_kwargs` are in the hash
 since its `hash_version` 2; a resume state without `hash_version` (a5c1e99 or earlier) still resumes if its
-old-formula hash matches and those two settings equal the ones in the run's `run_meta.json`. After losing the
-machine, run
+old-formula hash matches and those two settings equal the ones in the run's `run_meta.json`. Resume states also
+record the checkout (`git_commit`, `git_dirty`): one written from a tree with uncommitted changes is never
+resumed, and none is resumed while the tree has uncommitted changes. Another commit never blocks a resume; it is
+logged with the files it changed under `src/critic_handoff/`. States without these fields (2666a3e or earlier)
+resume as before. Every (re)start appends `{start_step, commit, dirty, started_at}` to `resume_history` in the
+stage's run_meta. After losing the machine, run
 `python scripts/hub_sync.py pull --repo <hf-user>/critic-handoff-runs --path phaseA/van-s0 --dest runs`, then
 the same command.
 
 **Clean tree.** `train_opsd.py` and `train_critic.py` refuse to start from uncommitted code (`git status
 --porcelain` not empty), so every result maps to a commit. `--allow_dirty` overrides it, and run_meta.json then
-records the porcelain status and `git diff HEAD --stat`. `*.log` is git-ignored, so a log that
-`... | tee van-s0.log` creates in the repo root before the script starts does not count.
+records the porcelain status and `git diff HEAD --stat`; it only allows fresh starts, though: neither script
+resumes a run or reuses an LR from a dirty tree, or one that started from a dirty tree. `*.log` is
+git-ignored, so a log that `... | tee van-s0.log` creates in the repo root before the script starts does not
+count.
 
 **The step-0 eval row.** `evals.jsonl` copies its step-0 row from `train.step0_eval` (default
 `data/phase0/summary_eval_step0.json`), but only if that eval used this run's model and revision, sampling (cap
@@ -224,9 +230,18 @@ run_dir its `run_meta.json` records (`runs/phase0_2048/eval_step0/`; pull `phase
 multi-box and no-box rates, truncation, and a lenient accuracy that also counts a wrong-marked sample if (a) an
 earlier `\boxed{}` is graded correct by the same grader (math_verify in the GradingPool), or (b) it has no
 `\boxed{}` and the normalized reference answer appears in its last 300 characters, not inside a longer number
-(an approximate string rule), with how many samples each rule adds; and MATH-500 accuracy by level (levels from the pinned MATH-500 revision,
-matched to the eval's example ids). With only a summary for step 0, it reports what the summary has and lists
-the metrics it lacks. Output: `eval_report/report.json` and `eval_report/report.md` in the run dir.
+(an approximate string rule), with how many samples each rule adds; and MATH-500 accuracy by level (levels from
+the pinned MATH-500 revision, matched to the eval's example ids). With only a summary for step 0, it reports what
+the summary has and lists the metrics it lacks. Output: `eval_report/report.json` and `eval_report/report.md` in
+the run dir.
+
+`--extra LABEL=PATH` (repeatable) adds eval files outside `step_<n>` folders as rows, e.g.
+`--extra "step0_a100=runs/phaseA/van-s0/eval/step_0000_a100/quick_eval_*.json"` (a glob takes its newest match).
+Against `--baseline LABEL` (default: step 0), every other row gets its paired change in per-problem mean@k:
+problems matched by example id (two files that cover different problems are refused), the mean change and a
+2.5-97.5 percentile bootstrap CI over problems (10,000 replicates, seed 0, both recorded; `--replicates`,
+`--seed`), overall and per MATH-500 level, and how many problems gained or lost at least 2 of their k correct
+samples.
 
 ## Critic (Phase A -> critic -> Phase B)
 
@@ -268,8 +283,9 @@ agreement H5 with r_t = teacher - student log-prob of the sampled token: Spearma
 error delta_t (V(s_{t+1}) - V(s_t), and R - V(s_{T-1}) last) (`td_*`), and Spearman(r_t, A_t) with
 A_t = R - V(s_t), the sum of the remaining deltas (`adv_*`). Each is pooled over tokens and averaged per
 sequence, over all rollouts and per source (gsm8k / math). **Every 10 rollout steps**: a checkpoint,
-validation token MSE and EV (and MSE/MAE split by R = 0 / 1), held-out EV of V(s_0) against p_hat_50 and
-against the Phase 0 base p_hat, the report-only held-out numbers below, a resume state, a Hub push.
+validation token MSE and EV (and, report-only, MSE/MAE split by R = 0 / 1 and the macro MSE: each rollout's
+MSE, averaged over rollouts, empty ones counted apart), held-out EV of V(s_0) against p_hat_50 and against the
+Phase 0 base p_hat, the report-only held-out numbers below, a resume state, a Hub push.
 
 **Selection (pre-registered):** the lowest final validation token MSE; if several LRs are within 1% of it, the
 smallest of them. Never the held-out prompts. **Final evaluation** of the selected critic on the 1,600 held-out
@@ -279,7 +295,12 @@ against the base p_hat, EV of V(s_t) against R by absolute position ([0], [1,16)
 [256,1024), [1024,2048]) and by relative-position decile, calibration (10 equal-count bins of V(s_0)), and every
 LR's final numbers. Report-only, with no gate or threshold (`heldout_v0_*_pK`, `heldout_token_by_reward`): the
 bias mean V(s_0) - mean p_hat_50, the MAE, the OLS line p_hat_50 = intercept + slope x V(s_0), EV/MSE of V(s_0)
-per source and per MATH level, and token MSE/MAE split by R = 0 / 1.
+per source and per MATH level, token MSE/MAE split by R = 0 / 1, the macro rollout MSE next to the token MSE,
+and prompt-level bootstrap CIs (2.5/97.5 percentiles; the 200 prompts resampled with replacement, 10,000
+replicates, `critic.bootstrap_seed`; replicates with a constant p_hat_50 are dropped and counted) for EV_heldout
+(`EV_heldout_bootstrap`) and the MSE against p_hat_50. `critic_eval_prompts.parquet` holds the per-prompt
+arrays (prompt id, source, level, p_hat_50, base p_hat, V(s_0)), so all of these can be recomputed offline.
+None of it feeds selection or the decision.
 
 **Decision (pre-registered, printed with the exact next command, never run automatically):**
 - EV_heldout >= 0.20: PASS, fork at K = 50 with this critic.
@@ -302,11 +323,15 @@ run prints the same after its first 2 rollout steps. **Resume:** rerun the same 
 its `resume/` state, pulled from the Hub first if the machine was lost. Each LR directory's `manifest.json`
 records what its results depend on: the config hash and the settings behind it, run, window, K, LR, the trunk
 (arm, seed, git commit, Phase A config hash), a sha256 over the window's rollout files, the validation prompt
-ids and the held-out file's sha256, and the critic code commit. A finished LR is reused, or a stopped one
-resumed, only if all of these match and none of `critic.py`, `train_critic.py`, `losses.py`, `stats.py`,
-`scoring.py`, `batching.py` changed between that commit and HEAD (a later commit without such changes is
-logged and recorded). Anything else, a missing manifest included, stops the run with the differing fields:
-delete that LR directory to redo it.
+ids and the held-out file's sha256, and the critic code commit and whether the tree was clean. A finished LR is
+reused, or a stopped one resumed, only if all of these match, it started from a clean tree, the tree is clean
+now, and none of the code a replay or its resume runs (`train_critic.CRITIC_CODE`: `critic.py`,
+`train_critic.py`, `losses.py`, `stats.py`, `scoring.py`, `batching.py`, `train_opsd.py`, `checkpoint.py`,
+`config.py`, `platform.py`) changed between that commit and HEAD. A later commit touching any of them blocks
+resuming the LR: check out the recorded commit (`manifest.json` -> `code.commit`) to continue it. A later
+commit touching none of them is logged and recorded. Held-out generation code (`rollout.py`, `grading.py`,
+`prompts.py`, `data.py`) is not on the list: the held-out file's sha256 covers its output. Anything else, a
+missing manifest included, stops the run with the reason: delete that LR directory to redo it.
 
 ### Outputs
 
@@ -321,6 +346,7 @@ In `runs/critic/<run>/`, pushed to `critic/<run>/` in the Hub repo:
 | `w0-49/lr_<lr>/checkpoints/step_00NN/` | Adapter "v" (PEFT format) + value head after rollout steps < NN. The Hub keeps all of the selected LR's, and the final one of the others |
 | `w0-49/lr_<lr>/resume/` | The latest full state (adapter, head, optimizer, scheduler, RNG, next step). Only the selected LR's stays on the Hub |
 | `w0-49/selection.json`, `critic_eval.json` | The LR choice and its rule; the final evaluation and the decision |
+| `w0-49/critic_eval_prompts.parquet` | The selected critic per held-out prompt: prompt id, source, level, p_hat_50, base p_hat, V(s_0) |
 | `run_meta.json`, `timing.json` | Provenance (git commit and diff, config hash, packages, grader id) and timings with projections |
 
 ## Data

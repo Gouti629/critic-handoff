@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import random
 import re
+import shutil
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -110,6 +112,72 @@ def tiny_qwen3():
     """A randomly initialised 2-layer Qwen3 (no download), fp32, SDPA attention, eval mode. Shared: never wrap it."""
     pytest.importorskip("torch")
     return make_tiny_qwen3()
+
+
+# ------------------------------------------------------------------------------- a git checkout under test
+
+
+class GitCheckout:
+    """A throwaway git repository that runmeta reads in place of this checkout (runmeta.repo_root is patched), so a
+    test sets clean, dirty and committed states itself. Starts clean at one commit: README.md and the repo's
+    .gitignore; no global excludes file."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        root.mkdir(parents=True)
+        self.git("init", "-q")
+        for key, value in (("user.name", "test"), ("user.email", "test@example.com"),
+                           ("core.excludesFile", str(root.parent / "no-global-excludes"))):
+            self.git("config", key, value)
+        shutil.copyfile(ROOT / ".gitignore", root / ".gitignore")
+        self.write("README.md", "a checkout under test\n")
+        self.commit("initial")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def write(self, rel: str, text: str) -> None:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def commit(self, message: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.head()
+
+    def head(self) -> str:
+        return self.git("rev-parse", "HEAD")
+
+    def make_dirty(self, how: str) -> None:
+        """'modified' (a tracked file edited), 'staged' (an edit in the index) or 'untracked' (a new file)."""
+        if how == "untracked":
+            self.write("notes.txt", "new\n")
+            return
+        self.write("README.md", f"{how}\n")
+        if how == "staged":
+            self.git("add", "README.md")
+        elif how != "modified":
+            raise ValueError(how)
+
+    def clean(self) -> None:
+        self.git("reset", "-q", "--hard")
+        self.git("clean", "-q", "-fd")
+
+
+DIRTY = ("modified", "staged", "untracked")
+
+
+@pytest.fixture
+def git_checkout(tmp_path, monkeypatch):
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    from critic_handoff import runmeta
+
+    checkout = GitCheckout(tmp_path / "git_checkout")
+    monkeypatch.setattr(runmeta, "repo_root", lambda: checkout.root)
+    return checkout
 
 
 # ------------------------------------------------------------------ vLLM and grading stand-ins (no GPU)
