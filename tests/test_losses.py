@@ -21,16 +21,20 @@ def _batch(seed: int):
     return s, t, torch.randint(0, V, (B, T), generator=g)
 
 
-def reference(student_logits, teacher_logits, mask, arm):
+def reference(student_logits, teacher_logits, mask, arm, tau=None):
     """The loss by its definition, in float64, with autograd through log_softmax (no closed form).
 
     van: sum_t m_t D_t / N.   sq: sum_t m_t w_t D_t / N with w_t = sg(D_t) / mean_valid(sg(D)).
+    sq capped (tau): sum_t m_t c_t D_t / sum_t m_t c_t with c_t = min(sg(D_t), tau).
     """
     log_s, log_t = student_logits.log_softmax(-1), teacher_logits.log_softmax(-1)
     D = (log_t.exp() * (log_t - log_s)).sum(-1) * mask
     N = mask.sum()
     if arm == "van":
         return D.sum() / N, D
+    if tau is not None:
+        c = D.detach().clamp(max=tau) * mask
+        return (c * D).sum() / c.sum(), D
     w = D.detach() / (D.detach().sum() / N)
     return (w * D).sum() / N, D
 
@@ -79,10 +83,11 @@ def test_gradient_after_finalize_equals_autograd_on_the_reference_loss(arm):
     assert bool((s.grad[~MASK] == 0).all())  # masked positions get no gradient
 
 
-@pytest.mark.parametrize("arm", losses.ARMS)
-def test_micro_batching_is_exact_with_deferred_normalization(arm):
+@pytest.mark.parametrize("arm,tau", [("van", None), ("sq", None), ("sq", 2.0)])
+def test_micro_batching_is_exact_with_deferred_normalization(arm, tau):
     """Logits from shared weights W: three micro-batches (each padded to its own length) accumulate exactly the
-    full batch's gradient, and both equal float64 autograd on the whole step's loss."""
+    full batch's gradient, and both equal float64 autograd on the whole step's loss (capped sq too: C is the whole
+    step's sum of c)."""
     g = torch.Generator().manual_seed(3)
     n_seq, n_pos, hidden = 5, 6, 4
     feats = torch.randn(n_seq, n_pos, hidden, generator=g, dtype=torch.float64)
@@ -94,13 +99,13 @@ def test_micro_batching_is_exact_with_deferred_normalization(arm):
 
     def accumulate(groups):
         W = W0.clone().requires_grad_()
-        N, S = 0, 0.0
+        N, C = 0, 0.0
         for idx in groups:
             n = max(lengths[i] for i in idx)
             st = losses.opsd_backward(feats[idx, :n] @ W, t64[idx, :n], mask[idx, :n], targets[idx, :n], arm,
-                                      chunk_size=2)
-            N, S = N + st.n_tokens, S + st.sum_D
-        losses.finalize_grads([W], arm, N, S)
+                                      chunk_size=2, tau=tau)
+            N, C = N + st.n_tokens, C + st.sum_c
+        losses.finalize_grads([W], arm, N, C)
         return W.grad
 
     whole = accumulate([[0, 1, 2, 3, 4]])
@@ -108,9 +113,88 @@ def test_micro_batching_is_exact_with_deferred_normalization(arm):
     torch.testing.assert_close(split, whole)
 
     W = W0.clone().requires_grad_()
-    loss, _ = reference(feats @ W, t64, mask, arm)
+    loss, D = reference(feats @ W, t64, mask, arm, tau)
     loss.backward()
     torch.testing.assert_close(split, W.grad, atol=1e-7, rtol=1e-5)
+    if tau is not None:  # the cap binds on some tokens and not on others
+        assert 0 < int((D[mask] > tau).sum()) < int(mask.sum())
+
+
+def test_tau_none_is_the_uncapped_sq_arm_bit_for_bit():
+    s64, t64, targets = _batch(8)
+    grads, stats = [], []
+    for kwargs in ({}, {"tau": None}):
+        s = s64.float().requires_grad_()
+        stats.append(losses.opsd_backward(s, t64.float(), MASK, targets, "sq", chunk_size=3, **kwargs))
+        grads.append(s.grad)
+    assert torch.equal(grads[0], grads[1]) and torch.equal(stats[0].D, stats[1].D)
+    assert stats[1].sum_c == stats[1].sum_D and stats[1].sum_cD == float((stats[1].D * stats[1].D).sum())
+    s = stats[1]
+    assert losses.loss_value("sq", s.n_tokens, s.sum_D, s.sum_cD) == losses.loss_value("sq", s.n_tokens, s.sum_D,
+                                                                                         s.sum_cD, s.sum_c)
+    van = losses.opsd_backward(s64.float().requires_grad_(), t64.float(), MASK, targets, "van")
+    assert (van.sum_c, van.sum_cD) == (float(van.n_tokens), van.sum_D)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 3, 64])
+def test_capped_gradient_matches_float64_autograd_on_sum_cD_over_sum_c(chunk_size):
+    s64, t64, targets = _batch(9)
+    D = reference(s64, t64, MASK, "sq")[1][MASK]
+    tau = float(D.median())  # about half of the valid tokens are capped
+    s = s64.clone().requires_grad_()
+    stats = losses.opsd_backward(s, t64, MASK, targets, "sq", chunk_size=chunk_size, tau=tau)
+    losses.finalize_grads([s], "sq", stats.n_tokens, stats.sum_c)
+    ref = s64.clone().requires_grad_()
+    loss, D_full = reference(ref, t64, MASK, "sq", tau)
+    loss.backward()
+    torch.testing.assert_close(s.grad, ref.grad, atol=1e-7, rtol=1e-5)
+    c = D_full.detach().clamp(max=tau) * MASK
+    assert stats.sum_c == pytest.approx(float(c.sum()), rel=1e-6)
+    assert stats.sum_cD == pytest.approx(float((c * D_full.detach()).sum()), rel=1e-6)
+    assert losses.loss_value("sq", stats.n_tokens, stats.sum_D, stats.sum_cD, stats.sum_c) == pytest.approx(
+        float(loss.detach()), rel=1e-6)
+    assert bool((s.grad[~MASK] == 0).all())
+    uncapped = s64.clone().requires_grad_()
+    losses.opsd_backward(uncapped, t64, MASK, targets, "sq", chunk_size=chunk_size)
+    losses.finalize_grads([uncapped], "sq", stats.n_tokens, stats.sum_D)
+    assert not torch.allclose(uncapped.grad, s.grad)  # the cap changes the gradient
+
+
+def test_a_cap_above_every_D_is_exactly_uncapped():
+    s64, t64, targets = _batch(10)
+    D = reference(s64, t64, MASK, "sq")[1]
+    runs = []
+    for tau in (None, float(D.max()) + 1.0):
+        s = s64.float().requires_grad_()
+        st = losses.opsd_backward(s, t64.float(), MASK, targets, "sq", chunk_size=4, tau=tau)
+        losses.finalize_grads([s], "sq", st.n_tokens, st.sum_c)
+        runs.append((s.grad, st))
+    (g0, st0), (g1, st1) = runs
+    assert torch.equal(g0, g1) and (st0.sum_c, st0.sum_cD) == (st1.sum_c, st1.sum_cD)
+
+
+def test_capped_weight_stats_and_loss_on_a_hand_example():
+    D, tau = [0.1, 0.5, 2.0, 3.0], 1.0
+    stats = losses.sq_weight_stats(D, tau)  # c = [0.1, 0.5, 1, 1], mean 0.65; w = c / 0.65
+    assert stats["sq_w_mean"] == pytest.approx(1.0) and stats["sq_w_max"] == pytest.approx(1 / 0.65)
+    assert stats["sq_eff_token_frac"] == pytest.approx(2.6**2 / (4 * 2.26))  # (sum c)^2 / (n sum c^2)
+    assert stats["sq_capped_frac"] == 0.5  # 2.0 and 3.0 are above tau
+    uncapped = losses.sq_weight_stats(D)  # w = D / mean D, as before the cap
+    assert uncapped["sq_w_max"] == pytest.approx(3.0 / 1.4) and uncapped["sq_capped_frac"] is None
+    assert losses.sq_weight_stats(D, 10.0)["sq_w_max"] == uncapped["sq_w_max"]  # nothing capped
+    assert losses.sq_weight_stats(D, 10.0)["sq_capped_frac"] == 0.0
+    # loss = sum c D / sum c = (0.01 + 0.25 + 2 + 3) / 2.6
+    assert losses.loss_value("sq", 4, 5.6, 5.26, 2.6) == pytest.approx(5.26 / 2.6)
+    assert losses.loss_value("sq", 4, 5.6, 0.0, 0.0) != losses.loss_value("sq", 4, 5.6, 0.0, 0.0)  # nan
+
+
+def test_the_cap_must_be_positive_finite_and_sq_only():
+    s64, t64, targets = _batch(11)
+    for arm, tau, match in [("van", 1.4, "sq arm only"), ("sq", 0.0, "> 0"), ("sq", -1.0, "> 0"),
+                            ("sq", float("inf"), "> 0"), ("sq", float("nan"), "> 0"), ("sq", True, "> 0"),
+                            ("sq", "1.4", "> 0")]:
+        with pytest.raises(ValueError, match=match):
+            losses.opsd_backward(s64.clone().requires_grad_(), t64, MASK, targets, arm, tau=tau)
 
 
 def test_sq_is_van_with_normalized_D_weights():

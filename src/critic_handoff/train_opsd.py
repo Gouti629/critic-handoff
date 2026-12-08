@@ -14,8 +14,10 @@ step k describes the update made from rollouts/step_{k-1}.parquet, which the pol
   2. P prompts x G rollouts, with vLLM's sampled-token log-probs
   3. grade every rollout in one long-lived GradingPool (reward 0/1; truncated completions graded as they are)
   4. micro-batches by token budget (batching.token_budget_batches)
-  5. teacher logits (adapter off, no_grad) and student logits (adapter on, grad) -> losses.opsd_backward
-  6. losses.finalize_grads -> clip -> AdamW -> warmup scheduler -> zero_grad
+  5. teacher logits (adapter off, no_grad) and student logits (adapter on, grad) -> losses.opsd_backward (sq:
+     weights capped at train.sq_weight_cap_nats when set)
+  6. losses.finalize_grads -> clip -> AdamW -> warmup scheduler -> zero_grad (train.stop_on_probe_rise, when set,
+     stops the run on a probe_D rise or a non-finite loss / grad norm: state saved and pushed, exit code 3)
   7. rollouts/step_XXXX.parquet, top_tokens.jsonl, metrics.jsonl
   8. adapters/, evals (evals.jsonl), fork_stepXXXX/, resume/ and Hub pushes on their schedules
 Prompt order and rollout seeds depend on train.seed only, never on the arm, so van and sq runs with the same
@@ -93,7 +95,13 @@ OPERATIONAL_KEYS = (
     "grading.num_workers",            # worker count: each job's timeout starts when a worker picks it up
     "eval",                           # eval sets and settings: evals never feed training
     "engine.gpu_memory_utilization",  # vLLM's KV-cache budget: batch composition, so floating-point order only
+    "train.stop_on_probe_rise",       # early-stop guard: decides when the run ends, never what a step computes
 )
+# Hashed only when set (not null): a config that leaves them null hashes exactly like one written before they
+# existed, so earlier runs still resume, while a set value (it changes the numbers) must match.
+HASHED_WHEN_SET = ("train.sq_weight_cap_nats",)
+PROBE_RISE_MIN_STEP = 21  # train.stop_on_probe_rise looks at probe steps (metrics row step) from here on
+EXIT_EARLY_STOP = 3  # train_opsd.py's exit code when the early-stop guard stops a run
 HASH_VERSION = 2  # recorded in resume states; a state without it predates it (see resume_point)
 # a5c1e99's hash left out the whole grading section (grading.timeout_s changes rewards) and engine.extra_kwargs
 # (any vllm.LLM argument, e.g. dtype or quantization). Both are hashed now; a resume state from before (no
@@ -111,6 +119,14 @@ _INDEXED_RE = re.compile(r"(?:fork_)?step_?(\d+)(?:\.parquet)?(?:\.tmp|\.old)?")
 
 class ResumeError(RuntimeError):
     """The run directory belongs to a different run, or its resume state cannot continue this one."""
+
+
+class EarlyStopped(RuntimeError):
+    """train.stop_on_probe_rise stopped the run: the state is saved; ``info`` says why (metrics row, run_meta)."""
+
+    def __init__(self, message: str, info: Mapping):
+        super().__init__(message)
+        self.info = dict(info)
 
 
 # ------------------------------------------------------------------------------------------------ config
@@ -161,6 +177,17 @@ def validate_config(cfg: Mapping) -> None:
     repeated = sorted(i for i, n in Counter(excluded).items() if n > 1)
     if repeated:
         raise ConfigError(f"train.exclude_ids lists {repeated} more than once")
+    tau = tc.get("sq_weight_cap_nats")
+    if tau is not None:
+        if not (_is_number(tau) and math.isfinite(tau) and tau > 0):
+            raise ConfigError(f"train.sq_weight_cap_nats must be null (uncapped) or a number > 0 in nats (write "
+                              f"1.40), got {tau!r}")
+        if tc["arm"] != "sq":
+            raise ConfigError(f"train.sq_weight_cap_nats caps the sq arm's weights; it must be null for "
+                              f"train.arm={tc['arm']}")
+    rise = tc.get("stop_on_probe_rise")
+    if rise is not None and not (_is_number(rise) and math.isfinite(rise) and rise >= 0):
+        raise ConfigError(f"train.stop_on_probe_rise must be null (off) or a fraction >= 0 (e.g. 0.10), got {rise!r}")
     sequences = tc["prompts_per_step"] * tc["rollouts_per_prompt"]
     if sequences != cfg["filter"]["sequences_per_step"]:
         raise ConfigError(f"train.prompts_per_step x train.rollouts_per_prompt = {sequences}, but "
@@ -187,19 +214,25 @@ def validate_config(cfg: Mapping) -> None:
         logger.warning("train.fork_step=%d comes after train.steps=%d: no fork state", tc["fork_step"], tc["steps"])
 
 
-def run_dir_for(cfg: Mapping) -> Path:
+def run_name(cfg: Mapping) -> str:
+    """<arm>-s<seed>, or sqcap-s<seed> for a capped sq run (train.sq_weight_cap_nats): its own folder, Hub path and
+    W&B name, so a capped run never writes where an uncapped one lives."""
     tc = cfg["train"]
-    return resolve_path(cfg.get("run_dir") or f"runs/phaseA/{tc['arm']}-s{tc['seed']}")
+    return f"sqcap-s{tc['seed']}" if tc.get("sq_weight_cap_nats") is not None else f"{tc['arm']}-s{tc['seed']}"
+
+
+def run_dir_for(cfg: Mapping) -> Path:
+    return resolve_path(cfg.get("run_dir") or f"runs/phaseA/{run_name(cfg)}")
 
 
 def _hash_without(cfg: Mapping, operational: Sequence[str]) -> str:
     trimmed = copy.deepcopy(dict(cfg))
-    for dotted in operational:
+    for dotted in (*operational, *HASHED_WHEN_SET):
         *parents, last = dotted.split(".")
         node = trimmed
         for part in parents:
             node = node.get(part) if isinstance(node, dict) else None
-        if isinstance(node, dict):
+        if isinstance(node, dict) and (dotted in operational or node.get(last) is None):
             node.pop(last, None)
     payload = json.dumps({"config": trimmed, "prompt_version": prompts.PROMPT_VERSION}, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
@@ -211,8 +244,9 @@ def config_hash(cfg: Mapping) -> str:
 
 
 def config_hash_v1(cfg: Mapping) -> str:
-    """config_hash as a5c1e99 computed it (OPERATIONAL_KEYS_V1), for resume states without hash_version."""
-    return _hash_without(cfg, OPERATIONAL_KEYS_V1)
+    """config_hash as a5c1e99 computed it (OPERATIONAL_KEYS_V1), for resume states without hash_version. Keys added
+    since then are left out as they would have been: train.stop_on_probe_rise, and HASHED_WHEN_SET when null."""
+    return _hash_without(cfg, (*OPERATIONAL_KEYS_V1, "train.stop_on_probe_rise"))
 
 
 _MISSING = object()
@@ -459,8 +493,9 @@ def _concat(items: Sequence[Mapping], key: str, dtype=np.float64) -> np.ndarray:
     return np.concatenate(parts) if parts else np.zeros(0, dtype=dtype)
 
 
-def summarize_step(items: Sequence[Mapping], arm: str) -> dict:
-    """Step metrics from per-rollout D, r, logp_s, sampler_logprobs, answer masks, rewards and finish reasons."""
+def summarize_step(items: Sequence[Mapping], arm: str, tau: float | None = None) -> dict:
+    """Step metrics from per-rollout D, r, logp_s, sampler_logprobs, answer masks, rewards and finish reasons.
+    ``tau``: the sq weight cap (train.sq_weight_cap_nats), None uncapped."""
     D, r = _concat(items, "D"), _concat(items, "r")
     gap = _concat(items, "sampler_logprobs") - _concat(items, "logp_s")
     answer = _concat(items, "answer", dtype=bool)
@@ -470,7 +505,12 @@ def summarize_step(items: Sequence[Mapping], arm: str) -> dict:
     def share(x: float):
         return x / total if total > 0 else None
 
-    out = {"loss": losses.loss_value(arm, n, total, float((D * D).sum())), "token_mean_D": total / n if n else None}
+    if tau is None:
+        loss = losses.loss_value(arm, n, total, float((D * D).sum()))
+    else:
+        c = np.minimum(D, tau)
+        loss = losses.loss_value(arm, n, total, float((c * D).sum()), float(c.sum()))
+    out = {"loss": loss, "token_mean_D": total / n if n else None}
     if n:
         p50, p90, p99 = (float(v) for v in np.percentile(D, [50, 90, 99]))
         top_k = max(1, math.ceil(0.01 * n))
@@ -481,10 +521,11 @@ def summarize_step(items: Sequence[Mapping], arm: str) -> dict:
     else:
         out.update(dict.fromkeys(("D_p50", "D_p90", "D_p99", "D_max", "top1pct_share_of_D", "answer_share_of_D",
                                   "mean_r", "sampler_gap", "sampler_gap_signed")))
-    weights = losses.sq_weight_stats(D)  # w = D / mean D: the sq arm's weights, logged for both arms
+    weights = losses.sq_weight_stats(D, tau)  # w = c / mean c, c = min(D, tau): the sq weights, logged for both arms
     out.update(
         sq_w_max=weights["sq_w_max"],
         sq_eff_token_frac=weights["sq_eff_token_frac"],
+        sq_capped_frac=weights["sq_capped_frac"],
         reward_mean=float(np.mean([it["reward"] for it in items])) if items else None,
         truncation_rate=float(np.mean([it["truncated"] for it in items])) if items else None,
         finished_accuracy=float(np.mean([it["reward"] for it in finished])) if finished else None,
@@ -495,13 +536,15 @@ def summarize_step(items: Sequence[Mapping], arm: str) -> dict:
     return out
 
 
-def top_tokens(items: Sequence[Mapping], tokenizer, k: int, context: int) -> list[dict]:
-    """The k tokens with the largest D in the step, each with its weight w = D / mean D and decoded context."""
+def top_tokens(items: Sequence[Mapping], tokenizer, k: int, context: int, tau: float | None = None) -> list[dict]:
+    """The k tokens with the largest D in the step, each with its sq weight w = c / mean c (c = min(D, tau), D
+    uncapped) and decoded context."""
     lengths = [len(it["D"]) for it in items]
     D = _concat(items, "D")
     if D.size == 0 or k <= 0:
         return []
-    mean_D = float(D.mean())
+    c = D if tau is None else np.minimum(D, tau)
+    mean_c = float(c.mean())
     k = min(k, D.size)
     top = np.argpartition(-D, k - 1)[:k]
     top = top[np.argsort(-D[top], kind="stable")]
@@ -515,8 +558,24 @@ def top_tokens(items: Sequence[Mapping], tokenizer, k: int, context: int) -> lis
         left, right = tokenizer.decode(ids[max(0, t - context) : t]), tokenizer.decode(ids[t + 1 : t + 1 + context])
         out.append({"prompt_id": items[i]["prompt_id"], "sample_idx": items[i]["sample_idx"], "t": t,
                     "token_id": int(ids[t]), "token": token, "D": float(D[flat]),
-                    "w": float(D[flat]) / mean_D if mean_D > 0 else None, "context": f"{left}[[{token}]]{right}"})
+                    "w": float(c[flat]) / mean_c if mean_c > 0 else None, "context": f"{left}[[{token}]]{right}"})
     return out
+
+
+def probe_rise(history: Mapping[int, float], s: int, fraction: float | None) -> dict | None:
+    """train.stop_on_probe_rise: the probe of the policy after s updates (metrics row step s + 1) stops the run if
+    that step is >= PROBE_RISE_MIN_STEP and its probe_D exceeds the running minimum over all earlier probes by
+    more than ``fraction``. ``history``: policy step -> probe_D. None when it does not stop (or the guard is off)."""
+    if fraction is None or s + 1 < PROBE_RISE_MIN_STEP or history.get(s) is None:
+        return None
+    earlier = [v for k, v in history.items() if k < s and v is not None and math.isfinite(v)]
+    if not earlier:
+        return None
+    low, now = min(earlier), float(history[s])
+    if not now > low * (1.0 + fraction):
+        return None
+    return {"reason": "probe_rise", "step": s + 1, "probe_D": now, "running_min": low, "rise": now / low - 1.0,
+            "stop_on_probe_rise": fraction}
 
 
 def gpu_memory() -> dict:
@@ -631,8 +690,9 @@ def reset_after(run_dir: Path, step: int) -> None:
         (run_dir / PROBE_SET).unlink(missing_ok=True)
 
 
-def check_run_dir(run_dir: Path, arm: str, seed: int) -> None:
-    """Refuse a run directory that already belongs to another arm or seed."""
+def check_run_dir(run_dir: Path, arm: str, seed: int, tau: float | None = None) -> None:
+    """Refuse a run directory that already belongs to another arm or seed, or to a capped run when this one is
+    uncapped (train.sq_weight_cap_nats; a run_meta without the key is uncapped), or the reverse."""
     stage = (runmeta.read_run_meta(run_dir).get("stages") or {}).get(STAGE)
     if not stage:
         return
@@ -640,6 +700,10 @@ def check_run_dir(run_dir: Path, arm: str, seed: int) -> None:
     if (prev.get("arm"), prev.get("seed")) != (arm, seed):
         raise ResumeError(f"{run_dir} holds the run train.arm={prev.get('arm')} train.seed={prev.get('seed')}; "
                           f"refusing to write train.arm={arm} train.seed={seed} into it. Use another run_dir.")
+    if prev.get("sq_weight_cap_nats") != tau:
+        raise ResumeError(f"{run_dir} holds a run with train.sq_weight_cap_nats={prev.get('sq_weight_cap_nats')}; "
+                          f"refusing to write a run with train.sq_weight_cap_nats={tau} into it (capped and "
+                          "uncapped runs never share a folder). Use another run_dir.")
 
 
 def _v1_state_diffs(run_dir: Path, cfg: Mapping, meta: Mapping) -> list[str]:
@@ -672,7 +736,8 @@ def resume_point(run_dir: Path, cfg: Mapping, *, arm: str, seed: int, chash: str
     meta = checkpoint.read_state_meta(run_dir / RESUME_DIR)
     if meta is None:
         return None
-    expected = {"arm": arm, "seed": seed, "pool_fingerprint": pool_fingerprint}
+    expected = {"arm": arm, "seed": seed, "pool_fingerprint": pool_fingerprint,
+                "sq_weight_cap_nats": cfg["train"].get("sq_weight_cap_nats")}  # a state without it is uncapped
     diffs = [f"{key}: saved {meta.get(key)!r}, now {value!r}" for key, value in expected.items()
              if meta.get(key) != value]
     version = meta.get("hash_version")
@@ -790,6 +855,8 @@ class Trainer:
         self.hub, self.wandb = hub, wandb_run
         self.pool_stats, self.chash = pool_stats, chash
         self.git = dict(git or {})  # the checkout this process started from: the code it runs
+        self.tau = self.tc.get("sq_weight_cap_nats")  # the sq weight cap; None uncapped
+        self.stop_rise = self.tc.get("stop_on_probe_rise")  # the early-stop guard; None off
         self.by_id = {ex["id"]: ex for ex in pool}
         self.schedule = PromptSchedule(list(self.by_id), self.seed, self.tc["prompts_per_step"])
         self.params = [p for p in model.parameters() if p.requires_grad]
@@ -809,7 +876,7 @@ class Trainer:
             "step": step, "arm": self.arm, "seed": self.seed, "config_hash": self.chash,
             "hash_version": HASH_VERSION, "pool_fingerprint": self.pool_stats["fingerprint"],
             "prompt_version": prompts.PROMPT_VERSION, "git_commit": self.git.get("commit"),
-            "git_dirty": self.git.get("dirty"), "saved_at": runmeta.now_iso(),
+            "git_dirty": self.git.get("dirty"), "sq_weight_cap_nats": self.tau, "saved_at": runmeta.now_iso(),
         })
 
     def restore(self, path: Path) -> dict:
@@ -974,10 +1041,12 @@ class Trainer:
         if s % tc["probe_every"] == 0:
             with _timer(timings, "probe", sync=self.cuda):
                 probe = self.probes(items, s)
+        # the guard decides at the probe; the step still completes, then the run stops after it
+        rise = probe_rise(self.probe_history, s, self.stop_rise) if probe["probe_D"] is not None else None
 
         # 4-5. micro-batches: teacher scores (no grad), student forward + closed-form backward
         batches = micro_batches(items, tc["micro_batch_tokens"])
-        n_tokens, sum_D = 0, 0.0
+        n_tokens, sum_D, sum_c, sum_cD = 0, 0.0, 0.0, 0.0
         for b, idx in enumerate(batches):
             sub = [items[i] for i in idx]
             completions = [it["completion_token_ids"] for it in sub]
@@ -990,10 +1059,13 @@ class Trainer:
             with _timer(timings, "student_fwd_bwd", sync=self.cuda):
                 s_logits, _ = policy_logits(self.model, s_prompts, completions, adapter=True, grad=True)
                 targets = scoring.completion_targets(completions, device=mask.device)
-                stats = losses.opsd_backward(s_logits, t_logits, mask, targets, self.arm, tc["chunk_size"])
+                stats = losses.opsd_backward(s_logits, t_logits, mask, targets, self.arm, tc["chunk_size"],
+                                             tau=self.tau)
                 del s_logits, t_logits
             n_tokens += stats.n_tokens
             sum_D += stats.sum_D
+            sum_c += stats.sum_c  # sq's normalizer C: sum D uncapped (the same floats as sum_D)
+            sum_cD += stats.sum_cD
             per_token = {name: getattr(stats, name).cpu().numpy() for name in ("D", "r", "logp_s", "logp_t")}
             for j, it in enumerate(sub):
                 n = len(it["completion_token_ids"])
@@ -1004,8 +1076,13 @@ class Trainer:
 
         # 6. deferred normalization -> clip -> AdamW -> scheduler
         with _timer(timings, "optimizer", sync=self.cuda):
-            losses.finalize_grads(self.params, self.arm, n_tokens, sum_D)
+            step_loss = losses.loss_value(self.arm, n_tokens, sum_D, sum_cD, sum_c)
+            if self.stop_rise is not None and not math.isfinite(step_loss):
+                self.stop_non_finite(s, items, probe, len(batches), loss=step_loss, grad_norm=None)
+            losses.finalize_grads(self.params, self.arm, n_tokens, sum_c)
             grad_norm = float(torch.nn.utils.clip_grad_norm_(self.params, tc["grad_clip"]))
+            if self.stop_rise is not None and not math.isfinite(grad_norm):
+                self.stop_non_finite(s, items, probe, len(batches), loss=step_loss, grad_norm=grad_norm)
             if not math.isfinite(grad_norm):
                 raise RuntimeError(f"step {step}: the gradient norm is {grad_norm}")
             lr = float(self.optimizer.param_groups[0]["lr"])
@@ -1019,7 +1096,7 @@ class Trainer:
         # 7. per-rollout outputs
         for it in items:
             it["answer"] = scoring.answer_token_mask(it["completion_token_ids"], self.tok)
-        summary = summarize_step(items, self.arm)
+        summary = summarize_step(items, self.arm, self.tau)
         temperature = cfg["sampling"]["temperature"]
         _write_parquet([{
             "arm": self.arm, "seed": self.seed, "step": s, "prompt_id": it["prompt_id"],
@@ -1033,7 +1110,7 @@ class Trainer:
         } for it in items], rollout_schema(), run_dir / ROLLOUTS_DIR / f"{step_name(s)}.parquet")
         data.append_jsonl(run_dir / TOP_TOKENS, [{
             "step": step, "rollout_step": s,
-            "tokens": top_tokens(items, self.tok, tc["top_tokens"], tc["top_tokens_context"]),
+            "tokens": top_tokens(items, self.tok, tc["top_tokens"], tc["top_tokens_context"], self.tau),
         }])
 
         # 8. adapter checkpoint and evals, recorded in the metrics row
@@ -1048,6 +1125,8 @@ class Trainer:
                "grad_norm_preclip": grad_norm, "clipped": grad_norm > tc["grad_clip"], **probe,
                "new_tokens": outs.stats["new_tokens"], "new_tokens_per_s": outs.stats["new_tokens_per_s"],
                "n_micro_batches": len(batches), "grading": grading_counts, **memory, "adapter_id": adapter_id}
+        if rise is not None:
+            row["early_stop"] = {**rise, "update_applied": True, "state_step": step}
         row.update(timings={k: round(v, 3) for k, v in timings.items()},
                    wall_seconds=round(time.perf_counter() - started, 2), finished_at=runmeta.now_iso())
         # The row goes out before the resume state of this step: a crash in between redoes the step and
@@ -1060,13 +1139,12 @@ class Trainer:
         if step == tc["fork_step"]:
             with _timer(extra, "save"):
                 self.save_state(run_dir / fork_name(step), step)
-        if step % tc["checkpoint_every"] == 0 or step == tc["steps"]:
+        if step % tc["checkpoint_every"] == 0 or step == tc["steps"] or rise is not None:
             with _timer(extra, "save"):
                 self.save_state(run_dir / RESUME_DIR, step)
         push, include_resume = push_plan(step, cfg)
-        if push and self.hub.repo:
-            extra["push"] += self.hub.push(f"phaseA {self.arm}-s{self.seed} step {step}",
-                                           include_resume=include_resume)
+        if push and self.hub.repo and rise is None:  # a stop is pushed, with resume/, by train()
+            extra["push"] += self.hub.push(f"phaseA {run_name(cfg)} step {step}", include_resume=include_resume)
         if extra:
             for key, value in extra.items():
                 timings[key] += value
@@ -1074,7 +1152,31 @@ class Trainer:
             row["wall_seconds"] = round(time.perf_counter() - started, 2)
             keep = [r for r in read_rows(run_dir / METRICS) if r.get("step") != step]
             _rewrite_rows(run_dir / METRICS, [*keep, row])
+        if rise is not None:
+            raise EarlyStopped(
+                f"early stop after step {step}: probe_D {rise['probe_D']:.4f} is {100 * rise['rise']:.1f}% above its "
+                f"running minimum {rise['running_min']:.4f} over the earlier probes (more than "
+                f"train.stop_on_probe_rise={self.stop_rise}). The state after step {step} is in {RESUME_DIR}/ and "
+                "pushed; to continue past it, rerun with train.stop_on_probe_rise=null.", row["early_stop"])
         return row
+
+    def stop_non_finite(self, s: int, items: Sequence[Mapping], probe: Mapping, n_batches: int, *, loss: float,
+                        grad_norm: float | None) -> None:
+        """The early-stop guard on a non-finite loss or gradient norm: the update is not applied; a metrics row
+        with the reason and a resume state after the previous step (s updates) are written; then EarlyStopped."""
+        step = s + 1
+        self.optimizer.zero_grad(set_to_none=True)
+        info = {"reason": "non_finite", "step": step, "loss": loss, "grad_norm_preclip": grad_norm,
+                "update_applied": False, "state_step": s}
+        data.append_jsonl(self.run_dir / METRICS, [{
+            "step": step, "rollout_step": s, "arm": self.arm, "seed": self.seed, "loss": loss,
+            "grad_norm_preclip": grad_norm, **probe, "n_tokens": sum(len(it.get("D", ())) for it in items),
+            "n_sequences": len(items), "n_micro_batches": n_batches, "early_stop": info,
+            "finished_at": runmeta.now_iso()}])
+        self.save_state(self.run_dir / RESUME_DIR, s)
+        raise EarlyStopped(f"early stop at step {step}: the loss is {loss} and the pre-clip gradient norm "
+                           f"{'not computed' if grad_norm is None else grad_norm}; the update was not applied. The "
+                           f"state after step {s} is in {RESUME_DIR}/ and pushed.", info)
 
     def log_row(self, row: Mapping) -> None:
         logger.info("step %d/%d [%s s%d] loss %.4f D %.4f grad %.3f%s reward %.3f trunc %.3f len %.0f gap %.3f "
@@ -1115,7 +1217,7 @@ def _start_wandb(project: str, cfg: Mapping, run_dir: Path, chash: str):
         import wandb
     except ImportError:
         raise SystemExit("--wandb needs the wandb package: pip install -e '.[wandb]'") from None
-    name = f"phaseA-{cfg['train']['arm']}-s{cfg['train']['seed']}"
+    name = f"phaseA-{run_name(cfg)}"
     return wandb.init(project=project, name=name, group="phaseA", config=dict(cfg), dir=str(run_dir),
                       id=f"{name}-{chash[:8]}", resume="allow")
 
@@ -1132,8 +1234,9 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
     arm, seed = tc["arm"], tc["seed"]
     run_dir = run_dir_for(cfg)
     run_dir.mkdir(parents=True, exist_ok=True)
-    check_run_dir(run_dir, arm, seed)
-    hub = Hub(hf_repo, run_dir, f"phaseA/{arm}-s{seed}")
+    check_run_dir(run_dir, arm, seed, tc.get("sq_weight_cap_nats"))
+    name = run_name(cfg)
+    hub = Hub(hf_repo, run_dir, f"phaseA/{name}")
     hub.check()
 
     pool, pool_stats = load_pool(cfg)
@@ -1177,11 +1280,17 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
             if state is not None:
                 trainer.restore(run_dir / RESUME_DIR)
             totals = trainer.run(start)
+    except EarlyStopped as stop:
+        meta.update(status="stopped", early_stop=stop.info, finished_at=runmeta.now_iso(),
+                    platform=chplatform.platform_info())
+        runmeta.write_stage_meta(run_dir, meta)
+        hub.push(f"phaseA {name} stopped at step {stop.info['step']}", include_resume=True)
+        raise
     except BaseException as exc:
         meta.update(status="failed", error=f"{type(exc).__name__}: {exc}"[:2000], finished_at=runmeta.now_iso(),
                     platform=chplatform.platform_info())
         runmeta.write_stage_meta(run_dir, meta)
-        hub.push(f"phaseA {arm}-s{seed} failed", include_resume=False)
+        hub.push(f"phaseA {name} failed", include_resume=False)
         raise
     finally:
         if wandb_run is not None:
@@ -1196,7 +1305,7 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
     meta.update(status="done", finished_at=entry["finished_at"], wall_seconds=entry["wall_seconds"],
                 platform=chplatform.platform_info())
     runmeta.write_stage_meta(run_dir, meta)
-    logger.info("Phase A %s-s%d: steps %d..%d done in %.1f min; outputs in %s", arm, seed, start + 1, tc["steps"],
+    logger.info("Phase A %s: steps %d..%d done in %.1f min; outputs in %s", name, start + 1, tc["steps"],
                 entry["wall_seconds"] / 60, run_dir)
     return totals
 
@@ -1207,7 +1316,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("overrides", nargs="*", metavar="key=value", help="config overrides, e.g. train.arm=sq")
     parser.add_argument("--config", default=DEFAULT_CONFIG, help=f"config file (default {DEFAULT_CONFIG})")
     parser.add_argument("--hf_repo", default=None,
-                        help="private HF dataset repo (user/name): push run_dir to phaseA/<arm>-s<seed>")
+                        help="private HF dataset repo (user/name): push run_dir to phaseA/<arm>-s<seed> "
+                             "(phaseA/sqcap-s<seed> with train.sq_weight_cap_nats)")
     parser.add_argument("--wandb", action="store_true",
                         help="mirror metrics to Weights & Biases (optional: pip install -e '.[wandb]')")
     parser.add_argument("--wandb_project", default="critic-handoff")
@@ -1239,4 +1349,7 @@ def main(argv: list[str] | None = None) -> int:
     except ResumeError as exc:
         logger.error("%s", exc)
         return 2
+    except EarlyStopped as exc:
+        logger.error("%s", exc)
+        return EXIT_EARLY_STOP
     return 0
