@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import random
 from pathlib import Path
@@ -23,7 +24,17 @@ from conftest import (  # noqa: E402
     install_fake_vllm,
     make_tiny_qwen3,
 )
-from critic_handoff import checkpoint, data, evaluation, grading, rollout, runmeta, scoring, train_opsd  # noqa: E402
+from critic_handoff import (  # noqa: E402
+    checkpoint,
+    data,
+    evaluation,
+    grading,
+    losses,
+    rollout,
+    runmeta,
+    scoring,
+    train_opsd,
+)
 from critic_handoff.config import ConfigError, derive_seed, resolve_path, revisions  # noqa: E402
 from critic_handoff.train_opsd import read_rows  # noqa: E402
 
@@ -570,3 +581,182 @@ def test_checkpoint_and_push_schedules(phase_a_cfg, tmp_path, monkeypatch):
     assert all("adapter_current/**" in excluded(c) for c in calls)
     assert calls[0][calls[0].index("--path_in_repo") + 1] == "phaseA/van-s0" and calls[0][2] == "push"
     assert train_opsd.Hub(None, tmp_path, "x").push("no repo", include_resume=True) == 0.0 and len(calls) == 2
+
+
+# ------------------------------------------------------------------------- the sq weight cap and the early stop
+
+
+def test_the_cap_is_hashed_only_when_set_the_guard_never_and_capped_runs_get_their_own_folder(phase_a_cfg):
+    base = copy.deepcopy(phase_a_cfg)
+    assert base["train"]["sq_weight_cap_nats"] is None and base["train"]["stop_on_probe_rise"] is None
+    before = copy.deepcopy(base)  # a config from before the two keys existed: the same hashes, so runs resume
+    del before["train"]["sq_weight_cap_nats"], before["train"]["stop_on_probe_rise"]
+    assert train_opsd.config_hash(base) == train_opsd.config_hash(before)
+    assert train_opsd.config_hash_v1(base) == train_opsd.config_hash_v1(before)
+    sq, capped, guarded = (copy.deepcopy(base) for _ in range(3))
+    sq["train"]["arm"] = "sq"
+    capped["train"].update(arm="sq", sq_weight_cap_nats=1.4)
+    guarded["train"]["stop_on_probe_rise"] = 0.1
+    assert train_opsd.config_hash(capped) != train_opsd.config_hash(sq)  # the cap changes the numbers
+    assert train_opsd.config_hash_v1(capped) != train_opsd.config_hash_v1(sq)
+    assert train_opsd.config_hash(guarded) == train_opsd.config_hash(base)  # the guard is operational
+    assert train_opsd.config_hash_v1(guarded) == train_opsd.config_hash_v1(base)
+    train_opsd.validate_config(capped)
+    assert train_opsd.run_dir_for(capped) == resolve_path("runs/phaseA/sqcap-s0") != train_opsd.run_dir_for(sq)
+    assert train_opsd.run_dir_for(sq) == resolve_path("runs/phaseA/sq-s0") and train_opsd.run_name(capped) == "sqcap-s0"
+    for update, match in [({"sq_weight_cap_nats": 1.4}, "must be null for train.arm=van"),
+                          ({"arm": "sq", "sq_weight_cap_nats": 0.0}, "> 0"),
+                          ({"arm": "sq", "sq_weight_cap_nats": -1.0}, "> 0"),
+                          ({"arm": "sq", "sq_weight_cap_nats": "1.4"}, "> 0"),
+                          ({"stop_on_probe_rise": -0.1}, "fraction >= 0")]:
+        cfg = copy.deepcopy(base)
+        cfg["train"].update(update)
+        with pytest.raises(ConfigError, match=match):
+            train_opsd.validate_config(cfg)
+
+
+def test_a_cap_above_every_D_trains_exactly_like_the_uncapped_sq_arm(env):
+    env.cfg["train"].update(arm="sq", steps=2, eval_steps=[2])
+    runs = {}
+    for label, tau in (("uncapped", None), ("capped", 1.0e6), ("binding", 1.0e-3)):
+        env.cfg["train"]["sq_weight_cap_nats"] = tau
+        env.cfg["run_dir"] = str(env.tmp_path / label)
+        train_opsd.train(env.cfg)
+        runs[label] = (_adapter_tensors(env.tmp_path / label / "adapters" / "step_0002"),
+                       read_rows(env.tmp_path / label / "metrics.jsonl"))
+    (a, rows_a), (b, rows_b), (c, rows_c) = runs["uncapped"], runs["capped"], runs["binding"]
+    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)  # bit for bit
+    for key in ("loss", "grad_norm_preclip", "sq_w_max", "sq_eff_token_frac"):
+        assert [r[key] for r in rows_a] == [r[key] for r in rows_b], key
+    assert [r["sq_capped_frac"] for r in rows_a] == [None, None] and [r["sq_capped_frac"] for r in rows_b] == [0, 0]
+    assert all(r["sq_capped_frac"] > 0 for r in rows_c) and not all(torch.equal(a[k], c[k]) for k in a)
+    state = checkpoint.read_state_meta(env.tmp_path / "binding" / "resume")
+    assert state["sq_weight_cap_nats"] == 1.0e-3
+
+
+def test_capped_and_uncapped_runs_never_share_a_folder_or_a_resume_state(env):
+    env.cfg["train"]["arm"] = "sq"
+    train_opsd.train(env.cfg)  # uncapped, in env.run_dir
+    capped = copy.deepcopy(env.cfg)
+    capped["train"].update(sq_weight_cap_nats=1.4, steps=4)
+    with pytest.raises(train_opsd.ResumeError, match="train.sq_weight_cap_nats=None"):
+        train_opsd.train(capped)  # the run_meta says uncapped
+    (env.run_dir / "run_meta.json").unlink()  # without run_meta, the resume state says it
+    with pytest.raises(train_opsd.ResumeError, match="sq_weight_cap_nats: saved None, now 1.4"):
+        train_opsd.train(capped)
+
+    path = env.run_dir / "resume" / "state.json"  # a state from before the cap (no key) is uncapped: it resumes
+    state = json.loads(path.read_text(encoding="utf-8"))
+    del state["sq_weight_cap_nats"]
+    path.write_text(json.dumps(state), encoding="utf-8")
+    env.cfg["train"]["steps"] = 4
+    train_opsd.train(env.cfg)
+    assert [r["step"] for r in read_rows(env.run_dir / "metrics.jsonl")] == [1, 2, 3, 4]
+
+    capped["run_dir"] = str(env.tmp_path / "capped")  # and the reverse: a capped folder takes no uncapped run
+    capped["train"]["steps"] = 2
+    train_opsd.train(capped)
+    uncapped = copy.deepcopy(env.cfg)
+    uncapped["run_dir"] = capped["run_dir"]
+    with pytest.raises(train_opsd.ResumeError, match="train.sq_weight_cap_nats=1.4"):
+        train_opsd.train(uncapped)
+
+
+def test_probe_rise_stops_at_step_31_on_the_pre_registered_example():
+    sequence = {1: 0.0951, 6: 0.0932, 11: 0.0851, 16: 0.075, 21: 0.0713, 26: 0.0756, 31: 0.0854}  # metrics steps
+    history, stops = {}, []
+    for step, value in sequence.items():
+        history[step - 1] = value  # keyed by policy step s = step - 1, as Trainer.probe_history
+        stop = train_opsd.probe_rise(history, step - 1, 0.10)
+        if stop:
+            stops.append(stop)
+        assert train_opsd.probe_rise(history, step - 1, None) is None  # null never stops
+    assert [s["step"] for s in stops] == [31]  # 26 is only 6.0% above the minimum 0.0713; 31 is 19.8% above
+    assert (stops[0]["running_min"], stops[0]["probe_D"]) == (0.0713, 0.0854)
+    assert stops[0]["rise"] == pytest.approx(0.0854 / 0.0713 - 1)
+    early = {0: 0.2, 5: 0.1, 10: 0.5}  # a rise before step 21 is not looked at
+    assert train_opsd.probe_rise(early, 10, 0.10) is None
+
+
+def _scripted_probes(monkeypatch, values):
+    """probe_D of the policy after s updates is values[s]; kl_to_base is 0."""
+    calls = {"n": 0}
+
+    def mean_kl(self, items, kind):
+        if kind != "probe_D":
+            return 0.0
+        calls["n"] += 1
+        return values[calls["n"] - 1]
+
+    monkeypatch.setattr(train_opsd.Trainer, "mean_kl", mean_kl)
+
+
+def test_the_guard_stops_saves_pushes_and_exits_with_code_3(env, monkeypatch, caplog):
+    env.cfg["train"].update(steps=6, probe_every=1, eval_steps=[6], stop_on_probe_rise=0.10)
+    monkeypatch.setattr(train_opsd, "PROBE_RISE_MIN_STEP", 3)  # the real 21 would need 21 steps on CPU
+    pushes = []
+    monkeypatch.setattr(train_opsd.Hub, "push", lambda self, message, include_resume: pushes.append(
+        (message, include_resume)) or 0.0)
+    _scripted_probes(monkeypatch, [0.10, 0.09, 0.08, 0.085, 0.095, 0.2])  # step 4: +6.25%; step 5: +18.75%
+    with pytest.raises(train_opsd.EarlyStopped, match="early stop after step 5") as stopped:
+        train_opsd.train(env.cfg)
+    rows = read_rows(env.run_dir / "metrics.jsonl")
+    assert [r["step"] for r in rows] == [1, 2, 3, 4, 5] and "early_stop" not in rows[3]
+    assert rows[4]["early_stop"] == stopped.value.info
+    assert (stopped.value.info["reason"], stopped.value.info["update_applied"]) == ("probe_rise", True)
+    assert checkpoint.read_state_meta(env.run_dir / "resume")["step"] == 5  # saved after the step
+    meta = runmeta.read_run_meta(env.run_dir)["stages"]["phaseA"]
+    assert meta["status"] == "stopped" and meta["early_stop"]["step"] == 5
+    assert pushes and pushes[-1] == ("phaseA van-s0 stopped at step 5", True)
+
+    env.cfg["train"]["stop_on_probe_rise"] = None  # operational: switching it off resumes the same run
+    _scripted_probes(monkeypatch, [0.2])
+    train_opsd.train(env.cfg)
+    assert [r["step"] for r in read_rows(env.run_dir / "metrics.jsonl")] == [1, 2, 3, 4, 5, 6]
+
+    def stopped_train(*args, **kwargs):
+        raise train_opsd.EarlyStopped("early stop after step 5: why", {"step": 5})
+
+    monkeypatch.setattr(train_opsd, "train", stopped_train)
+    caplog.clear()
+    assert train_opsd.main(["--allow_dirty"]) == train_opsd.EXIT_EARLY_STOP == 3
+    assert "early stop after step 5: why" in caplog.text
+
+
+def test_without_the_guard_the_same_probes_never_stop(env, monkeypatch):
+    env.cfg["train"].update(steps=6, probe_every=1, eval_steps=[6])
+    monkeypatch.setattr(train_opsd, "PROBE_RISE_MIN_STEP", 3)
+    _scripted_probes(monkeypatch, [0.10, 0.09, 0.08, 0.085, 0.095, 0.2])
+    train_opsd.train(env.cfg)
+    rows = read_rows(env.run_dir / "metrics.jsonl")
+    assert [r["step"] for r in rows] == [1, 2, 3, 4, 5, 6] and not any("early_stop" in r for r in rows)
+
+
+def test_a_nan_loss_stops_at_once_without_applying_the_update(env, monkeypatch):
+    env.cfg["train"].update(steps=3, stop_on_probe_rise=0.10)
+    current, snapshot = {}, {}
+    real_step, real_backward = train_opsd.Trainer.step, losses.opsd_backward
+
+    def step(self, s):
+        current["s"] = s
+        if s == 1:
+            snapshot.update({n: p.detach().clone() for n, p in self.model.named_parameters() if p.requires_grad})
+        return real_step(self, s)
+
+    def backward(*args, **kwargs):
+        stats = real_backward(*args, **kwargs)
+        nan = float("nan")
+        return dataclasses.replace(stats, sum_D=nan, sum_c=nan, sum_cD=nan) if current["s"] == 1 else stats
+
+    monkeypatch.setattr(train_opsd.Trainer, "step", step)
+    monkeypatch.setattr(losses, "opsd_backward", backward)
+    with pytest.raises(train_opsd.EarlyStopped, match="early stop at step 2: the loss is nan") as stopped:
+        train_opsd.train(env.cfg)
+    assert (stopped.value.info["reason"], stopped.value.info["update_applied"]) == ("non_finite", False)
+    rows = read_rows(env.run_dir / "metrics.jsonl")
+    assert [r["step"] for r in rows] == [1, 2] and rows[1]["early_stop"]["reason"] == "non_finite"
+    assert checkpoint.read_state_meta(env.run_dir / "resume")["step"] == 1  # the state before the bad step
+    saved = _adapter_tensors(env.run_dir / "resume" / "adapter")
+    assert len(saved) == len(snapshot) and all(  # the update was not applied: the weights of the step-2 start
+        any(torch.equal(t, w) for w in snapshot.values()) for t in saved.values())
+    assert runmeta.read_run_meta(env.run_dir)["stages"]["phaseA"]["status"] == "stopped"

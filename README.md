@@ -133,8 +133,23 @@ clip 1.0). The loss, per completion position t over the whole vocabulary:
 ```
 D_t = KL(p_T(. | x, y*, y_<t) || p_S(. | x, y_<t))
 van: L = sum_t D_t / N                          N = completion tokens in the step
-sq:  L = sum_t sg(D_t) D_t / sum_t sg(D_t)      = sum_t w_t D_t / N with w_t = sg(D_t) / mean(sg(D))
+sq:  L = sum_t c_t D_t / sum_t c_t              c_t = min(sg(D_t), tau); weights w_t = c_t / mean(c), mean 1
+     uncapped (tau = null): c_t = sg(D_t), i.e. L = sum_t w_t D_t / N with w_t = sg(D_t) / mean(sg(D))
 ```
+
+**Weight cap (sq only).** `train.sq_weight_cap_nats` is tau: null (uncapped, the default and the original sq
+arm, bit for bit) or a cap in nats. The pre-registered fallback for an unstable sq arm caps the weights at 20x:
+tau = 1.40 nats, 20 x Phase 0's mean token KL of 0.070. The gradient G_t = c_t (p_S - p_T) m_t is divided by
+C = sum_t m_t c_t over the whole step (deferred normalization, exact under micro-batching). A capped run lives in
+`runs/phaseA/sqcap-s<seed>` (Hub `phaseA/sqcap-s<seed>`), never in an uncapped run's folder; tau is in the config
+hash, and a capped run never resumes an uncapped state, nor the reverse.
+
+**Early stop.** `train.stop_on_probe_rise` (null = off, the default) stops a run at the first probe step >= 21
+where probe_D exceeds its running minimum over all earlier probes by more than that fraction (the step completes
+first), or at once on a non-finite loss or gradient norm (that update is not applied). The state is saved and
+pushed, the reason goes into the metrics row (`early_stop`) and run_meta (status `stopped`), and
+`train_opsd.py` exits with code 3. It is operational (not hashed): rerun with `train.stop_on_probe_rise=null` to
+continue past a stop.
 
 Prompt order and rollout seeds come from `train.seed` alone, so van and sq with the same seed see the same
 prompts with the same random streams (common random numbers).
@@ -165,6 +180,16 @@ The full runs, each into its own run dir and Hub folder:
 for arm in van sq; do for seed in 0 1; do
   python scripts/train_opsd.py train.arm=$arm train.seed=$seed --hf_repo <hf-user>/critic-handoff-runs
 done; done
+```
+
+The capped sq runs (the pre-registered fallback), into `runs/phaseA/sqcap-s<seed>`; exit code 3 means the
+early-stop guard stopped the run (see above):
+
+```bash
+for seed in 0 1; do
+  python scripts/train_opsd.py train.arm=sq train.seed=$seed train.sq_weight_cap_nats=1.40 \
+    train.stop_on_probe_rise=0.10 --hf_repo <hf-user>/critic-handoff-runs
+done
 ```
 
 **Resume.** Rerun the same command. The run continues from `resume/`, which is written every 10 steps; steps
@@ -203,7 +228,7 @@ every 10 steps:
 
 | Path | Contents |
 |---|---|
-| `metrics.jsonl` | One row per step; the source of truth (`--wandb` mirrors it to W&B). `step` k is the policy after k updates; `rollout_step` (k-1) is the policy that sampled the row's rollouts. Fields: lr, loss, token_mean_D, D_p50/p90/p99/max, top1pct_share_of_D, answer_share_of_D, mean_r, sq_w_max and sq_eff_token_frac (the sq weights w = D / mean D, logged for both arms), grad_norm_preclip, clipped, reward_mean, truncation_rate, finished_accuracy, mean_completion_len, sampler_gap(_signed), new_tokens_per_s, timings, peak_gpu_mem_gb, gpu_mem_used_gb, n_micro_batches, probe_D, kl_to_base, grading counts |
+| `metrics.jsonl` | One row per step; the source of truth (`--wandb` mirrors it to W&B). `step` k is the policy after k updates; `rollout_step` (k-1) is the policy that sampled the row's rollouts. Fields: lr, loss, token_mean_D, D_p50/p90/p99/max, top1pct_share_of_D, answer_share_of_D, mean_r, sq_w_max, sq_eff_token_frac and sq_capped_frac (the sq weights as used, w = c / mean c with c = min(D, tau), logged for both arms; sq_capped_frac is the share of tokens with D > tau, null uncapped), early_stop (only on the step the guard stopped at), grad_norm_preclip, clipped, reward_mean, truncation_rate, finished_accuracy, mean_completion_len, sampler_gap(_signed), new_tokens_per_s, timings, peak_gpu_mem_gb, gpu_mem_used_gb, n_micro_batches, probe_D, kl_to_base, grading counts |
 | `rollouts/step_XXXX.parquet` | Every rollout sampled by the policy after XXXX updates, for training a critic offline later: prompt and completion token ids, text, finish reason, truncated, reward, grade status, temperature, vLLM's sampled-token log-probs, the trainer's student and teacher log-probs of the same tokens, D per token, adapter sha256 |
 | `top_tokens.jsonl` | Per step, the 20 tokens with the largest D, with w = D / mean D and decoded context |
 | `probe_set.parquet` | The fixed probe set: the first 16 rollouts of step 0 |
@@ -443,9 +468,17 @@ stopping is a decision the student makes. Truncated completions use all their po
 
 **Closed-form gradient, deferred normalization.** Nothing autograds through log_softmax. The gradient of D_t
 with respect to the student logits is exactly p_S - p_T, so each micro-batch computes, in fp32 chunks,
-G_t = c_t (p_S - p_T) m_t (c_t = 1 for van, D_t for sq) and calls `student_logits.backward(G)`. After the last
-micro-batch every LoRA gradient is divided by N (van) or S = sum D (sq), then clipped. Micro-batching is then
-exact for both arms, although sq needs the whole step's sum.
+G_t = c_t (p_S - p_T) m_t (c_t = 1 for van, min(D_t, tau) for sq: D_t uncapped) and calls
+`student_logits.backward(G)`. After the last micro-batch every LoRA gradient is divided by N (van) or
+C = sum c (sq; S = sum D uncapped), then clipped. Micro-batching is then exact for both arms, although sq needs
+the whole step's sum.
+
+**The sq weight cap is the pre-registered fallback.** A-sq s0 (uncapped) was unstable: it clipped every step
+(pre-clip gradient norm ~26 against 0.48 for van), probe_D rose after step 21 above its step-1 value, KL to the
+base reached 0.21 (van ~0.03), and MATH-500 fell 12 points by step 50. The capped runs (tau = 1.40 nats, 20 x the
+Phase 0 mean token KL) keep the uncapped arm's definition below tau. The cap is hashed only when set, so every
+earlier config and resume state hashes as before. The early-stop guard is off by default for the same reason:
+existing runs behave exactly as they did.
 
 **vLLM colocated at 0.40, without sleep mode.** Generation and training share one 40 GB A100 in one process;
 vLLM keeps 40% of the memory throughout.

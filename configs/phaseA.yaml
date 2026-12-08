@@ -28,6 +28,12 @@ train:
   weight_decay: 0.0
   warmup_steps: 10            # linear warmup over the first 10 updates, then constant
   grad_clip: 1.0              # max global grad norm; the pre-clip norm is logged every step
+  sq_weight_cap_nats: null    # sq only: cap the weights, c_t = min(D_t, tau) (pre-registered fallback). null =
+                              #   uncapped; the capped runs use 1.40 (20 x Phase 0's mean token KL, 0.070) and go to
+                              #   runs/phaseA/sqcap-s<seed>. Hashed when set: it changes the numbers
+  stop_on_probe_rise: null    # early stop (operational): from probe step 21, stop if probe_D exceeds its running
+                              #   minimum over earlier probes by more than this fraction, or on a non-finite loss or
+                              #   grad norm; state saved + pushed, exit code 3. null = off; the capped runs use 0.10
   micro_batch_tokens: 8192    # padded tokens per micro-batch: B x (max(teacher, student prompt) + completion)
   gradient_checkpointing: true  # non-reentrant, student forward only
   chunk_size: 64              # completion positions per fp32 loss chunk

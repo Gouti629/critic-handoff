@@ -9,18 +9,19 @@ p_T is the teacher (the base model, adapter off, prompted with the reference sol
 (base + LoRA, plain prompt), both scored on the student's own sampled tokens. Two arms:
 
     van:  L = sum_t m_t D_t / N                          N = valid tokens in the WHOLE step
-    sq:   L = sum_t m_t w_t D_t / N,  w_t = sg(D_t) / mean_valid(sg(D_t)) over the WHOLE step
-            = sum_t m_t sg(D_t) D_t / S                  S = sum_t m_t D_t over the whole step
+    sq:   L = sum_t m_t c_t D_t / C,  c_t = min(sg(D_t), tau),  C = sum_t m_t c_t over the WHOLE step
+          i.e. weights w_t = c_t / mean_valid(c) with mean 1. tau = train.sq_weight_cap_nats; tau = None
+          (uncapped) gives c_t = sg(D_t) and C = S = sum_t m_t D_t: w_t = sg(D_t) / mean_valid(sg(D_t)).
 
 Nothing autograds through log_softmax. The gradient of D_t w.r.t. the student logits is exactly p_S - p_T, so
 opsd_backward computes, per micro-batch, in fp32 chunks of positions under no_grad,
 
-    G_t = c_t (p_S - p_T) m_t,    c_t = 1 (van) or D_t (sq),
+    G_t = c_t (p_S - p_T) m_t,    c_t = 1 (van) or min(D_t, tau) (sq; D_t when uncapped),
 
 casts G to the logits dtype and calls ``student_logits.backward(G)``: the LoRA ``.grad`` accumulates
-sum_t c_t m_t dD_t/dtheta. The normalizer is only known once the whole step is scored (sq needs S), so after
-the last micro-batch finalize_grads divides every ``.grad`` by N (van) or S (sq) ("deferred normalization").
-Micro-batching is then exact for both arms. The logged loss is sum D / N (van) or sum D^2 / sum D (sq).
+sum_t c_t m_t dD_t/dtheta. The normalizer is only known once the whole step is scored (sq needs C), so after
+the last micro-batch finalize_grads divides every ``.grad`` by N (van) or C (sq) ("deferred normalization").
+Micro-batching is then exact for both arms. The logged loss is sum D / N (van) or sum c D / sum c (sq).
 """
 
 from __future__ import annotations
@@ -51,7 +52,19 @@ class OPSDStats:
     logp_t: torch.Tensor  # teacher log-prob of the sampled token
     n_tokens: int  # valid positions: sum of the mask
     sum_D: float  # sum_t m_t D_t
-    sum_cD: float  # sum_t m_t c_t D_t: sum D (van) or sum D^2 (sq)
+    sum_cD: float  # sum_t m_t c_t D_t: sum D (van), sum D^2 (sq uncapped), sum min(D, tau) D (sq capped)
+    sum_c: float  # sum_t m_t c_t: N (van), sum D (sq uncapped), sum min(D, tau) (sq capped)
+
+
+def check_cap(arm: str, tau: float | None) -> float | None:
+    """tau, the sq weight cap in nats: None (uncapped) or a finite number > 0, and only for the sq arm."""
+    if tau is None:
+        return None
+    if arm != "sq":
+        raise ValueError(f"the weight cap tau applies to the sq arm only, not {arm!r}")
+    if isinstance(tau, bool) or not isinstance(tau, (int, float)) or not (math.isfinite(tau) and tau > 0):
+        raise ValueError(f"the weight cap tau must be a finite number > 0 (nats), got {tau!r}")
+    return float(tau)
 
 
 def opsd_backward(
@@ -61,15 +74,18 @@ def opsd_backward(
     targets: torch.Tensor,
     arm: str,
     chunk_size: int = 64,
+    tau: float | None = None,
 ) -> OPSDStats:
     """Accumulate the un-normalized OPSD gradient of one micro-batch into the parameters behind student_logits.
 
     student_logits: (B, T, V), part of the autograd graph (row t predicts completion token t, as returned by
     scoring.completion_logits). teacher_logits: (B, T, V), no graph needed. mask: (B, T) bool, True on
     completion tokens (an EOS that vLLM returned is a completion token). targets: (B, T) sampled token ids.
-    Call finalize_grads once every micro-batch of the step has been through here.
+    tau: the sq arm's weight cap in nats (c_t = min(D_t, tau)); None is uncapped. Call finalize_grads with the
+    step's N (van) or C = sum of sum_c (sq) once every micro-batch of the step has been through here.
     """
     check_arm(arm)
+    tau = check_cap(arm, tau)
     if student_logits.dim() != 3 or student_logits.shape != teacher_logits.shape:
         raise ValueError(f"logits shapes {tuple(student_logits.shape)} and {tuple(teacher_logits.shape)} differ "
                          "or are not (B, T, V)")
@@ -100,7 +116,8 @@ def opsd_backward(
             D[:, start:end] = d
             logp_s[:, start:end] = torch.where(m, log_s.gather(-1, idx).squeeze(-1), 0.0)
             logp_t[:, start:end] = torch.where(m, log_t.gather(-1, idx).squeeze(-1), 0.0)
-            coeff = m.float() if arm == "van" else d  # c_t m_t (d is already 0 where masked)
+            # c_t m_t (d is already 0 where masked). Uncapped sq uses d itself, exactly as before the cap existed.
+            coeff = m.float() if arm == "van" else d if tau is None else d.clamp(max=tau)
             g = log_s.exp_().sub_(p_t).mul_(coeff.unsqueeze(-1))  # (p_S - p_T) c_t m_t, in place over log_s
             # where() rather than the multiply alone: a non-finite logit at a padded position must not leak in.
             grad[:, start:end] = torch.where(m.unsqueeze(-1), g, 0.0).to(grad.dtype)
@@ -108,14 +125,23 @@ def opsd_backward(
     student_logits.backward(grad)
     del grad
     sum_D = float(D.sum())
+    n_tokens = int(mask.sum())
+    if arm == "van":
+        sum_c, sum_cD = float(n_tokens), sum_D
+    elif tau is None:
+        sum_c, sum_cD = sum_D, float((D * D).sum())
+    else:
+        c = D.clamp(max=tau)  # 0 where masked, like D
+        sum_c, sum_cD = float(c.sum()), float((c * D).sum())
     return OPSDStats(
         D=D,
         r=logp_t - logp_s,
         logp_s=logp_s,
         logp_t=logp_t,
-        n_tokens=int(mask.sum()),
+        n_tokens=n_tokens,
         sum_D=sum_D,
-        sum_cD=sum_D if arm == "van" else float((D * D).sum()),
+        sum_cD=sum_cD,
+        sum_c=sum_c,
     )
 
 
@@ -130,41 +156,49 @@ def normalize_grads(params: Iterable[torch.Tensor], denom: float, what: str = "g
     return denom
 
 
-def finalize_grads(params: Iterable[torch.Tensor], arm: str, N: int, S: float) -> float:
-    """Divide every accumulated ``.grad`` by the step's normalizer, N (van) or S = sum D (sq); returns it.
+def finalize_grads(params: Iterable[torch.Tensor], arm: str, N: int, C: float) -> float:
+    """Divide every accumulated ``.grad`` by the step's normalizer, N (van) or C = sum_t m_t c_t (sq: the sum of
+    every micro-batch's OPSDStats.sum_c; sum D when uncapped); returns it.
 
     Call after the last micro-batch and before clipping, so the clip sees the gradient of the true loss.
     """
     check_arm(arm)
-    denom = float(N) if arm == "van" else float(S)
+    denom = float(N) if arm == "van" else float(C)
     if not (math.isfinite(denom) and denom > 0):
-        raise ValueError(f"cannot normalize the {arm} gradient: N={N}, S={S}")
+        raise ValueError(f"cannot normalize the {arm} gradient: N={N}, C={C}")
     return normalize_grads(params, denom, f"{arm} gradient")
 
 
-def loss_value(arm: str, N: int, sum_D: float, sum_D2: float) -> float:
-    """The step's loss as logged: sum D / N (van) or sum D^2 / sum D (sq)."""
+def loss_value(arm: str, N: int, sum_D: float, sum_cD: float, sum_c: float | None = None) -> float:
+    """The step's loss as logged: sum D / N (van) or sum c D / sum c (sq); sum_c defaults to sum_D (uncapped,
+    where sum_cD = sum D^2)."""
     check_arm(arm)
     if arm == "van":
         return sum_D / N if N else float("nan")
-    return sum_D2 / sum_D if sum_D > 0 else float("nan")
+    denom = sum_D if sum_c is None else sum_c
+    return sum_cD / denom if denom > 0 else float("nan")
 
 
-def sq_weight_stats(D) -> dict:
-    """The sq arm's weights w = D / mean(D) over a step's valid tokens (logged for both arms).
+def sq_weight_stats(D, tau: float | None = None) -> dict:
+    """The sq arm's weights as used, w = c / mean(c) with c = min(D, tau) (c = D uncapped), over a step's valid
+    tokens; logged for both arms (van with tau None: what sq would weigh).
 
     sq_w_mean is 1 by construction; sq_w_max is the largest weight; sq_eff_token_frac = (sum w)^2 / (n sum w^2)
-    is in (0, 1]: 1 when every token weighs the same, ~k/n when k tokens carry all the weight.
+    is in (0, 1]: 1 when every token weighs the same, ~k/n when k tokens carry all the weight. sq_capped_frac is
+    the share of valid tokens with D > tau (None uncapped).
     """
     d = np.asarray(D, dtype=np.float64).ravel()
-    total = float(d.sum())
+    c = d if tau is None else np.minimum(d, tau)
+    total = float(c.sum())
+    capped = None if tau is None or d.size == 0 else float((d > tau).mean())
     if d.size == 0 or total <= 0:
-        return {"sq_w_mean": None, "sq_w_max": None, "sq_eff_token_frac": None}
-    w = d * (d.size / total)
+        return {"sq_w_mean": None, "sq_w_max": None, "sq_eff_token_frac": None, "sq_capped_frac": capped}
+    w = c * (d.size / total)
     return {
         "sq_w_mean": float(w.mean()),
         "sq_w_max": float(w.max()),
         "sq_eff_token_frac": float(w.sum() ** 2 / (d.size * float((w * w).sum()))),
+        "sq_capped_frac": capped,
     }
 
 
