@@ -6,7 +6,7 @@ In OPSD the teacher is the same model, given the reference solution in its promp
 **Status.** Phase 0 (inference only) is done: it checked that the experiment is worth running, built the
 training set and recorded step-0 baselines (`data/`). Phase A (OPSD training, arms van and sq) has run van-s0.
 The sideways critic (see "Critic") is implemented and tested on CPU; start it with its smoke test. Phase B (PPO
-handoff) is a TODO stub.
+handoff): its math is implemented and tested on CPU (`ppo.py`, see "Phase B math"); the trainer is a TODO stub.
 
 ## Setup
 
@@ -584,7 +584,8 @@ src/critic_handoff/
   rollout.py     make_llm (vLLM, LoRA), generate (one llm.generate call; optional sampled-token log-probs)
   scoring.py     completion_logits, per_token_fkl (fp32, chunked, differentiable), answer_token_mask
   batching.py    token-budget batches (Phase 0 kl stage, Phase A micro-batches)
-  losses.py      opsd_backward (closed-form OPSD gradient, van | sq) + finalize_grads; value_loss; PPO: TODO stub
+  losses.py      opsd_backward (closed-form OPSD gradient, van | sq) + finalize_grads; value_loss
+  ppo.py         Phase B math: ppo_policy_loss, gae, whiten, ramp_alpha, ramp_constant, blended_backward, check_rho
   train_opsd.py  Phase A: LoRA policy, teacher = adapter off, the training loop, probes, evals, resume
   critic.py      ValueModel: adapter "v" + value head on the backbone (co-resident with the policy adapter)
   train_critic.py  the critic: train_on_items, replay, manifests, LR selection, final evaluation, decision, Hub
@@ -600,11 +601,26 @@ runs/         gitignored run outputs (synced to a private HF dataset repo)
 tests/        CPU-only, offline
 ```
 
+## Phase B math
+
+`src/critic_handoff/ppo.py` holds Phase B's math as pure functions; `tests/test_ppo.py` checks each against a
+float64 reference. Per-token tensors are (B, T) over completion positions with a bool mask; masked positions are
+selected away with `torch.where`, so a non-finite value there changes nothing.
+
+| Function | What it computes |
+|---|---|
+| `ppo_policy_loss` | rho_t = exp(logp_new - logp_old), loss_t = -min(rho_t A_t, clip(rho_t, 1 - eps, 1 + eps) A_t): the un-normalized masked sum and the valid-token count (deferred normalization, as `value_loss`), plus the clip fraction (tokens where the clip binds), approx KL to pi_old (mean of (rho - 1) - log rho) and mean/max \|rho - 1\| |
+| `gae` | Per sequence, R at the last valid token only and V = 0 after it (terminal, truncated completions too): delta_t = r_t + gamma V_{t+1} - V_t, A_t = delta_t + gamma lambda A_{t+1}; returns-to-go A_t + V_t. lambda = 1 gives exactly A_t = R - V_t and returns R (gamma = 1) |
+| `whiten` | (A - mean) / sqrt(var + eps), mean and population variance over the batch's valid tokens; padding stays 0 |
+| `ramp_alpha` | alpha = min(1, (step - K) / ramp_steps) for the update that produces policy `step` (> K) |
+| `ramp_constant` | C = median(PPO gradient norms) / median(OPSD gradient norms), per minibatch |
+| `blended_backward` | One micro-batch of (1 - alpha) C grad L_OPSD + alpha grad L_PPO: vanilla OPSD by `losses.opsd_backward` (closed form), PPO by autograd, combined on the logits in fp32 and backpropagated once; one normalization by the minibatch's valid tokens. alpha = 1 never reads the teacher logits |
+| `check_rho` | Mean \|rho - 1\| on the first minibatch of a step's first epoch must be < tol (`RhoCheckError`) |
+
 ## Not implemented yet (Phase B)
 
 Each stub's docstring states its job and the Phase 0 step it unlocks:
 - `train_ppo.py`: 0f, ramp constant C; 0g, policy LR check.
-- `losses.ppo_policy_loss`.
 
 Phase B starts from the full state at K = 50 (`fork_step0050/`) and the critic that `critic_eval.json` passes,
 loaded with `ValueModel.from_dir` next to the policy adapter; its warm-up reuses `train_critic.train_on_items`

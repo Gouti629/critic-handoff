@@ -1,5 +1,5 @@
-"""Training losses. Phase A: on-policy self-distillation (OPSD); the critic: value_loss. The PPO policy loss is a
-Phase B TODO stub.
+"""Training losses. Phase A: on-policy self-distillation (OPSD); the critic: value_loss. Phase B's PPO policy loss and
+the rest of its math are in ppo.py.
 
 OPSD, per completion position t, over the full vocabulary:
 
@@ -200,10 +200,6 @@ def sq_weight_stats(D, tau: float | None = None) -> dict:
         "sq_eff_token_frac": float(w.sum() ** 2 / (d.size * float((w * w).sum()))),
         "sq_capped_frac": capped,
     }
-
-
-def ppo_policy_loss(*args, **kwargs):
-    raise NotImplementedError("losses.ppo_policy_loss is a Phase B TODO")
 
 
 def value_loss(values: torch.Tensor, mask: torch.Tensor, returns: torch.Tensor) -> tuple[torch.Tensor, int]:
