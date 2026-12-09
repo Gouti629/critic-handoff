@@ -107,3 +107,17 @@ def test_pull_can_take_only_some_files_and_push_can_delete_remote_ones(tmp_path,
                           "b/**"]) == 0
     assert hub_sync.main(["push", "--repo", "me/runs", "--path", str(tmp_path), "--delete", "x/**"]) == 0
     assert seen["pull"]["include"] == ["a", "b/**"] and seen["push"]["delete"] == ["x/**"]
+
+
+def test_push_can_upload_only_some_files(tmp_path, monkeypatch):
+    """Phase A pushes run_meta.json and timing.json alone once the final status is written."""
+    api = FakeApi()
+    hub_sync.push("me/runs", tmp_path, path_in_repo="phaseA/van-s0", api=api,
+                  include=["run_meta.json", "timing.json"])
+    assert api.calls[-1][1]["allow_patterns"] == ["run_meta.json", "timing.json"]
+    hub_sync.push("me/runs", tmp_path, api=api)
+    assert "allow_patterns" not in api.calls[-1][1]  # everything without include
+    seen = {}
+    monkeypatch.setattr(hub_sync, "push", lambda *args, **kwargs: seen.update(kwargs) or "x")
+    assert hub_sync.main(["push", "--repo", "me/runs", "--path", str(tmp_path), "--include", "run_meta.json"]) == 0
+    assert seen["include"] == ["run_meta.json"]

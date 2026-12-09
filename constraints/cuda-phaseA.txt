@@ -1,0 +1,13 @@
+# The exact versions the Dec 8 Phase A runs and both critics recorded (run_meta.json "packages"): CUDA, A100.
+#   pip install -e . -c constraints/cuda-phaseA.txt
+# eval-anything stays pinned by commit in pyproject.toml. scripts/freeze_env.py writes a file like this one from
+# the current environment (the ROCm pilot: constraints/rocm-phaseB.txt).
+torch==2.14.0
+vllm==0.33.0
+transformers==5.20.2
+peft==0.22.0
+datasets==5.0.1
+pyarrow==23.0.1
+numpy==2.4.6
+math-verify==0.9.0
+huggingface_hub==1.33.0

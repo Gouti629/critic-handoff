@@ -493,7 +493,11 @@ def test_alpha_zero_is_C_times_the_opsd_gradient():
     losses.finalize_grads([direct], "van", o.n_tokens, o.sum_c)
     torch.testing.assert_close(s.grad, 2.5 * direct.grad)
     assert st.ppo is None and st.logp_new is None
-    assert torch.equal(st.D, o.D) and st.sum_D == pytest.approx(o.sum_D, rel=1e-12)
+    assert torch.equal(st.D, o.D)  # the same per-token D (fp32) ...
+    # ... summed in another order: per chunk then as Python floats here, in one float32 D.sum() there. Float32 sums
+    # agree to ~1e-7 relative whatever the order (torch 2.15 differs by 1.6e-8); in float64 the equal D sum exactly.
+    assert st.sum_D == pytest.approx(o.sum_D, rel=1e-6)
+    assert float(st.D.double().sum()) == float(o.D.double().sum())
 
 
 def test_blended_backward_input_checks():

@@ -6,6 +6,11 @@ pins a fingerprint of the prompt texts for each version, so an edit without a ve
 
 configs/evals.yaml repeats SYSTEM_PROMPT (eval-anything reads its prompts from YAML); a test asserts that
 eval-anything renders exactly student_messages() for the same question.
+
+Thinking is off everywhere (ENABLE_THINKING), with one per-run exception: Phase A's train.teacher_thinking renders
+the teacher prompt with Qwen3's thinking mode on (render/encode with thinking=True; check_thinking_on). That is a
+config setting, recorded in run_meta and in Phase A's config hash, not a prompt edit: the texts and this module's
+default stay as they are.
 """
 
 from __future__ import annotations
@@ -23,6 +28,9 @@ TEACHER_INSTRUCTION = "\n\nUnderstand the reference, then solve the problem in y
 # it then ends the generation prompt with an empty think block.
 ENABLE_THINKING = False
 GENERATION_SUFFIX = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+# With thinking on, the generation prompt stops after the assistant header: the model opens <think> itself.
+THINKING_ON_SUFFIX = "<|im_start|>assistant\n"
+THINK_OPEN = "<think>"  # Qwen3's think tag (a plain added token: it stays in decoded text)
 
 
 def student_messages(question: str) -> list[dict[str, str]]:
@@ -39,15 +47,16 @@ def teacher_messages(question: str, solution: str) -> list[dict[str, str]]:
     ]
 
 
-def render(messages: list[dict[str, str]], tokenizer) -> str:
+def render(messages: list[dict[str, str]], tokenizer, thinking: bool = ENABLE_THINKING) -> str:
+    """The chat template with the generation prompt; ``thinking`` is Qwen3's enable_thinking (default: off)."""
     return tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True, enable_thinking=ENABLE_THINKING
+        messages, tokenize=False, add_generation_prompt=True, enable_thinking=thinking
     )
 
 
-def encode(messages: list[dict[str, str]], tokenizer) -> list[int]:
-    """Token ids of ``render(messages)``, exactly as the model sees them (no extra BOS/EOS)."""
-    return list(tokenizer(render(messages, tokenizer), add_special_tokens=False)["input_ids"])
+def encode(messages: list[dict[str, str]], tokenizer, thinking: bool = ENABLE_THINKING) -> list[int]:
+    """Token ids of ``render(messages, thinking=...)``, exactly as the model sees them (no extra BOS/EOS)."""
+    return list(tokenizer(render(messages, tokenizer, thinking), add_special_tokens=False)["input_ids"])
 
 
 def check_thinking_off(prompt_text: str) -> None:
@@ -56,6 +65,16 @@ def check_thinking_off(prompt_text: str) -> None:
         raise ValueError(
             "rendered prompt does not end with Qwen3's empty think block, so thinking may be ON. "
             f"Expected suffix {GENERATION_SUFFIX!r}, got tail {prompt_text[-60:]!r}"
+        )
+
+
+def check_thinking_on(prompt_text: str) -> None:
+    """Raise unless a rendered prompt ends with Qwen3's thinking-on generation prompt: the assistant header with no
+    think block after it (the template adds the empty block only for enable_thinking=False)."""
+    if not prompt_text.endswith(THINKING_ON_SUFFIX):
+        raise ValueError(
+            "rendered prompt does not end with Qwen3's bare assistant header, so thinking may be OFF. "
+            f"Expected suffix {THINKING_ON_SUFFIX!r}, got tail {prompt_text[-60:]!r}"
         )
 
 

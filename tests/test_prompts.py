@@ -108,3 +108,29 @@ def test_answer_token_mask_with_real_tokenizer():
     # token `first` is the one containing the first character of the FINAL \boxed
     assert len(tok.decode(ids[:first])) <= start < len(tok.decode(ids[: first + 1]))
     assert all(mask[first:]) and not any(mask[:first])
+
+
+def test_a_teacher_prompt_rendered_with_thinking_on_lacks_only_the_empty_think_block(stub_tokenizer):
+    messages = prompts.teacher_messages("q", "s")
+    on = prompts.render(messages, stub_tokenizer, thinking=True)
+    assert stub_tokenizer.calls[-1]["enable_thinking"] is True
+    prompts.check_thinking_on(on)
+    off = prompts.render(messages, stub_tokenizer)
+    assert stub_tokenizer.calls[-1]["enable_thinking"] is False  # the default stays off
+    prompts.check_thinking_off(off)
+    assert off == on + "<think>\n\n</think>\n\n"
+    with pytest.raises(ValueError, match="OFF"):
+        prompts.check_thinking_on(off)
+    with pytest.raises(ValueError, match="ON"):
+        prompts.check_thinking_off(on)
+    assert stub_tokenizer.decode(prompts.encode(messages, stub_tokenizer, thinking=True)) == on
+
+
+def test_the_real_qwen3_template_with_thinking_on_ends_at_the_assistant_header():
+    tok = _qwen3_tokenizer()
+    messages = prompts.teacher_messages("What is $1+1$?", "1+1=2. \boxed{2}")
+    on, off = prompts.render(messages, tok, thinking=True), prompts.render(messages, tok)
+    prompts.check_thinking_on(on)
+    prompts.check_thinking_off(off)
+    assert off == on + "<think>\n\n</think>\n\n"
+    assert tok.decode(prompts.encode(messages, tok, thinking=True)) == on

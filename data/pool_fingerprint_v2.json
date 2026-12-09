@@ -1,0 +1,67 @@
+{
+  "version": 2,
+  "fields": [
+    "id",
+    "answer",
+    "question",
+    "solution"
+  ],
+  "pools": {
+    "train_pool": {
+      "key": {
+        "ids": "2c8e1d1988c7eb74"
+      },
+      "n_prompts": 13054,
+      "fingerprint": "b464c8590082bac0",
+      "fingerprint_v2": "357f47db65974b7f"
+    },
+    "filtered_pool": {
+      "key": {
+        "pool_file_records": "c97c59fa1d7066a6"
+      },
+      "n_prompts": 5117,
+      "fingerprint": "2c61cdfa21d39d67",
+      "fingerprint_v2": "7d289e82c0f441eb"
+    },
+    "phaseA_pool": {
+      "key": {
+        "pool_file_records": "c97c59fa1d7066a6",
+        "excluded_ids": [
+          "math-train-intermediate_algebra-59"
+        ]
+      },
+      "n_prompts": 5116,
+      "fingerprint": "f2b48face752e50f",
+      "fingerprint_v2": "7d71fd76827c804c"
+    }
+  },
+  "pool_file": "data/filtered_pool.jsonl",
+  "excluded_ids": [
+    "math-train-intermediate_algebra-59"
+  ],
+  "dataset_revisions": {
+    "openai/gsm8k": "740312add88f781978c0658806c59bc2815b9866",
+    "EleutherAI/hendrycks_math": "21a5633873b6a120296cce3e2df9d5550074f4a3",
+    "HuggingFaceH4/MATH-500": "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be",
+    "google-research-datasets/mbpp": "4bb6404fdc6cacfda99d4ac4205087b89d32030c"
+  },
+  "datasets_version": "4.5.0",
+  "train_pool": {
+    "n_prompts": 13054,
+    "by_source": {
+      "gsm8k": 7473,
+      "math": 5581
+    },
+    "math_rows_skipped": {
+      "level_out_of_range": 1912,
+      "no_boxed_answer": 2,
+      "unparsable_level": 2,
+      "empty_boxed_answer": 2
+    },
+    "duplicates_dropped": [
+      "math-train-algebra-959"
+    ],
+    "contaminated": 0
+  },
+  "created_at": "2026-12-09T23:15:52+00:00"
+}

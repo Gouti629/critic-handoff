@@ -4,6 +4,9 @@ One frozen bf16 base model on one GPU plays both roles:
   student/policy = base + LoRA adapter (PEFT, fp32 LoRA weights), prompted with the question;
   teacher        = the same model with the adapter disabled, prompted with the question and the reference
                    solution (prompts.teacher_messages). It never generates; it scores the student's tokens.
+Both prompts are rendered with Qwen3's thinking mode off, unless train.teacher_thinking is set: the teacher's then
+ends with the bare assistant header (thinking on, as the official OPSD recipe's default) and the student's own
+tokens follow it directly; the student still samples with thinking off. Such a run is <arm>-tthink-s<seed>.
 Rollouts come from vLLM in the same process (rollout.make_llm(enable_lora=True), engine.gpu_memory_utilization
 0.40, no sleep mode), which serves the current adapter from run_dir/adapter_current/.
 
@@ -96,10 +99,16 @@ OPERATIONAL_KEYS = (
     "eval",                           # eval sets and settings: evals never feed training
     "engine.gpu_memory_utilization",  # vLLM's KV-cache budget: batch composition, so floating-point order only
     "train.stop_on_probe_rise",       # early-stop guard: decides when the run ends, never what a step computes
+    "train.sampler_gap_stop",         # sampler-gap stop: decides whether a step's update happens at all, not how
+    "train.probe_file",               # the shared probe set: no-grad forwards, measurement only
+    "probe64",                        # how scripts/build_probe.py builds that file: never read by training
 )
-# Hashed only when set (not null): a config that leaves them null hashes exactly like one written before they
-# existed, so earlier runs still resume, while a set value (it changes the numbers) must match.
-HASHED_WHEN_SET = ("train.sq_weight_cap_nats",)
+# Operational keys added after a5c1e99: its formula (config_hash_v1) leaves them out as it would have.
+OPERATIONAL_SINCE_V1 = ("train.stop_on_probe_rise", "train.sampler_gap_stop", "train.probe_file", "probe64")
+# Hashed only when set, i.e. not at the default given here (null, false): a config that leaves them at it hashes
+# exactly like one written before they existed, so earlier runs still resume, while a set value (it changes the
+# numbers) must match.
+HASHED_WHEN_SET = {"train.sq_weight_cap_nats": None, "train.teacher_thinking": False}
 PROBE_RISE_MIN_STEP = 21  # train.stop_on_probe_rise looks at probe steps (metrics row step) from here on
 EXIT_EARLY_STOP = 3  # train_opsd.py's exit code when the early-stop guard stops a run
 HASH_VERSION = 2  # recorded in resume states; a state without it predates it (see resume_point)
@@ -188,6 +197,15 @@ def validate_config(cfg: Mapping) -> None:
     rise = tc.get("stop_on_probe_rise")
     if rise is not None and not (_is_number(rise) and math.isfinite(rise) and rise >= 0):
         raise ConfigError(f"train.stop_on_probe_rise must be null (off) or a fraction >= 0 (e.g. 0.10), got {rise!r}")
+    if not isinstance(tc.get("teacher_thinking", False), bool):
+        raise ConfigError(f"train.teacher_thinking must be true or false, got {tc.get('teacher_thinking')!r}")
+    gap_stop = tc.get("sampler_gap_stop")
+    if gap_stop is not None and not (_is_number(gap_stop) and math.isfinite(gap_stop) and gap_stop > 0):
+        raise ConfigError(f"train.sampler_gap_stop must be null (off) or a number of nats > 0 (e.g. 0.05), got "
+                          f"{gap_stop!r}")
+    probe_file = tc.get("probe_file")
+    if probe_file is not None and not (isinstance(probe_file, str) and probe_file):
+        raise ConfigError(f"train.probe_file must be null (no shared probe) or a path, got {probe_file!r}")
     sequences = tc["prompts_per_step"] * tc["rollouts_per_prompt"]
     if sequences != cfg["filter"]["sequences_per_step"]:
         raise ConfigError(f"train.prompts_per_step x train.rollouts_per_prompt = {sequences}, but "
@@ -215,10 +233,12 @@ def validate_config(cfg: Mapping) -> None:
 
 
 def run_name(cfg: Mapping) -> str:
-    """<arm>-s<seed>, or sqcap-s<seed> for a capped sq run (train.sq_weight_cap_nats): its own folder, Hub path and
-    W&B name, so a capped run never writes where an uncapped one lives."""
+    """<arm>-s<seed>, or sqcap-s<seed> for a capped sq run (train.sq_weight_cap_nats), with -tthink before -s<seed>
+    when the teacher thinks (train.teacher_thinking): each its own folder, Hub path and W&B name, so a capped or
+    thinking-teacher run never writes where another kind of run lives."""
     tc = cfg["train"]
-    return f"sqcap-s{tc['seed']}" if tc.get("sq_weight_cap_nats") is not None else f"{tc['arm']}-s{tc['seed']}"
+    name = "sqcap" if tc.get("sq_weight_cap_nats") is not None else tc["arm"]
+    return f"{name}{'-tthink' if tc.get('teacher_thinking') else ''}-s{tc['seed']}"
 
 
 def run_dir_for(cfg: Mapping) -> Path:
@@ -232,7 +252,8 @@ def _hash_without(cfg: Mapping, operational: Sequence[str]) -> str:
         node = trimmed
         for part in parents:
             node = node.get(part) if isinstance(node, dict) else None
-        if isinstance(node, dict) and (dotted in operational or node.get(last) is None):
+        # `is`: the defaults are None and False, and 0 must not pass for false
+        if isinstance(node, dict) and (dotted in operational or node.get(last) is HASHED_WHEN_SET[dotted]):
             node.pop(last, None)
     payload = json.dumps({"config": trimmed, "prompt_version": prompts.PROMPT_VERSION}, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
@@ -245,8 +266,8 @@ def config_hash(cfg: Mapping) -> str:
 
 def config_hash_v1(cfg: Mapping) -> str:
     """config_hash as a5c1e99 computed it (OPERATIONAL_KEYS_V1), for resume states without hash_version. Keys added
-    since then are left out as they would have been: train.stop_on_probe_rise, and HASHED_WHEN_SET when null."""
-    return _hash_without(cfg, (*OPERATIONAL_KEYS_V1, "train.stop_on_probe_rise"))
+    since then are left out as they would have been: OPERATIONAL_SINCE_V1, and HASHED_WHEN_SET at its default."""
+    return _hash_without(cfg, (*OPERATIONAL_KEYS_V1, *OPERATIONAL_SINCE_V1))
 
 
 _MISSING = object()
@@ -342,18 +363,47 @@ def load_pool(cfg: Mapping) -> tuple[list[dict], dict]:
     dropped = set(excluded)
     pool = sorted(({**by_id[r["id"]], "p_hat": r.get("p_hat")} for r in records if r["id"] not in dropped),
                   key=lambda ex: ex["id"])
+    fingerprints = pool_fingerprints(train_pool, records, excluded)
+    checked = data.check_pool_fingerprints(fingerprints, data.committed_pool_fingerprints(),
+                                           revisions=dataset_revisions(cfg))
     stats = {  # run_meta.json records these under phaseA.pool
         "n_prompts": len(pool),
         "n_in_pool_file": len(records),
         "excluded_ids": excluded,
         "by_source": dict(sorted(Counter(ex["source"] for ex in pool).items())),
         "fingerprint": data.pool_fingerprint(pool),
+        "fingerprint_v2": fingerprints["phaseA_pool"]["fingerprint_v2"],  # with the reference solutions
         "pool_file": _rel(pool_path),
         "train_pool_fingerprint": train_stats.get("fingerprint"),
+        "fingerprints_v2": fingerprints,  # the train pool, the pool file's prompts and this pool
+        "fingerprints_v2_checked": checked,  # those matched against data/pool_fingerprint_v2.json
     }
-    logger.info("Phase A pool: %d prompts %s, %d excluded by train.exclude_ids %s (fingerprint %s)", len(pool),
-                stats["by_source"], len(excluded), excluded, stats["fingerprint"])
+    logger.info("Phase A pool: %d prompts %s, %d excluded by train.exclude_ids %s (fingerprint %s, v2 %s; checked "
+                "against %s: %s)", len(pool), stats["by_source"], len(excluded), excluded, stats["fingerprint"],
+                stats["fingerprint_v2"], data.POOL_FINGERPRINTS, checked or "nothing comparable")
     return pool, stats
+
+
+def _records_key(records: Sequence[Mapping]) -> str:
+    """What a pool file holds, independent of its line endings: sha256 of its records, in file order."""
+    payload = json.dumps([dict(r) for r in records], sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def pool_fingerprints(train_pool: Sequence[Mapping], records: Sequence[Mapping], excluded: Sequence[str]) -> dict:
+    """data.pool_fingerprint (v1) and pool_fingerprint_v2 (with the solutions) of three pools, each with the key
+    data.check_pool_fingerprints compares on: the train pool (load order), the pool file's prompts (sorted by id) and
+    the Phase A pool, the pool file minus ``excluded`` (sorted by id)."""
+    by_id = {ex["id"]: ex for ex in train_pool}
+    missing = [r["id"] for r in records if r["id"] not in by_id]
+    if missing:
+        raise ValueError(f"{len(missing)} pool-file ids are not in the train pool: {missing[:5]}")
+    file_pool = sorted((by_id[r["id"]] for r in records), key=lambda ex: ex["id"])
+    kept = [ex for ex in file_pool if ex["id"] not in set(excluded)]
+    key = _records_key(records)
+    return {"train_pool": data.fingerprint_entry(train_pool, data.ids_key(train_pool)),
+            "filtered_pool": data.fingerprint_entry(file_pool, {"pool_file_records": key}),
+            "phaseA_pool": data.fingerprint_entry(kept, {"pool_file_records": key, "excluded_ids": sorted(excluded)})}
 
 
 class PromptSchedule:
@@ -471,6 +521,36 @@ def micro_batches(items: Sequence[Mapping], max_tokens: int) -> list[list[int]]:
     return batching.token_budget_batches(lengths, max_tokens, max(1, len(items)))
 
 
+def mean_kl(model, items: Sequence[Mapping], kind: str, *, micro_batch_tokens: int, chunk_size: int) -> float | None:
+    """Token-mean KL over fixed sequences, no grad.
+
+    probe_D:    KL(teacher || current student): adapter off + teacher prompt vs adapter on + student prompt.
+    kl_to_base: KL(pi_theta || pi_0): adapter on vs off, both on the student prompt. per_token_fkl(s, t) is
+                KL(t || s), so the adapter-off logits go in the student slot.
+    Shared by the trainers' probes and scripts/probe_report.py.
+    """
+    total, count = 0.0, 0
+    for idx in micro_batches(items, micro_batch_tokens):
+        sub = [items[i] for i in idx]
+        completions = [it["completion_token_ids"] for it in sub]
+        s_prompts = [it["student_prompt_ids"] for it in sub]
+        if kind == "probe_D":
+            ref, mask = policy_logits(model, [it["teacher_prompt_ids"] for it in sub], completions, adapter=False,
+                                      grad=False)
+            cur, _ = policy_logits(model, s_prompts, completions, adapter=True, grad=False)
+            D, _ = scoring.per_token_fkl(cur, ref, mask, chunk_size=chunk_size)
+        elif kind == "kl_to_base":
+            cur, mask = policy_logits(model, s_prompts, completions, adapter=True, grad=False)
+            ref, _ = policy_logits(model, s_prompts, completions, adapter=False, grad=False)
+            D, _ = scoring.per_token_fkl(ref, cur, mask, chunk_size=chunk_size)
+        else:
+            raise ValueError(f"unknown KL kind {kind!r}: probe_D or kl_to_base")
+        total += float(D.sum())
+        count += int(mask.sum())
+        del cur, ref, D, mask
+    return total / count if count else None
+
+
 # -------------------------------------------------------------------------------------- step statistics
 
 
@@ -534,6 +614,70 @@ def summarize_step(items: Sequence[Mapping], arm: str, tau: float | None = None)
         n_sequences=len(items),
     )
     return out
+
+
+def thinking_stats(items: Sequence[Mapping]) -> dict:
+    """Logged when the teacher thinks (train.teacher_thinking). Its prompt ends at the bare assistant header, where a
+    thinking-mode model opens <think>, while the student's first token comes after an empty think block. D_t0_mean is
+    the mean D at completion position 0 (that mismatch) and D_rest_mean the token-mean D over the other positions;
+    think_tag_rate is the share of rollouts whose decoded text contains <think> (the student opening a think block)."""
+    first = [float(it["D"][0]) for it in items if len(it["D"])]
+    rest = [np.asarray(it["D"][1:], dtype=np.float64) for it in items]
+    rest_n = sum(len(r) for r in rest)
+    return {"D_t0_mean": float(np.mean(first)) if first else None,
+            "D_rest_mean": float(sum(r.sum() for r in rest) / rest_n) if rest_n else None,
+            "think_tag_rate": float(np.mean([prompts.THINK_OPEN in it["text"] for it in items])) if items else None}
+
+
+def sampler_gap(items: Sequence[Mapping]) -> float | None:
+    """Mean |vLLM log-prob - trainer log-prob| over every sampled token of the step (the trainer's logp_s, from the
+    student forward that the update backpropagates through): known before the update. summarize_step logs it too."""
+    gap = _concat(items, "sampler_logprobs") - _concat(items, "logp_s")
+    return float(np.abs(gap).mean()) if gap.size else None
+
+
+GROUPS = ("gsm8k", "math_L3", "math_L4", "math_L5")  # by_group: the pool's sources, MATH by level
+
+
+def group_of(item: Mapping) -> str | None:
+    """A rollout's by_group group: gsm8k, or math_L<level> for MATH levels 3-5; None for anything else."""
+    if item.get("source") == "gsm8k":
+        return "gsm8k"
+    if item.get("source") == "math" and item.get("level") in (3, 4, 5):
+        return f"math_L{item['level']}"
+    return None
+
+
+def group_metrics(items: Sequence[Mapping]) -> dict:
+    """The metrics row's by_group: per group of GROUPS, n_rollouts, reward_mean, reward_minus_p0 (the mean of each
+    rollout's reward minus its prompt's Phase 0 p_hat from the pool file, which takes the prompts' difficulty out),
+    truncation_rate, mean_completion_len and token_mean_D (over the rollouts that carry D). None where empty."""
+    out = {}
+    for group in GROUPS:
+        sub = [it for it in items if group_of(it) == group]
+        with_p0 = [it for it in sub if it.get("p_hat") is not None]
+        with_D = [np.asarray(it["D"], dtype=np.float64) for it in sub if it.get("D") is not None]
+        n_tokens = sum(d.size for d in with_D)
+        out[group] = {
+            "n_rollouts": len(sub),
+            "reward_mean": float(np.mean([it["reward"] for it in sub])) if sub else None,
+            "reward_minus_p0": float(np.mean([it["reward"] - it["p_hat"] for it in with_p0])) if with_p0 else None,
+            "truncation_rate": float(np.mean([it["truncated"] for it in sub])) if sub else None,
+            "mean_completion_len": float(np.mean([len(it["completion_token_ids"]) for it in sub])) if sub else None,
+            "token_mean_D": float(sum(d.sum() for d in with_D) / n_tokens) if n_tokens else None,
+        }
+    return out
+
+
+def truncation_counts(items: Sequence[Mapping], max_new_tokens: int) -> dict:
+    """n_truncated_output: completions that reached max_new_tokens; n_truncated_context: finish_reason "length" with
+    a shorter completion (the context limit cut it: rollout.check_prompts_fit rules that out before generation);
+    n_empty: completions without a token."""
+    lengths = [len(it["completion_token_ids"]) for it in items]
+    return {"n_truncated_output": sum(n >= max_new_tokens for n in lengths),
+            "n_truncated_context": sum(it["finish_reason"] == "length" and n < max_new_tokens
+                                       for it, n in zip(items, lengths)),
+            "n_empty": sum(n == 0 for n in lengths)}
 
 
 def top_tokens(items: Sequence[Mapping], tokenizer, k: int, context: int, tau: float | None = None) -> list[dict]:
@@ -664,6 +808,66 @@ def probe_schema():
                       ("teacher_prompt_ids", ints), ("completion_token_ids", ints)])
 
 
+def probe_file_schema():
+    """The shared probe file (scripts/build_probe.py): probe_schema() (teacher prompt with thinking off), plus the
+    prompt's source and level and the teacher prompt rendered with thinking on (train.teacher_thinking runs)."""
+    import pyarrow as pa
+
+    return pa.schema([*probe_schema(), ("source", pa.string()), ("level", pa.int32()),
+                      ("teacher_prompt_ids_thinking", pa.list_(pa.int32()))])
+
+
+class ProbeFileError(ValueError):
+    """train.probe_file is missing, altered, or made for another model revision or prompt set."""
+
+
+def probe_manifest_path(path: str | os.PathLike) -> Path:
+    return Path(path).with_suffix(".json")
+
+
+def load_probe_file(cfg: Mapping) -> tuple[list[dict] | None, dict | None]:
+    """train.probe_file, the shared probe set (scripts/build_probe.py): (rows, what run_meta records), or (None,
+    None) when the key is null. Refuses a missing file or manifest, a file whose sha256 is not the manifest's, and a
+    manifest that names another model revision or prompt fingerprint than this run's."""
+    import pyarrow.parquet as pq
+
+    rel = cfg["train"].get("probe_file")
+    if rel is None:
+        return None, None
+    path = resolve_path(rel)
+    manifest_path = probe_manifest_path(path)
+    if not path.is_file() or not manifest_path.is_file():
+        raise ProbeFileError(f"train.probe_file={rel}: {path.name} or its manifest {manifest_path.name} is missing. "
+                             "Build both with `python scripts/build_probe.py --hf_repo USER/REPO` and commit them, or "
+                             "run with train.probe_file=null (no probe64_D).")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sha = runmeta.file_sha256(path)
+    problems = []
+    if manifest.get("sha256") != sha:
+        problems.append(f"the file's sha256 is {sha}, its manifest says {manifest.get('sha256')}")
+    if manifest.get("model_revision") != cfg["model"]["revision"]:
+        problems.append(f"made for model revision {manifest.get('model_revision')}, this run uses "
+                        f"{cfg['model']['revision']}")
+    if manifest.get("prompt_fingerprint") != prompts.prompt_fingerprint():
+        problems.append(f"made with prompt fingerprint {manifest.get('prompt_fingerprint')}, this code has "
+                        f"{prompts.prompt_fingerprint()} (PROMPT_VERSION {prompts.PROMPT_VERSION})")
+    if problems:
+        raise ProbeFileError(f"refusing train.probe_file={rel}: {'; '.join(problems)}. Rebuild it with "
+                             "scripts/build_probe.py, or run with train.probe_file=null.")
+    rows = pq.read_table(path).to_pylist()
+    info = {"file": _rel(path), "sha256": sha, "n_rollouts": len(rows),
+            "n_prompts": len({r["prompt_id"] for r in rows}),
+            **{key: manifest.get(key) for key in ("seed", "sample_idx", "model_revision", "prompt_fingerprint")}}
+    return rows, info
+
+
+def probe_items(rows: Sequence[Mapping], teacher_thinking: bool) -> list[dict]:
+    """The probe file's rows as mean_kl items, with the teacher prompt the run's teacher sees."""
+    key = "teacher_prompt_ids_thinking" if teacher_thinking else "teacher_prompt_ids"
+    return [{"prompt_id": r["prompt_id"], "sample_idx": r["sample_idx"], "student_prompt_ids": r["student_prompt_ids"],
+             "teacher_prompt_ids": r[key], "completion_token_ids": r["completion_token_ids"]} for r in rows]
+
+
 def reset_after(run_dir: Path, step: int) -> None:
     """Remove the outputs of every step a (re)start redoes, i.e. after ``step`` (0 = a fresh start): their rows in
     metrics/top_tokens/evals (a fresh start also drops the step-0 eval row, which is rewritten), the rollouts of
@@ -690,9 +894,11 @@ def reset_after(run_dir: Path, step: int) -> None:
         (run_dir / PROBE_SET).unlink(missing_ok=True)
 
 
-def check_run_dir(run_dir: Path, arm: str, seed: int, tau: float | None = None) -> None:
+def check_run_dir(run_dir: Path, arm: str, seed: int, tau: float | None = None, teacher_thinking: bool = False) -> None:
     """Refuse a run directory that already belongs to another arm or seed, or to a capped run when this one is
-    uncapped (train.sq_weight_cap_nats; a run_meta without the key is uncapped), or the reverse."""
+    uncapped (train.sq_weight_cap_nats; a run_meta without the key is uncapped), or the reverse, or to a run whose
+    teacher thinks when this one's does not (train.teacher_thinking; a run_meta without the key: it does not), or the
+    reverse."""
     stage = (runmeta.read_run_meta(run_dir).get("stages") or {}).get(STAGE)
     if not stage:
         return
@@ -704,6 +910,11 @@ def check_run_dir(run_dir: Path, arm: str, seed: int, tau: float | None = None) 
         raise ResumeError(f"{run_dir} holds a run with train.sq_weight_cap_nats={prev.get('sq_weight_cap_nats')}; "
                           f"refusing to write a run with train.sq_weight_cap_nats={tau} into it (capped and "
                           "uncapped runs never share a folder). Use another run_dir.")
+    then = bool(prev.get("teacher_thinking", False))
+    if then != teacher_thinking:
+        raise ResumeError(f"{run_dir} holds a run with train.teacher_thinking={then}; refusing to write a run with "
+                          f"train.teacher_thinking={teacher_thinking} into it (their teachers score differently). Use "
+                          "another run_dir.")
 
 
 def _v1_state_diffs(run_dir: Path, cfg: Mapping, meta: Mapping) -> list[str]:
@@ -737,9 +948,11 @@ def resume_point(run_dir: Path, cfg: Mapping, *, arm: str, seed: int, chash: str
     if meta is None:
         return None
     expected = {"arm": arm, "seed": seed, "pool_fingerprint": pool_fingerprint,
-                "sq_weight_cap_nats": cfg["train"].get("sq_weight_cap_nats")}  # a state without it is uncapped
-    diffs = [f"{key}: saved {meta.get(key)!r}, now {value!r}" for key, value in expected.items()
-             if meta.get(key) != value]
+                "sq_weight_cap_nats": cfg["train"].get("sq_weight_cap_nats"),  # a state without it is uncapped
+                "teacher_thinking": bool(cfg["train"].get("teacher_thinking", False))}
+    saved = {"teacher_thinking": False, **meta}  # a state without it was written with the teacher's thinking off
+    diffs = [f"{key}: saved {saved.get(key)!r}, now {value!r}" for key, value in expected.items()
+             if saved.get(key) != value]
     version = meta.get("hash_version")
     if version is None:
         diffs += _v1_state_diffs(run_dir, cfg, meta)
@@ -840,6 +1053,17 @@ class Hub:
             logger.warning("hub push failed; results are still on local disk in %s", self.run_dir)
         return time.perf_counter() - start
 
+    def push_meta(self, message: str) -> float:
+        """Upload run_meta.json and timing.json only: the final status after the run's last full push."""
+        if not self.repo:
+            return 0.0
+        args = ["--path", str(self.run_dir), "--path_in_repo", self.path_in_repo, "--message", message,
+                "--include", runmeta.RUN_META, "--include", runmeta.TIMING]
+        start = time.perf_counter()
+        if self._call("push", *args) != 0:
+            logger.warning("hub push of %s failed; it is still on local disk in %s", runmeta.RUN_META, self.run_dir)
+        return time.perf_counter() - start
+
 
 # ---------------------------------------------------------------------------------------------- trainer
 
@@ -848,7 +1072,8 @@ class Trainer:
     """One Phase A run: holds the engine, the policy, the optimizer and the run directory's outputs."""
 
     def __init__(self, cfg: Mapping, run_dir: Path, *, llm, tokenizer, grader, model, pool: Sequence[Mapping],
-                 pool_stats: Mapping, chash: str, hub: Hub, wandb_run=None, git: Mapping | None = None):
+                 pool_stats: Mapping, chash: str, hub: Hub, wandb_run=None, git: Mapping | None = None,
+                 probe_rows: Sequence[Mapping] | None = None):
         self.cfg, self.run_dir, self.tc = cfg, run_dir, cfg["train"]
         self.arm, self.seed = self.tc["arm"], self.tc["seed"]
         self.llm, self.tok, self.grader, self.model = llm, tokenizer, grader, model
@@ -857,6 +1082,10 @@ class Trainer:
         self.git = dict(git or {})  # the checkout this process started from: the code it runs
         self.tau = self.tc.get("sq_weight_cap_nats")  # the sq weight cap; None uncapped
         self.stop_rise = self.tc.get("stop_on_probe_rise")  # the early-stop guard; None off
+        self.teacher_thinking = bool(self.tc.get("teacher_thinking", False))  # the teacher's prompt: thinking on
+        self.gap_stop = self.tc.get("sampler_gap_stop")  # the sampler-gap stop; None off
+        # train.probe_file's rows as probe items (probe64_D), with the teacher prompt this run's teacher sees
+        self.probe64 = probe_items(probe_rows, self.teacher_thinking) if probe_rows is not None else None
         self.by_id = {ex["id"]: ex for ex in pool}
         self.schedule = PromptSchedule(list(self.by_id), self.seed, self.tc["prompts_per_step"])
         self.params = [p for p in model.parameters() if p.requires_grad]
@@ -876,7 +1105,8 @@ class Trainer:
             "step": step, "arm": self.arm, "seed": self.seed, "config_hash": self.chash,
             "hash_version": HASH_VERSION, "pool_fingerprint": self.pool_stats["fingerprint"],
             "prompt_version": prompts.PROMPT_VERSION, "git_commit": self.git.get("commit"),
-            "git_dirty": self.git.get("dirty"), "sq_weight_cap_nats": self.tau, "saved_at": runmeta.now_iso(),
+            "git_dirty": self.git.get("dirty"), "sq_weight_cap_nats": self.tau,
+            "teacher_thinking": self.teacher_thinking, "saved_at": runmeta.now_iso(),
         })
 
     def restore(self, path: Path) -> dict:
@@ -903,20 +1133,19 @@ class Trainer:
             if ex["id"] not in self.encoded:
                 self.encoded[ex["id"]] = (
                     prompts.encode(prompts.student_messages(ex["question"]), self.tok),
-                    prompts.encode(prompts.teacher_messages(ex["question"], ex["solution"]), self.tok),
+                    prompts.encode(prompts.teacher_messages(ex["question"], ex["solution"]), self.tok,
+                                   thinking=self.teacher_thinking),
                 )
             s, t = self.encoded[ex["id"]]
             s_ids.append(s)
             t_ids.append(t)
         if not self.prompts_checked:
             prompts.check_thinking_off(self.tok.decode(s_ids[0]))
-            prompts.check_thinking_off(self.tok.decode(t_ids[0]))
+            check_teacher = prompts.check_thinking_on if self.teacher_thinking else prompts.check_thinking_off
+            check_teacher(self.tok.decode(t_ids[0]))
             self.prompts_checked = True
-        budget = self.cfg["engine"]["max_model_len"] - self.cfg["sampling"]["max_new_tokens"]
-        short = [ex["id"] for ex, ids in zip(examples, s_ids) if len(ids) > budget]
-        if short:
-            logger.warning("%d student prompts leave less than max_new_tokens before max_model_len (generation is cut "
-                           "there): %s", len(short), short[:10])
+        rollout.check_prompts_fit(s_ids, [ex["id"] for ex in examples], self.cfg["sampling"]["max_new_tokens"],
+                                  self.cfg["engine"]["max_model_len"])
         return s_ids, t_ids
 
     def check_adapter_identity(self, s_prompts, completions) -> None:
@@ -931,35 +1160,21 @@ class Trainer:
         logger.info("step 0: adapter-on logits equal adapter-off logits (max |diff| %.3g)", worst)
 
     def mean_kl(self, items: Sequence[Mapping], kind: str) -> float | None:
-        """Token-mean KL over fixed sequences, no grad.
+        """mean_kl (probe_D or kl_to_base) on this run's model, micro-batch budget and chunk size."""
+        return mean_kl(self.model, items, kind, micro_batch_tokens=self.tc["micro_batch_tokens"],
+                       chunk_size=self.tc["chunk_size"])
 
-        probe_D:    KL(teacher || current student): adapter off + teacher prompt vs adapter on + student prompt.
-        kl_to_base: KL(pi_theta || pi_0): adapter on vs off, both on the student prompt. per_token_fkl(s, t) is
-                    KL(t || s), so the adapter-off logits go in the student slot.
-        """
-        total, count = 0.0, 0
-        for idx in micro_batches(items, self.tc["micro_batch_tokens"]):
-            sub = [items[i] for i in idx]
-            completions = [it["completion_token_ids"] for it in sub]
-            s_prompts = [it["student_prompt_ids"] for it in sub]
-            if kind == "probe_D":
-                ref, mask = policy_logits(self.model, [it["teacher_prompt_ids"] for it in sub], completions,
-                                          adapter=False, grad=False)
-                cur, _ = policy_logits(self.model, s_prompts, completions, adapter=True, grad=False)
-                D, _ = scoring.per_token_fkl(cur, ref, mask, chunk_size=self.tc["chunk_size"])
-            else:
-                cur, mask = policy_logits(self.model, s_prompts, completions, adapter=True, grad=False)
-                ref, _ = policy_logits(self.model, s_prompts, completions, adapter=False, grad=False)
-                D, _ = scoring.per_token_fkl(ref, cur, mask, chunk_size=self.tc["chunk_size"])
-            total += float(D.sum())
-            count += int(mask.sum())
-            del cur, ref, D, mask
-        return total / count if count else None
+    def no_probe(self) -> dict:
+        """The probe fields of a metrics row without a probe."""
+        return {"probe_D": None, "kl_to_base": None, **({"probe64_D": None} if self.probe64 is not None else {})}
 
     def probes(self, items: Sequence[Mapping], s: int) -> dict:
         out = {"probe_D": self.mean_kl(self.probe_set, "probe_D") if self.probe_set else None,
                "kl_to_base": self.mean_kl(items[: self.tc["probe_rollouts"]], "kl_to_base")}
-        logger.info("probes, policy step %d: probe_D %s, kl_to_base %s", s, out["probe_D"], out["kl_to_base"])
+        if self.probe64 is not None:  # the shared probe: measurement only (the early stop reads probe_D)
+            out["probe64_D"] = self.mean_kl(self.probe64, "probe_D")
+        logger.info("probes, policy step %d: probe_D %s, kl_to_base %s%s", s, out["probe_D"], out["kl_to_base"],
+                    f", probe64_D {out['probe64_D']}" if "probe64_D" in out else "")
         if out["probe_D"] is not None:
             self.probe_history[s] = out["probe_D"]
             self.lr_alarm(s)
@@ -1031,13 +1246,13 @@ class Trainer:
                     "completion_token_ids": list(sample["token_ids"]), "text": sample["text"],
                     "finish_reason": sample["finish_reason"], "truncated": sample["finish_reason"] == "length",
                     "sampler_logprobs": list(sample["logprobs"]), "reward": rewards[i][j],
-                    "grade_status": statuses[i][j],
+                    "grade_status": statuses[i][j], "p_hat": ex.get("p_hat"),
                 })
 
         if s == 0:  # the fixed probe set: the first rollouts of step 0
             self.probe_set = [{k: it[k] for k in probe_schema().names} for it in items[: tc["probe_rollouts"]]]
             _write_parquet(self.probe_set, probe_schema(), run_dir / PROBE_SET)
-        probe = {"probe_D": None, "kl_to_base": None}
+        probe = self.no_probe()
         if s % tc["probe_every"] == 0:
             with _timer(timings, "probe", sync=self.cuda):
                 probe = self.probes(items, s)
@@ -1073,6 +1288,12 @@ class Trainer:
                     it[name] = values[j, :n].copy()
             del stats, mask, targets
         self.model.eval()
+        gap = sampler_gap(items)  # measured before the update: a gap above train.sampler_gap_stop stops the run
+        if self.gap_stop is not None and gap is not None and not gap <= self.gap_stop:  # NaN stops too
+            self.stop_before_update(s, items, probe, len(batches), {
+                "reason": "sampler_gap", "step": step, "value": gap, "threshold": self.gap_stop},
+                f"the sampler gap is {gap:.4g} nats, above train.sampler_gap_stop={self.gap_stop}: vLLM is not "
+                "sampling with the weights being trained (a stale or wrong adapter)")
 
         # 6. deferred normalization -> clip -> AdamW -> scheduler
         with _timer(timings, "optimizer", sync=self.cuda):
@@ -1097,6 +1318,8 @@ class Trainer:
         for it in items:
             it["answer"] = scoring.answer_token_mask(it["completion_token_ids"], self.tok)
         summary = summarize_step(items, self.arm, self.tau)
+        if self.teacher_thinking:
+            summary.update(thinking_stats(items))
         temperature = cfg["sampling"]["temperature"]
         _write_parquet([{
             "arm": self.arm, "seed": self.seed, "step": s, "prompt_id": it["prompt_id"],
@@ -1122,9 +1345,12 @@ class Trainer:
                 self.evaluate(step)
 
         row = {"step": step, "rollout_step": s, "arm": self.arm, "seed": self.seed, "lr": lr, **summary,
+               **truncation_counts(items, cfg["sampling"]["max_new_tokens"]),
                "grad_norm_preclip": grad_norm, "clipped": grad_norm > tc["grad_clip"], **probe,
                "new_tokens": outs.stats["new_tokens"], "new_tokens_per_s": outs.stats["new_tokens_per_s"],
-               "n_micro_batches": len(batches), "grading": grading_counts, **memory, "adapter_id": adapter_id}
+               "n_micro_batches": len(batches), "grading": grading_counts, **memory, "adapter_id": adapter_id,
+               "rollout_sha": rollout.rollout_sha(items),
+               "prompt_ids_sha": rollout.prompt_ids_sha(self.schedule.step_ids(s)), "by_group": group_metrics(items)}
         if rise is not None:
             row["early_stop"] = {**rise, "update_applied": True, "state_step": step}
         row.update(timings={k: round(v, 3) for k, v in timings.items()},
@@ -1162,21 +1388,29 @@ class Trainer:
 
     def stop_non_finite(self, s: int, items: Sequence[Mapping], probe: Mapping, n_batches: int, *, loss: float,
                         grad_norm: float | None) -> None:
-        """The early-stop guard on a non-finite loss or gradient norm: the update is not applied; a metrics row
-        with the reason and a resume state after the previous step (s updates) are written; then EarlyStopped."""
+        """The early-stop guard on a non-finite loss or gradient norm (train.stop_on_probe_rise set)."""
+        self.stop_before_update(
+            s, items, probe, n_batches, {"reason": "non_finite", "step": s + 1, "loss": loss,
+                                         "grad_norm_preclip": grad_norm},
+            f"the loss is {loss} and the pre-clip gradient norm {'not computed' if grad_norm is None else grad_norm}",
+            loss=loss, grad_norm_preclip=grad_norm)
+
+    def stop_before_update(self, s: int, items: Sequence[Mapping], probe: Mapping, n_batches: int, info: Mapping,
+                           why: str, **fields) -> None:
+        """Stop the run before step s+1's update: the update is not applied; a metrics row with ``info`` (+ the
+        update_applied and state_step fields) as early_stop, and a resume state after the previous step (s updates),
+        are written; then EarlyStopped, which train() records in run_meta and pushes (exit code 3)."""
         step = s + 1
         self.optimizer.zero_grad(set_to_none=True)
-        info = {"reason": "non_finite", "step": step, "loss": loss, "grad_norm_preclip": grad_norm,
-                "update_applied": False, "state_step": s}
+        info = {**info, "update_applied": False, "state_step": s}
         data.append_jsonl(self.run_dir / METRICS, [{
-            "step": step, "rollout_step": s, "arm": self.arm, "seed": self.seed, "loss": loss,
-            "grad_norm_preclip": grad_norm, **probe, "n_tokens": sum(len(it.get("D", ())) for it in items),
-            "n_sequences": len(items), "n_micro_batches": n_batches, "early_stop": info,
-            "finished_at": runmeta.now_iso()}])
+            "step": step, "rollout_step": s, "arm": self.arm, "seed": self.seed, **fields,
+            "sampler_gap": sampler_gap(items), **probe, "n_tokens": sum(len(it.get("D", ())) for it in items),
+            "n_sequences": len(items), "n_micro_batches": n_batches, "rollout_sha": rollout.rollout_sha(items),
+            "early_stop": info, "finished_at": runmeta.now_iso()}])
         self.save_state(self.run_dir / RESUME_DIR, s)
-        raise EarlyStopped(f"early stop at step {step}: the loss is {loss} and the pre-clip gradient norm "
-                           f"{'not computed' if grad_norm is None else grad_norm}; the update was not applied. The "
-                           f"state after step {s} is in {RESUME_DIR}/ and pushed.", info)
+        raise EarlyStopped(f"early stop at step {step}: {why}; the update was not applied. The state after step {s} "
+                           f"is in {RESUME_DIR}/ and pushed.", info)
 
     def log_row(self, row: Mapping) -> None:
         logger.info("step %d/%d [%s s%d] loss %.4f D %.4f grad %.3f%s reward %.3f trunc %.3f len %.0f gap %.3f "
@@ -1226,20 +1460,24 @@ def _start_wandb(project: str, cfg: Mapping, run_dir: Path, chash: str):
 
 
 def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequence[str] = (),
-          hf_repo: str | None = None, wandb_project: str | None = None) -> dict:
-    """Run one Phase A run, or resume it from run_dir/resume/. Returns totals for timing.json."""
+          hf_repo: str | None = None, wandb_project: str | None = None, allow_env_change: bool = False) -> dict:
+    """Run one Phase A run, or resume it from run_dir/resume/. Returns totals for timing.json.
+
+    A resume must run in the environment of the run's first session (runmeta.check_session_env: Python, torch, vLLM,
+    transformers, PEFT, eval-anything's commit, math-verify, GPU and backend) unless ``allow_env_change``."""
     validate_config(cfg)
     cfg = copy.deepcopy(dict(cfg))
     tc = cfg["train"]
     arm, seed = tc["arm"], tc["seed"]
     run_dir = run_dir_for(cfg)
     run_dir.mkdir(parents=True, exist_ok=True)
-    check_run_dir(run_dir, arm, seed, tc.get("sq_weight_cap_nats"))
+    check_run_dir(run_dir, arm, seed, tc.get("sq_weight_cap_nats"), bool(tc.get("teacher_thinking", False)))
     name = run_name(cfg)
     hub = Hub(hf_repo, run_dir, f"phaseA/{name}")
     hub.check()
 
     pool, pool_stats = load_pool(cfg)
+    probe_rows, probe_info = load_probe_file(cfg)
     needed = tc["steps"] * tc["prompts_per_step"]
     if needed > len(pool):
         logger.warning("%d steps x %d prompts = %d > %d pool prompts: the order wraps into a new shuffle per epoch",
@@ -1249,6 +1487,10 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
     state = resume_point(run_dir, cfg, arm=arm, seed=seed, chash=chash, pool_fingerprint=pool_stats["fingerprint"],
                          git=git)
     start = int(state["step"]) if state else 0
+    history = start_history(run_dir)
+    env = runmeta.session_env()
+    env_changes = (runmeta.check_session_env(history, env, allow=allow_env_change, where=str(run_dir))
+                   if state is not None else [])
     if state is None and (run_dir / METRICS).exists():
         logger.warning("%s has outputs but no resume state: starting again from step 0 and replacing them", run_dir)
     reset_after(run_dir, start)
@@ -1263,9 +1505,10 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
     meta = runmeta.collect(cfg, stage=STAGE, config_path=config_path, overrides=overrides, with_platform=False)
     meta.update(status="running", phaseA={"run_dir": _rel(run_dir), "config_hash": chash,
                                           "hash_version": HASH_VERSION, "pool": pool_stats, "start_step": start,
-                                          "hf_path": hub.path_in_repo if hf_repo else None},
-                resume_history=[*start_history(run_dir), {"start_step": start, "commit": git.get("commit"),
-                                                          "dirty": git.get("dirty"), "started_at": meta["started_at"]}])
+                                          "hf_path": hub.path_in_repo if hf_repo else None, "probe_file": probe_info},
+                resume_history=[*history, {"start_step": start, "commit": git.get("commit"), "dirty": git.get("dirty"),
+                                           "started_at": meta["started_at"], "env": env,
+                                           "allow_env_change": allow_env_change, "env_changes": env_changes}])
     runmeta.write_stage_meta(run_dir, meta)
     wandb_run = _start_wandb(wandb_project, cfg, run_dir, chash) if wandb_project else None
     wall = time.time()
@@ -1276,7 +1519,8 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
             llm = rollout.make_llm(cfg, enable_lora=True)
             model = build_policy(cfg, chplatform.device())
             trainer = Trainer(cfg, run_dir, llm=llm, tokenizer=llm.get_tokenizer(), grader=grader, model=model,
-                              pool=pool, pool_stats=pool_stats, chash=chash, hub=hub, wandb_run=wandb_run, git=git)
+                              pool=pool, pool_stats=pool_stats, chash=chash, hub=hub, wandb_run=wandb_run, git=git,
+                              probe_rows=probe_rows)
             if state is not None:
                 trainer.restore(run_dir / RESUME_DIR)
             totals = trainer.run(start)
@@ -1305,6 +1549,7 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
     meta.update(status="done", finished_at=entry["finished_at"], wall_seconds=entry["wall_seconds"],
                 platform=chplatform.platform_info())
     runmeta.write_stage_meta(run_dir, meta)
+    hub.push_meta(f"phaseA {name} done")  # the last step's push went out before the final status
     logger.info("Phase A %s: steps %d..%d done in %.1f min; outputs in %s", name, start + 1, tc["steps"],
                 entry["wall_seconds"] / 60, run_dir)
     return totals
@@ -1317,12 +1562,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", default=DEFAULT_CONFIG, help=f"config file (default {DEFAULT_CONFIG})")
     parser.add_argument("--hf_repo", default=None,
                         help="private HF dataset repo (user/name): push run_dir to phaseA/<arm>-s<seed> "
-                             "(phaseA/sqcap-s<seed> with train.sq_weight_cap_nats)")
+                             "(phaseA/sqcap-s<seed> with train.sq_weight_cap_nats, -tthink- before s<seed> with "
+                             "train.teacher_thinking)")
     parser.add_argument("--wandb", action="store_true",
                         help="mirror metrics to Weights & Biases (optional: pip install -e '.[wandb]')")
     parser.add_argument("--wandb_project", default="critic-handoff")
     parser.add_argument("--allow_dirty", action="store_true",
                         help="start even if the git tree has uncommitted changes (run_meta records git diff --stat)")
+    parser.add_argument("--allow_env_change", action="store_true",
+                        help="resume even if Python, torch, vLLM, transformers, PEFT, eval-anything, math-verify, the "
+                             "GPU or the backend differ from the run's first session (recorded in resume_history)")
     return parser
 
 
@@ -1345,8 +1594,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         train(cfg, config_path=args.config, overrides=args.overrides, hf_repo=args.hf_repo,
-              wandb_project=args.wandb_project if args.wandb else None)
-    except ResumeError as exc:
+              wandb_project=args.wandb_project if args.wandb else None, allow_env_change=args.allow_env_change)
+    except (ResumeError, runmeta.EnvChangeError, ProbeFileError, data.PoolFingerprintError) as exc:
         logger.error("%s", exc)
         return 2
     except EarlyStopped as exc:

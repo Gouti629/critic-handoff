@@ -9,15 +9,52 @@ seeded requests with a per-request generator, which costs some throughput in exc
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import numbers
 import os
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
 _ADAPTER_WEIGHT_FILES = ("adapter_model.safetensors", "adapter_model.bin")
+
+
+class ContextLengthError(ValueError):
+    """A prompt leaves less than max_new_tokens before engine.max_model_len."""
+
+
+def check_prompts_fit(prompt_ids_batch: Sequence[Sequence[int]], names: Sequence[str], max_new_tokens: int,
+                      max_model_len: int) -> int:
+    """Raise ContextLengthError unless every prompt satisfies len(prompt) + max_new_tokens <= max_model_len. vLLM
+    would stop a longer one at the context limit (finish_reason "length" before max_new_tokens): a truncation the
+    rule "graded as it is" never meant, which biases its reward. Returns the longest prompt's length."""
+    budget = max_model_len - max_new_tokens
+    over = [(name, len(ids)) for name, ids in zip(names, prompt_ids_batch) if len(ids) > budget]
+    if over:
+        raise ContextLengthError(f"{len(over)} prompts are longer than engine.max_model_len - max_new_tokens = "
+                                 f"{max_model_len} - {max_new_tokens} = {budget} tokens: {over[:5]}. Their "
+                                 "rollouts would be cut at the context limit; raise engine.max_model_len.")
+    return max((len(ids) for ids in prompt_ids_batch), default=0)
+
+
+def _sha16(payload: object) -> str:
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
+def rollout_sha(rows: Iterable[Mapping]) -> str:
+    """A step's rollouts in one hash: sha256 (first 16 hex) over (prompt_id, sample_idx, completion_token_ids) of
+    every rollout, sorted by (prompt_id, sample_idx), so it does not depend on the order rows are stored in. Two
+    runs sampled the same batch exactly when their hashes are equal (common random numbers across arms)."""
+    keyed = sorted((str(r["prompt_id"]), int(r["sample_idx"]), [int(t) for t in r["completion_token_ids"]])
+                   for r in rows)
+    return _sha16(keyed)
+
+
+def prompt_ids_sha(prompt_ids: Iterable[str]) -> str:
+    """sha256 (first 16 hex) over a step's distinct prompt ids, sorted."""
+    return _sha16(sorted({str(i) for i in prompt_ids}))
 
 
 class Rollouts(list):

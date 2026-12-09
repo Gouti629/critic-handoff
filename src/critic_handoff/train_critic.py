@@ -61,7 +61,7 @@ from critic_handoff import (
     train_opsd,
 )
 from critic_handoff import platform as chplatform
-from critic_handoff.config import ConfigError, derive_seed, load_config, repo_root, resolve_path
+from critic_handoff.config import ConfigError, dataset_revisions, derive_seed, load_config, repo_root, resolve_path
 from critic_handoff.config import revisions as config_revisions
 from critic_handoff.critic import HEAD_WEIGHTS, ValueModel
 
@@ -836,6 +836,9 @@ def generate_heldout(cfg: Mapping, plan: Plan, trunk: Mapping, records: Sequence
     prompt, cfg sampling: T 1.0, top_p 1.0, 2048 tokens, thinking off), grade them, write heldout_pK.parquet."""
     started = time.perf_counter()
     pool, _ = data.load_train_pool(cfg)
+    fingerprints = {"train_pool": data.fingerprint_entry(pool, data.ids_key(pool))}
+    checked = data.check_pool_fingerprints(fingerprints, data.committed_pool_fingerprints(),
+                                           revisions=dataset_revisions(cfg))
     by_id = {ex["id"]: ex for ex in pool}
     missing = [r["id"] for r in records if r["id"] not in by_id]
     if missing:
@@ -847,6 +850,8 @@ def generate_heldout(cfg: Mapping, plan: Plan, trunk: Mapping, records: Sequence
         tok = llm.get_tokenizer()
         s_ids = [prompts.encode(prompts.student_messages(ex["question"]), tok) for ex in examples]
         prompts.check_thinking_off(tok.decode(s_ids[0]))
+        rollout.check_prompts_fit(s_ids, [ex["id"] for ex in examples], cfg["sampling"]["max_new_tokens"],
+                                  cfg["engine"]["max_model_len"])
         seeds = [heldout_seed(trunk["seed"], plan.k, ex["id"]) for ex in examples]
         outs = rollout.sample(llm, s_ids, cfg, n=plan.heldout_samples, seed=seeds, lora_path=plan.adapter_dir,
                               return_logprobs=True)
@@ -872,7 +877,7 @@ def generate_heldout(cfg: Mapping, plan: Plan, trunk: Mapping, records: Sequence
                    p_hat.values()))), "truncation_rate": float(np.mean([r["truncated"] for r in rows])),
                "grading": counts, "generation": outs.stats, "wall_seconds": round(time.perf_counter() - started, 1),
                "created_at": runmeta.now_iso(), "manifest": heldout_manifest(cfg, plan, trunk, records),
-               "p_hat_k": p_hat}
+               "pool_fingerprints_v2": fingerprints, "pool_fingerprints_v2_checked": checked, "p_hat_k": p_hat}
     runmeta.atomic_write_json(plan.heldout_path.with_suffix(".json"), summary)
     logger.info("held-out targets: %d prompts x %d samples from %s, mean p_hat_K %.3f (truncation %.3f) -> %s",
                 len(examples), plan.heldout_samples, plan.adapter_dir, summary["p_hat_k_mean"],
@@ -1009,6 +1014,8 @@ class Replay:
     identity: dict  # run_identity(): every LR's manifest.json holds it, with the LR
     full_grid_tokens: float | None = None  # smoke: projected training tokens of one full-window LR
     timings: dict = field(default_factory=dict)
+    env: dict = field(default_factory=dict)  # this session's runmeta.session_env(), recorded per LR session
+    allow_env_change: bool = False  # --allow_env_change: resume an LR in another environment than its first session
 
     @property
     def cc(self) -> Mapping:
@@ -1019,7 +1026,27 @@ class Replay:
         runmeta.atomic_write_json(lr_dir / MANIFEST, {
             "identity": {**self.identity, "lr": lr},
             "code": {"commit": git.get("commit"), "dirty": git.get("dirty"), "later_commits": []},
+            "resume_history": [self.session(lr_dir, self.plan.window[0], git, [])],
             "created_at": runmeta.now_iso()})
+
+    def session(self, lr_dir: Path, start: int, git: Mapping, env_changes: Sequence[str]) -> dict:
+        """One entry of an LR's resume_history (manifest.json): where it (re)started, the checkout and the env."""
+        return {"start_step": start, "commit": git.get("commit"), "dirty": git.get("dirty"),
+                "started_at": runmeta.now_iso(), "env": self.env, "allow_env_change": self.allow_env_change,
+                "env_changes": list(env_changes)}
+
+    def check_env(self, lr: float, lr_dir: Path, start: int) -> None:
+        """Before resuming an LR: this session's environment must be its first session's (runmeta.check_session_env),
+        unless --allow_env_change; the session is appended to the manifest's resume_history either way."""
+        saved = runmeta.read_json(lr_dir / MANIFEST) or {}
+        history = list(saved.get("resume_history") or [])
+        try:
+            changes = runmeta.check_session_env(history, self.env, allow=self.allow_env_change,
+                                                where=f"{lr_name(lr)} ({lr_dir})")
+        except runmeta.EnvChangeError as exc:
+            raise ResumeError(str(exc)) from None
+        runmeta.atomic_write_json(lr_dir / MANIFEST, {**saved, "resume_history": [
+            *history, self.session(lr_dir, start, runmeta.git_info(), changes)], "updated_at": runmeta.now_iso()})
 
     def check_manifest(self, lr: float, lr_dir: Path) -> None:
         """Before a finished LR is reused or a stopped one resumed: its manifest.json must hold this run's identity
@@ -1150,6 +1177,7 @@ class Replay:
         start = lo
         if state is not None:
             self.check_resume(state, lr, lr_dir)
+            self.check_env(lr, lr_dir, int(state["next_step"]))
             checkpoint.load_state(lr_dir / RESUME, model=vm, optimizer=optimizer, scheduler=scheduler)
             start = int(state["next_step"])
             logger.info("%s: resumed from %s at rollout step %d", lr_name(lr), lr_dir / RESUME, start)
@@ -1384,7 +1412,7 @@ def stage_heldout(cfg: Mapping, plan: Plan) -> int:
 
 
 def run_pipeline(cfg: Mapping, plan: Plan, *, config_path: str, overrides: Sequence[str], hf_repo: str | None,
-                 allow_dirty: bool) -> dict:
+                 allow_dirty: bool, allow_env_change: bool = False) -> dict:
     cc = cfg["critic"]
     wall = time.time()
     hub = CriticHub(hf_repo)
@@ -1431,7 +1459,8 @@ def run_pipeline(cfg: Mapping, plan: Plan, *, config_path: str, overrides: Seque
     full_tokens = projected_full_window_tokens(plan, cc, steps) if plan.smoke else None
     replay = Replay(cfg=cfg, plan=plan, trunk=trunk, chash=chash, steps=steps, heldout=heldout, hub=hub,
                     budget=TokenBudget(cc["micro_batch_tokens"], cc["min_micro_batch_tokens"]),
-                    identity=run_identity(cfg, plan, trunk, steps), full_grid_tokens=full_tokens)
+                    identity=run_identity(cfg, plan, trunk, steps), full_grid_tokens=full_tokens,
+                    env=runmeta.session_env(), allow_env_change=allow_env_change)
     try:
         finals: dict[float, dict] = {}
         live: tuple[float, ValueModel] | None = None  # the last LR's critic, still on the GPU
@@ -1564,6 +1593,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="smoke test: critic.smoke steps, 1 LR, a few held-out prompts; runs/critic_smoke, no push")
     parser.add_argument("--allow_dirty", action="store_true",
                         help="start even if the git tree has uncommitted changes (run_meta records git diff --stat)")
+    parser.add_argument("--allow_env_change", action="store_true",
+                        help="resume an LR even if Python, torch, vLLM, transformers, PEFT, eval-anything, "
+                             "math-verify, the GPU or the backend differ from its first session (recorded in its "
+                             "manifest.json)")
     parser.add_argument("--stage", choices=("all", "heldout"), default="all",
                         help="heldout: only generate heldout_pK.parquet (the pipeline runs it as a child process)")
     return parser
@@ -1592,7 +1625,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.stage == "heldout":
             return stage_heldout(cfg, plan)
         run_pipeline(cfg, plan, config_path=args.config, overrides=list(args.overrides), hf_repo=args.hf_repo,
-                     allow_dirty=args.allow_dirty)
+                     allow_dirty=args.allow_dirty, allow_env_change=args.allow_env_change)
     except (ResumeError, HeldoutLeakError) as exc:
         logger.error("%s", exc)
         return 2

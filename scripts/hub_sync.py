@@ -3,13 +3,14 @@
 
   python scripts/hub_sync.py push  --repo USER/critic-handoff-runs [--path runs/phase0] [--message MSG]
                                    [--path_in_repo DIR] [--exclude PATTERN ...] [--delete PATTERN ...]
+                                   [--include PATTERN ...]
   python scripts/hub_sync.py pull  --repo USER/critic-handoff-runs [--path phase0] [--dest runs]
                                    [--include PATTERN ...]
   python scripts/hub_sync.py check --repo USER/critic-handoff-runs
 
 A local run dir runs/<name> is stored at <name>/ in the repo, so `pull --path <name>` restores runs/<name>.
 Patterns are globs relative to the run dir: --exclude skips local files, --delete removes remote files in the
-same commit, --include pulls only the matching files.
+same commit, --include pushes or pulls only the matching files.
 The repo is created private if missing (create_repo(exist_ok=True)); if it already exists and is public,
 uploads are refused. Auth: the HF_TOKEN environment variable or `huggingface-cli login`. `pull` first checks
 that the repo is reachable, so a missing login fails instead of "pulling" nothing.
@@ -47,11 +48,13 @@ def ensure_private_repo(repo_id: str, api=None) -> None:
 
 
 def push(repo_id: str, path: str | Path = "runs/phase0", path_in_repo: str | None = None,
-         message: str | None = None, api=None, exclude: Sequence[str] = (), delete: Sequence[str] = ()) -> str:
+         message: str | None = None, api=None, exclude: Sequence[str] = (), delete: Sequence[str] = (),
+         include: Sequence[str] = ()) -> str:
     """Upload a local run dir to <path_in_repo> (default: the dir's name) in the dataset repo.
 
     ``exclude``: extra glob patterns (relative to the run dir, e.g. "resume/**") that are not uploaded.
     ``delete``: glob patterns (relative to <path_in_repo>) of remote files deleted in the same commit.
+    ``include``: glob patterns (relative to the run dir); when given, only matching files are uploaded.
     """
     api = _api(api)
     local = Path(path)
@@ -60,6 +63,8 @@ def push(repo_id: str, path: str | Path = "runs/phase0", path_in_repo: str | Non
     ensure_private_repo(repo_id, api)
     target = path_in_repo or local.resolve().name
     kwargs = {"delete_patterns": list(delete)} if delete else {}
+    if include:
+        kwargs["allow_patterns"] = list(include)
     api.upload_folder(
         repo_id=repo_id,
         repo_type="dataset",
@@ -116,6 +121,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="glob relative to the run dir that is not uploaded (repeatable), e.g. 'resume/**'")
     p_push.add_argument("--delete", action="append", default=[], metavar="PATTERN",
                         help="glob relative to --path_in_repo of remote files to delete in the same commit")
+    p_push.add_argument("--include", action="append", default=[], metavar="PATTERN",
+                        help="glob relative to the run dir: upload only matching files (repeatable)")
     p_pull = sub.add_parser("pull", help="download a run dir")
     p_pull.add_argument("--repo", required=True)
     p_pull.add_argument("--path", default="phase0", help="folder in the repo (default phase0; '' = all)")
@@ -129,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.action == "push":
             target = push(args.repo, args.path, args.path_in_repo, args.message, exclude=args.exclude,
-                          delete=args.delete)
+                          delete=args.delete, include=args.include)
             print(f"pushed {args.path} -> {args.repo}:{target}")
         elif args.action == "pull":
             local = pull(args.repo, args.path, args.dest, include=args.include)
