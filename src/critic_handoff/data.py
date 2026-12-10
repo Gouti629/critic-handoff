@@ -215,10 +215,84 @@ def drop_duplicate_questions(examples: Sequence[dict]) -> tuple[list[dict], list
 
 
 def pool_fingerprint(examples: Iterable[Mapping]) -> str:
+    """id, answer and question of every example, in order. Unchanged since Phase 0: recorded runs, resume states and
+    tests/test_config_pins.py depend on it. pool_fingerprint_v2 covers the reference solutions too."""
     h = hashlib.sha256()
     for ex in examples:
         h.update(f"{ex['id']}\t{ex['answer']}\t{ex['question']}\n".encode())
     return h.hexdigest()[:16]
+
+
+POOL_FINGERPRINTS = "data/pool_fingerprint_v2.json"  # scripts/pool_fingerprint.py writes it; runs check against it
+
+
+def pool_fingerprint_v2(examples: Iterable[Mapping]) -> str:
+    """id, answer, question AND solution of every example, in order: the solution is the teacher's input (Phase A,
+    and B1 plus the ramp in Phase B), so a loader or library change that alters it shows up here. Each field is
+    JSON-encoded, so a tab or newline inside a text cannot shift one field into the next."""
+    h = hashlib.sha256()
+    for ex in examples:
+        fields = [ex["id"], ex["answer"], ex["question"], ex["solution"]]
+        h.update((json.dumps(fields, ensure_ascii=False) + "\n").encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def ids_key(examples: Iterable[Mapping]) -> dict:
+    """Which prompts a pool holds: sha256 of its sorted ids. The key of the train pool in check_pool_fingerprints:
+    the same ids are compared (a changed question, answer or solution is caught), a stand-in pool in a test is not."""
+    ids = sorted(ex["id"] for ex in examples)
+    return {"ids": hashlib.sha256(json.dumps(ids).encode("utf-8")).hexdigest()[:16]}
+
+
+def fingerprint_entry(examples: Sequence[Mapping], key: object) -> dict:
+    """One pool's entry in data/pool_fingerprint_v2.json and in run_meta: both fingerprints, the size, and the key
+    that says which pool it is (check_pool_fingerprints compares only entries with equal keys)."""
+    return {"key": key, "n_prompts": len(examples), "fingerprint": pool_fingerprint(examples),
+            "fingerprint_v2": pool_fingerprint_v2(examples)}
+
+
+class PoolFingerprintError(ValueError):
+    """A pool loaded now differs from the one data/pool_fingerprint_v2.json was computed from."""
+
+
+def committed_pool_fingerprints(path: str | os.PathLike | None = None) -> dict | None:
+    """data/pool_fingerprint_v2.json (scripts/pool_fingerprint.py), or None if it does not exist."""
+    from critic_handoff.config import resolve_path
+
+    path = resolve_path(path or POOL_FINGERPRINTS)
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def check_pool_fingerprints(computed: Mapping[str, Mapping], committed: Mapping | None, *,
+                            revisions: Mapping[str, str]) -> list[str]:
+    """Compare the fingerprints of pools loaded now with the committed ones; raise PoolFingerprintError on a mismatch.
+
+    ``computed`` maps a pool name of the committed file ("train_pool", "filtered_pool", "phaseA_pool") to
+    {"fingerprint_v2", ...} plus a "key" that identifies what was loaded (the pool file's sha256, the excluded ids):
+    a pool is compared only when its key equals the committed one, so a test or another pool file is not checked
+    against values made for data/filtered_pool.jsonl. Nothing is compared when the dataset revisions differ from
+    the committed file's (other pins name other rows). Returns the names that were compared."""
+    if not committed:
+        return []
+    if dict(committed.get("dataset_revisions") or {}) != dict(revisions):
+        return []
+    checked, problems = [], []
+    for name, now in computed.items():
+        then = (committed.get("pools") or {}).get(name)
+        if not then or then.get("key") != now.get("key"):
+            continue
+        checked.append(name)
+        if then.get("fingerprint_v2") != now.get("fingerprint_v2"):
+            problems.append(f"{name}: committed fingerprint_v2 {then.get('fingerprint_v2')}, loaded now "
+                            f"{now.get('fingerprint_v2')} (v1 committed {then.get('fingerprint')}, now "
+                            f"{now.get('fingerprint')})")
+    if problems:
+        raise PoolFingerprintError(
+            f"the pool loaded now differs from {POOL_FINGERPRINTS}: {'; '.join(problems)}. The same pinned revisions "
+            "gave other ids, questions, answers or reference solutions: a loader or library change (compare the "
+            "datasets version recorded there). Find out why before training; scripts/pool_fingerprint.py --check "
+            "recomputes it.")
+    return checked
 
 
 def load_train_pool(

@@ -34,6 +34,9 @@ train:
   stop_on_probe_rise: null    # early stop (operational): from probe step 21, stop if probe_D exceeds its running
                               #   minimum over earlier probes by more than this fraction, or on a non-finite loss or
                               #   grad norm; state saved + pushed, exit code 3. null = off; the capped runs use 0.10
+  teacher_thinking: false     # true: the teacher's prompt is rendered with Qwen3's thinking ON (the student still
+                              #   samples with it off), as configs/phaseA_tthink.yaml does; runs/phaseA/<arm>-tthink-
+                              #   s<seed>. Hashed when true: it changes the teacher's logits
   micro_batch_tokens: 8192    # padded tokens per micro-batch: B x (max(teacher, student prompt) + completion)
   gradient_checkpointing: true  # non-reentrant, student forward only
   chunk_size: 64              # completion positions per fp32 loss chunk
@@ -43,9 +46,14 @@ train:
   eval_limit: null            # examples per eval set; null = all of MATH-500 and GSM8K test
   probe_every: 10             # probe_D and kl_to_base, no grad
   probe_rollouts: 16          # probe set = the first 16 rollouts of step 0; kl_to_base uses each step's first 16
+  probe_file: data/probe64.parquet  # the shared probe (scripts/build_probe.py, section probe64): probe64_D at every
+                              #   probe step, measurement only (the early stop reads probe_D). 4 random prompts move
+                              #   probe_D by +-33% with the choice of prompts, 64 by +-8%; null = no probe64_D
   probe_flat_step: 20         # warn "LR too low for LoRA" if probe_D has not fallen by probe_flat_drop (relative)
   probe_flat_drop: 0.05       #   from step 0 by this step
-  sampler_gap_warn: 0.1       # nats: warn if mean |vLLM log-prob - trainer log-prob| of sampled tokens exceeds it
+  sampler_gap_warn: 0.025     # nats: warn if mean |vLLM log-prob - trainer log-prob| of sampled tokens exceeds it
+  sampler_gap_stop: 0.05      # nats: above it, stop before the step's update (state saved, exit code 3); null = off.
+                              #   Over the five Phase A runs (381 steps) the gap averaged ~0.010, never above 0.0154
   top_tokens: 20              # top_tokens.jsonl: the tokens with the largest D, per step
   top_tokens_context: 8       # decoded tokens shown on each side of one
   pool_file: data/filtered_pool.jsonl
@@ -53,6 +61,14 @@ train:
                               #   pool_file. Its Phase 0 p_hat is unreliable: 6 of 8 samples hit the grading timeout
   heldout_file: data/heldout.json
   step0_eval: data/phase0/summary_eval_step0.json  # copied into evals.jsonl as step 0 if its settings match
+
+probe64:                      # scripts/build_probe.py: how it builds train.probe_file. Never read by training (not
+                              #   hashed). Phase 0's base-model rollouts of prompts never trained on, so every run and
+                              #   seed is probed on the same 64 sequences
+  n_prompts: 64               # +-8% spread of probe_D from the choice of prompts (+-33% with the 4 of probe_rollouts)
+  seed: 0                     # derive_seed(seed, "probe64") draws them from data/heldout.json's critic_heldout
+  sample_idx: 0               # each prompt's Phase 0 sample 0 (a base-model rollout, 2048-token cap, thinking off)
+  phase0_run_dir: runs/phase0_2048  # its filter_rollouts/shard_*.parquet (Hub phase0_2048/), data/phase0's run
 
 hub:                          # with --hf_repo: run_dir -> <repo>:phaseA/<arm>-s<seed>
   push_every: 10

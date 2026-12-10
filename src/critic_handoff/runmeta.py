@@ -7,7 +7,9 @@ against the current code before promoting anything into data/.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -19,12 +21,22 @@ from pathlib import Path
 from critic_handoff import grading, prompts
 from critic_handoff.config import repo_root
 
+logger = logging.getLogger(__name__)
+
 RUN_META = "run_meta.json"
 TIMING = "timing.json"
 PACKAGES = (
     "critic-handoff", "torch", "transformers", "vllm", "peft", "datasets", "pyarrow", "numpy",
     "eval-anything", "math-verify", "huggingface_hub", "lm_eval",
 )
+# constraints/*.txt pin exactly these (scripts/freeze_env.py); eval-anything is pinned by commit in pyproject.toml
+CONSTRAINED = ("torch", "vllm", "transformers", "peft", "datasets", "pyarrow", "numpy", "math-verify",
+               "huggingface_hub")
+# What a resume compares between this session and the run's first one (check_session_env): a difference in any of
+# them can change numbers, so it needs --allow_env_change. (section, key); python is compared as major.minor.
+ENV_COMPARED = (("python", None), ("packages", "torch"), ("packages", "vllm"), ("packages", "transformers"),
+                ("packages", "peft"), ("packages", "eval-anything_commit"), ("packages", "math-verify"),
+                ("platform", "gpu_name"), ("platform", "backend"))
 
 
 def now_iso() -> str:
@@ -123,6 +135,65 @@ def package_versions(names: Iterable[str] = PACKAGES) -> dict:
     return out
 
 
+def session_env() -> dict:
+    """This session's environment, recorded in every resume_history entry: the Python version, the packages
+    package_versions() collects (eval-anything's commit included) and the platform (GPU name, backend, CUDA/HIP
+    version, driver), read in a child process so that CUDA is not initialized here before vLLM starts."""
+    from critic_handoff.platform import platform_info_isolated
+
+    return {"python": sys.version.split()[0], "packages": package_versions(), "platform": platform_info_isolated()}
+
+
+def _env_value(env: Mapping, section: str, key: str | None):
+    if section == "python":
+        version = env.get("python")
+        return ".".join(str(version).split(".")[:2]) if version else None
+    return (env.get(section) or {}).get(key)
+
+
+def env_differences(first: Mapping, now: Mapping) -> list[str]:
+    """'name: first -> now' for every ENV_COMPARED entry that differs between two session_env() records."""
+    out = []
+    for section, key in ENV_COMPARED:
+        a, b = _env_value(first, section, key), _env_value(now, section, key)
+        if a != b:
+            out.append(f"{key or 'python'}: {a} -> {b}")
+    return out
+
+
+class EnvChangeError(RuntimeError):
+    """A resume would run in another environment than the run's first session and --allow_env_change is not set."""
+
+
+def first_session_env(history: Sequence[Mapping]) -> Mapping | None:
+    """The environment of the session that started the run's current trajectory: from the last (re)start at step 0
+    on, the first resume_history entry that recorded one (entries written before env records existed have none)."""
+    starts = [i for i, h in enumerate(history) if h.get("start_step") == 0]
+    for entry in history[starts[-1] if starts else 0:]:
+        if isinstance(entry.get("env"), Mapping):
+            return entry["env"]
+    return None
+
+
+def check_session_env(history: Sequence[Mapping], env: Mapping, *, allow: bool, where: str) -> list[str]:
+    """On a resume: compare this session's env with the run's first session's (first_session_env) on ENV_COMPARED.
+    Raises EnvChangeError on a difference unless ``allow``; returns the differences (recorded with the flag in the
+    new resume_history entry). A run whose sessions recorded no env yet is not compared."""
+    first = first_session_env(history)
+    if first is None:
+        if history:
+            logger.warning("%s: no earlier session recorded its environment; comparing from this session on", where)
+        return []
+    changes = env_differences(first, env)
+    if changes and not allow:
+        raise EnvChangeError(f"refusing to resume {where} in another environment than the run's first session: "
+                             f"{'; '.join(changes)}. Install the versions it ran with (constraints/*.txt), or pass "
+                             "--allow_env_change to resume anyway (recorded in resume_history).")
+    if changes:
+        logger.warning("%s: resuming in another environment (--allow_env_change): %s", where, "; ".join(changes))
+    return changes
+
+
 def collect(
     cfg: Mapping,
     *,
@@ -156,6 +227,14 @@ def collect(
 
         meta["platform"] = platform_info()
     return meta
+
+
+def file_sha256(path: str | os.PathLike) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def atomic_write_json(path: str | os.PathLike, obj: object) -> Path:

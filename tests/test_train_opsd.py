@@ -22,6 +22,7 @@ from conftest import (  # noqa: E402
     FakeGradingPool,
     StubChatTokenizer,
     install_fake_vllm,
+    load_script,
     make_tiny_qwen3,
 )
 from critic_handoff import (  # noqa: E402
@@ -98,7 +99,9 @@ def env(phase_a_cfg, tmp_path, monkeypatch, git_checkout):
                         micro_batch_tokens=700, chunk_size=4, checkpoint_every=2, fork_step=2, eval_steps=[2, 3],
                         probe_every=2, probe_rollouts=2, probe_flat_step=2, top_tokens=5, top_tokens_context=3,
                         pool_file=str(files / "pool.jsonl"), heldout_file=str(files / "heldout.json"),
-                        step0_eval=str(files / "step0.json"), exclude_ids=[])  # phaseA.yaml's id is not in this pool
+                        step0_eval=str(files / "step0.json"), exclude_ids=[],  # phaseA.yaml's id is not in this pool
+                        sampler_gap_stop=None,  # the fake engine's log-probs are not the tiny model's (gap ~5 nats)
+                        probe_file=None)  # tests that use the shared probe build their own
     return SimpleNamespace(cfg=cfg, run_dir=tmp_path / "run", tmp_path=tmp_path, engines=engines,
                            eval_calls=eval_calls, pool=pool, files=files, monkeypatch=monkeypatch, git=git_checkout)
 
@@ -760,3 +763,313 @@ def test_a_nan_loss_stops_at_once_without_applying_the_update(env, monkeypatch):
     assert len(saved) == len(snapshot) and all(  # the update was not applied: the weights of the step-2 start
         any(torch.equal(t, w) for w in snapshot.values()) for t in saved.values())
     assert runmeta.read_run_meta(env.run_dir)["stages"]["phaseA"]["status"] == "stopped"
+
+
+# ------------------------------------------------------------------------------------ the teacher thinking
+
+
+def test_a_thinking_teacher_scores_the_same_rollouts_after_the_bare_assistant_header(env):
+    """train.teacher_thinking: the teacher prompt is the thinking-off one without its empty think block, the student
+    and its samples do not change, and the student's tokens follow the teacher prompt directly."""
+    from critic_handoff import prompts
+
+    env.cfg["train"].update(steps=2, eval_steps=[2], probe_rollouts=4)  # probe set = all 2 x 2 rollouts of step 0
+    runs = {}
+    for label, thinking in (("off", False), ("on", True)):
+        env.cfg["train"]["teacher_thinking"] = thinking
+        env.cfg["run_dir"] = str(env.tmp_path / label)
+        train_opsd.train(env.cfg)
+        run = env.tmp_path / label
+        runs[label] = SimpleNamespace(call=env.engines[-1].calls[0], rows=_parquet(run, 0).to_pylist(),
+                                      metrics=read_rows(run / "metrics.jsonl"),
+                                      probe=pq.read_table(run / "probe_set.parquet").to_pylist(),
+                                      state=checkpoint.read_state_meta(run / "resume"))
+    off, on = runs["off"], runs["on"]
+    assert on.call["prompts"] == off.call["prompts"] and on.call["seeds"] == off.call["seeds"]  # the same student
+    assert [r["completion_token_ids"] for r in on.rows] == [r["completion_token_ids"] for r in off.rows]
+    assert [r["student_prompt_ids"] for r in on.probe] == [r["student_prompt_ids"] for r in off.probe]
+    decode = StubChatTokenizer().decode
+    for r_on, r_off in zip(on.probe, off.probe):
+        teacher_on, teacher_off = decode(r_on["teacher_prompt_ids"]), decode(r_off["teacher_prompt_ids"])
+        prompts.check_thinking_on(teacher_on)
+        prompts.check_thinking_off(teacher_off)
+        assert teacher_off == teacher_on + "<think>\n\n</think>\n\n"  # the one difference
+        prompts.check_thinking_off(decode(r_on["student_prompt_ids"]))
+    assert len(on.probe) == 4 and len({r["prompt_id"] for r in on.probe}) == 2  # every prompt of step 0
+    assert [r["D"] for r in on.rows] != [r["D"] for r in off.rows]  # another teacher, other D
+    for a, b in zip(on.rows, off.rows):  # the same student scores, up to micro-batch composition
+        assert a["student_logprob_sampled"] == pytest.approx(b["student_logprob_sampled"], abs=1e-5)
+
+    # logged only when the teacher thinks: D at position 0, D over the rest, the share of texts with <think>
+    D = [r["D"] for r in on.rows]
+    first = on.metrics[0]
+    assert first["D_t0_mean"] == pytest.approx(sum(d[0] for d in D) / len(D), rel=1e-6)
+    rest = [x for d in D for x in d[1:]]
+    assert first["D_rest_mean"] == pytest.approx(sum(rest) / len(rest), rel=1e-6)
+    assert first["think_tag_rate"] == 0.0  # the fake engine never writes <think>
+    assert not {"D_t0_mean", "D_rest_mean", "think_tag_rate"} & set(off.metrics[0])
+    assert (on.state["teacher_thinking"], off.state["teacher_thinking"]) == (True, False)
+    meta = runmeta.read_run_meta(env.tmp_path / "on")["stages"]["phaseA"]
+    assert meta["config"]["train"]["teacher_thinking"] is True
+    assert meta["phaseA"]["config_hash"] == train_opsd.config_hash(env.cfg) != off.state["config_hash"]
+
+
+def test_thinking_and_non_thinking_teacher_runs_never_share_a_folder_or_a_resume_state(env):
+    train_opsd.train(env.cfg)  # teacher thinking off, in env.run_dir
+    thinking = copy.deepcopy(env.cfg)
+    thinking["train"].update(teacher_thinking=True, steps=4)
+    with pytest.raises(train_opsd.ResumeError, match="train.teacher_thinking=False"):
+        train_opsd.train(thinking)  # the run_meta says the teacher did not think
+    (env.run_dir / "run_meta.json").unlink()  # without run_meta, the resume state says it
+    with pytest.raises(train_opsd.ResumeError, match="teacher_thinking: saved False, now True"):
+        train_opsd.train(thinking)
+
+    path = env.run_dir / "resume" / "state.json"  # a state from before the key (none) had a non-thinking teacher
+    state = json.loads(path.read_text(encoding="utf-8"))
+    del state["teacher_thinking"]
+    path.write_text(json.dumps(state), encoding="utf-8")
+    env.cfg["train"]["steps"] = 4
+    train_opsd.train(env.cfg)
+    assert [r["step"] for r in read_rows(env.run_dir / "metrics.jsonl")] == [1, 2, 3, 4]
+
+    thinking["run_dir"] = str(env.tmp_path / "tthink")  # and the reverse: a thinking-teacher folder takes no other run
+    thinking["train"]["steps"] = 2
+    train_opsd.train(thinking)
+    plain = copy.deepcopy(env.cfg)
+    plain["run_dir"] = thinking["run_dir"]
+    with pytest.raises(train_opsd.ResumeError, match="train.teacher_thinking=True"):
+        train_opsd.train(plain)
+
+
+def test_the_tthink_config_differs_from_phase_a_only_by_the_teacher_and_the_probe_size(phase_a_cfg):
+    from critic_handoff.config import load_config
+
+    cfg = load_config("configs/phaseA_tthink.yaml")
+    train_opsd.validate_config(cfg)
+    tc = cfg["train"]
+    assert tc["teacher_thinking"] is True and phase_a_cfg["train"]["teacher_thinking"] is False
+    assert tc["probe_rollouts"] == tc["prompts_per_step"] * tc["rollouts_per_prompt"] == 128  # 32 prompts, not 4
+    assert phase_a_cfg["train"]["probe_rollouts"] == 16
+    same = copy.deepcopy(cfg)
+    same["train"].update(teacher_thinking=False, probe_rollouts=16)
+    assert same == phase_a_cfg  # nothing else differs
+    assert train_opsd.run_dir_for(cfg) == resolve_path("runs/phaseA/van-tthink-s0")
+    assert train_opsd.run_name(load_config("configs/phaseA_tthink.yaml", ["train.arm=sq", "train.seed=1"])) == \
+        "sq-tthink-s1"
+    capped = load_config("configs/phaseA_tthink.yaml", ["train.arm=sq", "train.sq_weight_cap_nats=1.40"])
+    assert train_opsd.run_name(capped) == "sqcap-tthink-s0"
+    # hashed when true, dropped when false: the variant never resumes a plain run's state
+    assert train_opsd.config_hash(cfg) != train_opsd.config_hash(phase_a_cfg)
+    assert train_opsd.config_hash(same) == train_opsd.config_hash(phase_a_cfg)  # probe_rollouts is operational
+    bad = copy.deepcopy(cfg)
+    bad["train"]["teacher_thinking"] = "yes"
+    with pytest.raises(ConfigError, match="teacher_thinking must be true or false"):
+        train_opsd.validate_config(bad)
+
+
+def test_thinking_stats():
+    items = [{"D": [5.0, 0.1, 0.3], "text": "<think>\nhmm</think> \boxed{1}"},
+             {"D": [3.0], "text": "so \boxed{2}"},
+             {"D": [], "text": ""}]
+    out = train_opsd.thinking_stats(items)
+    assert out["D_t0_mean"] == pytest.approx(4.0) and out["D_rest_mean"] == pytest.approx(0.2)
+    assert out["think_tag_rate"] == pytest.approx(1 / 3)
+    assert train_opsd.thinking_stats([]) == {"D_t0_mean": None, "D_rest_mean": None, "think_tag_rate": None}
+
+
+# ------------------------------------------------------------------------- integrity: stops, env, logs, probe
+
+
+def test_a_sampler_gap_above_the_threshold_stops_before_the_update(env, monkeypatch):
+    env.cfg["train"].update(steps=3, sampler_gap_stop=0.05)
+    current, snapshot = {}, {}
+    real_step = train_opsd.Trainer.step
+
+    def step(self, s):
+        current["s"] = s
+        if s == 1:
+            snapshot.update({n: p.detach().clone() for n, p in self.model.named_parameters() if p.requires_grad})
+        return real_step(self, s)
+
+    monkeypatch.setattr(train_opsd.Trainer, "step", step)
+    monkeypatch.setattr(train_opsd, "sampler_gap", lambda items: 0.2 if current["s"] == 1 else 0.01)
+    with pytest.raises(train_opsd.EarlyStopped, match="early stop at step 2: the sampler gap is 0.2 nats") as stop:
+        train_opsd.train(env.cfg)
+    info = stop.value.info
+    assert info == {"reason": "sampler_gap", "step": 2, "value": 0.2, "threshold": 0.05, "update_applied": False,
+                    "state_step": 1}
+    rows = read_rows(env.run_dir / "metrics.jsonl")
+    assert [r["step"] for r in rows] == [1, 2] and "early_stop" not in rows[0]  # step 1 (gap 0.01) went on
+    assert rows[1]["early_stop"] == info and rows[1]["sampler_gap"] == 0.2
+    assert checkpoint.read_state_meta(env.run_dir / "resume")["step"] == 1  # the state after step 1
+    saved = _adapter_tensors(env.run_dir / "resume" / "adapter")
+    assert len(saved) == len(snapshot)  # the update was not applied: the weights of the step-2 start
+    assert all(any(torch.equal(t, w) for w in snapshot.values()) for t in saved.values())
+    meta = runmeta.read_run_meta(env.run_dir)["stages"]["phaseA"]
+    assert meta["status"] == "stopped" and meta["early_stop"] == info
+    assert not (env.run_dir / "rollouts" / "step_0001.parquet").exists()  # the stopped step wrote no rollouts
+    # the guard needs neither train.stop_on_probe_rise nor a hash change
+    assert env.cfg["train"]["stop_on_probe_rise"] is None
+    assert train_opsd.config_hash(env.cfg) == train_opsd.config_hash({**env.cfg, "train": {
+        **env.cfg["train"], "sampler_gap_stop": None}})
+
+
+def test_the_rows_carry_rollout_hashes_groups_and_truncation_counts(env):
+    env.cfg["train"].update(steps=2, eval_steps=[2])
+    train_opsd.train(env.cfg)
+    rows = read_rows(env.run_dir / "metrics.jsonl")
+    for row in rows:
+        table = _parquet(env.run_dir, row["rollout_step"]).to_pylist()
+        assert row["rollout_sha"] == rollout.rollout_sha(table)  # recomputable from the parquet (scripts/crn_check.py)
+        assert row["prompt_ids_sha"] == rollout.prompt_ids_sha(r["prompt_id"] for r in table)
+        assert set(row["by_group"]) == {"gsm8k", "math_L3", "math_L4", "math_L5"}
+        assert sum(g["n_rollouts"] for g in row["by_group"].values()) == 4
+        # the fake engine cuts sample 0 short of max_new_tokens with finish_reason "length": a context truncation
+        assert (row["n_truncated_output"], row["n_truncated_context"], row["n_empty"]) == (0, 2, 0)
+    by_group = rows[0]["by_group"]
+    table = _parquet(env.run_dir, 0).to_pylist()
+    gsm = [r for r in table if r["source"] == "gsm8k"]
+    assert by_group["gsm8k"]["n_rollouts"] == len(gsm)
+    assert by_group["gsm8k"]["reward_minus_p0"] == pytest.approx(sum(r["reward"] - 0.5 for r in gsm) / len(gsm))
+    assert by_group["gsm8k"]["token_mean_D"] == pytest.approx(sum(sum(r["D"]) for r in gsm) /
+                                                              sum(len(r["D"]) for r in gsm), rel=1e-5)
+
+
+def test_arms_with_one_seed_log_the_same_rollout_hashes(env):
+    env.cfg["train"].update(steps=1, eval_steps=[1])
+    shas = {}
+    for arm in ("van", "sq"):
+        env.cfg["train"]["arm"] = arm
+        env.cfg["run_dir"] = str(env.tmp_path / arm)
+        train_opsd.train(env.cfg)
+        shas[arm] = read_rows(env.tmp_path / arm / "metrics.jsonl")[0]
+    assert shas["van"]["rollout_sha"] == shas["sq"]["rollout_sha"]
+    assert shas["van"]["prompt_ids_sha"] == shas["sq"]["prompt_ids_sha"]
+
+
+def test_a_prompt_too_long_for_the_context_stops_before_generation(env):
+    env.cfg["engine"]["max_model_len"] = env.cfg["sampling"]["max_new_tokens"] + 50  # the prompts are ~130 tokens
+    with pytest.raises(rollout.ContextLengthError, match="max_model_len - max_new_tokens"):
+        train_opsd.train(env.cfg)
+    assert env.engines[0].calls == []  # nothing was generated
+
+
+def _session(gpu="NVIDIA A100-SXM4-40GB", torch_version="2.14.0"):
+    return {"python": "3.12.4", "packages": {"torch": torch_version, "vllm": "0.33.0", "transformers": "5.20.2",
+                                             "peft": "0.22.0", "eval-anything_commit": "abc", "math-verify": "0.9.0"},
+            "platform": {"gpu_name": gpu, "backend": "cuda"}}
+
+
+def test_a_resume_in_another_environment_is_refused_unless_allowed_and_recorded(env, monkeypatch):
+    sessions = {"now": _session()}
+    monkeypatch.setattr(runmeta, "session_env", lambda: copy.deepcopy(sessions["now"]))
+    env.cfg["train"].update(steps=2, eval_steps=[2])
+    train_opsd.train(env.cfg)
+    env.cfg["train"]["steps"] = 3
+    for changed, match in ((_session(torch_version="2.15.0"), "torch: 2.14.0 -> 2.15.0"),
+                           (_session(gpu="AMD Instinct MI300X"), "gpu_name: NVIDIA A100-SXM4-40GB -> AMD Instinct")):
+        sessions["now"] = changed
+        with pytest.raises(runmeta.EnvChangeError, match=match):
+            train_opsd.train(env.cfg)
+    assert [r["step"] for r in read_rows(env.run_dir / "metrics.jsonl")] == [1, 2]  # refused before anything ran
+    train_opsd.train(env.cfg, allow_env_change=True)
+    assert [r["step"] for r in read_rows(env.run_dir / "metrics.jsonl")] == [1, 2, 3]
+    history = runmeta.read_run_meta(env.run_dir)["stages"]["phaseA"]["resume_history"]
+    assert [h["start_step"] for h in history] == [0, 2]  # the refused attempts never started
+    assert history[0]["env"] == _session() and history[0]["env_changes"] == []  # the first session is kept
+    assert history[1]["allow_env_change"] is True and history[1]["env"]["platform"]["gpu_name"] == "AMD Instinct MI300X"
+    assert history[1]["env_changes"] == ["gpu_name: NVIDIA A100-SXM4-40GB -> AMD Instinct MI300X"]
+    sessions["now"] = _session()  # back on the first session's environment: no flag needed
+    env.cfg["train"]["steps"] = 4
+    train_opsd.train(env.cfg)
+    assert runmeta.read_run_meta(env.run_dir)["stages"]["phaseA"]["resume_history"][-1]["env_changes"] == []
+    assert train_opsd.build_parser().parse_args(["--allow_env_change"]).allow_env_change
+
+
+def _probe_file(env, path: Path) -> Path:
+    """A shared probe file in build_probe's format over three pool prompts, with the stub tokenizer."""
+    from critic_handoff import prompts
+
+    tok = StubChatTokenizer()
+    rows = []
+    for k, ex in enumerate(env.pool[:3]):
+        teacher = prompts.teacher_messages(ex["question"], ex["solution"])
+        rows.append({"prompt_id": ex["id"], "sample_idx": 0,
+                     "student_prompt_ids": prompts.encode(prompts.student_messages(ex["question"]), tok),
+                     "teacher_prompt_ids": prompts.encode(teacher, tok), "completion_token_ids": [60 + k, 61, 62, EOS],
+                     "source": ex["source"], "level": ex["level"],
+                     "teacher_prompt_ids_thinking": prompts.encode(teacher, tok, thinking=True)})
+    manifest = {"prompt_ids": [r["prompt_id"] for r in rows], "seed": 0, "sample_idx": 0,
+                "model_revision": env.cfg["model"]["revision"], "prompt_fingerprint": prompts.prompt_fingerprint()}
+    load_script("build_probe").write(rows, manifest, path)
+    return path
+
+
+def test_probe64_D_is_logged_at_every_probe_and_matches_mean_kl_on_the_step_0_policy(env):
+    env.cfg["train"].update(steps=3, probe_file=str(_probe_file(env, env.tmp_path / "probe64.parquet")))
+    train_opsd.train(env.cfg)
+    rows = read_rows(env.run_dir / "metrics.jsonl")
+    assert [r["probe64_D"] is not None for r in rows] == [True, False, True]  # probe_every = 2: rows 1 and 3
+    assert all("probe64_D" in r for r in rows) and rows[0]["probe_D"] is not None
+    probe_rows, info = train_opsd.load_probe_file(env.cfg)
+    model = train_opsd.build_policy(env.cfg, "cpu")  # the step-0 policy: the same seeded adapter, B = 0
+    direct = train_opsd.mean_kl(model, train_opsd.probe_items(probe_rows, False), "probe_D",
+                                micro_batch_tokens=env.cfg["train"]["micro_batch_tokens"],
+                                chunk_size=env.cfg["train"]["chunk_size"])
+    assert rows[0]["probe64_D"] == pytest.approx(direct, rel=1e-6)
+    assert rows[0]["probe64_D"] != pytest.approx(rows[0]["probe_D"])  # another probe set than the run's own
+    meta = runmeta.read_run_meta(env.run_dir)["stages"]["phaseA"]["phaseA"]
+    assert meta["probe_file"]["sha256"] == info["sha256"] and meta["probe_file"]["n_prompts"] == 3
+
+
+def test_a_probe_file_made_for_another_model_is_refused_before_anything_starts(env):
+    path = _probe_file(env, env.tmp_path / "probe64.parquet")
+    manifest_path = train_opsd.probe_manifest_path(path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_path.write_text(json.dumps({**manifest, "model_revision": "f" * 40}), encoding="utf-8")
+    env.cfg["train"]["probe_file"] = str(path)
+    with pytest.raises(train_opsd.ProbeFileError, match="model revision"):
+        train_opsd.train(env.cfg)
+    assert not env.engines and not (env.run_dir / "metrics.jsonl").exists()
+
+
+def _record_pushes(monkeypatch, run_dir):
+    seen = []
+
+    def status():
+        return runmeta.read_run_meta(run_dir)["stages"]["phaseA"]["status"]
+
+    monkeypatch.setattr(train_opsd.Hub, "check", lambda self: None)
+    monkeypatch.setattr(train_opsd.Hub, "push", lambda self, message, include_resume: seen.append(
+        ("push", status())) or 0.0)
+    monkeypatch.setattr(train_opsd.Hub, "push_meta", lambda self, message: seen.append(("push_meta", status())) or 0.0)
+    return seen
+
+
+def test_the_final_status_is_pushed_after_it_is_written(env, monkeypatch):
+    seen = _record_pushes(monkeypatch, env.run_dir)
+    train_opsd.train(env.cfg, hf_repo="me/runs")
+    assert seen[-1] == ("push_meta", "done") and ("push", "running") in seen  # the steps' pushes said "running"
+
+    seen.clear()  # a stop: the push after "stopped"
+    env.cfg["train"].update(steps=4, sampler_gap_stop=0.05)
+    with pytest.raises(train_opsd.EarlyStopped):
+        train_opsd.train(env.cfg, hf_repo="me/runs")
+    assert seen[-1] == ("push", "stopped")
+
+    seen.clear()  # a failure: the push after "failed"
+    env.cfg["train"]["sampler_gap_stop"] = None
+    monkeypatch.setattr(train_opsd.Trainer, "step", lambda self, s: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        train_opsd.train(env.cfg, hf_repo="me/runs")
+    assert seen[-1] == ("push", "failed")
+
+
+def test_push_meta_uploads_run_meta_and_timing_only(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(train_opsd.subprocess, "call", lambda cmd: calls.append(cmd) or 0)
+    train_opsd.Hub("me/runs", tmp_path, "phaseA/van-s0").push_meta("done")
+    cmd = calls[0]
+    assert cmd[2] == "push" and [cmd[i + 1] for i, a in enumerate(cmd) if a == "--include"] == ["run_meta.json",
+                                                                                                "timing.json"]
+    assert train_opsd.Hub(None, tmp_path, "x").push_meta("no repo") == 0.0 and len(calls) == 1

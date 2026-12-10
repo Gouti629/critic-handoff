@@ -1,0 +1,15 @@
+# Phase A with the teacher thinking: the teacher scores with Qwen3's thinking mode ON, the student samples with it
+# OFF, as in the official OPSD recipe's default (student_thinking False, teacher_thinking True). Everything else is
+# phaseA.yaml's: model, LoRA, optimizer, prompts, pool, prompt order and rollout seeds (a van-tthink run sees the
+# same prompts with the same seeds as van at the same train.seed).
+#   python scripts/train_opsd.py --config configs/phaseA_tthink.yaml train.seed=0 [--hf_repo USER/REPO]
+# The teacher prompt ends with the bare assistant header ("<|im_start|>assistant\n", no empty think block) and the
+# student's sampled tokens follow it directly, as the official code concatenates them; nothing is inserted or
+# stripped, and the loss covers every completion position, the first included. Outputs go to
+# runs/phaseA/<arm>-tthink-s<seed> (Hub phaseA/<arm>-tthink-s<seed>).
+base: phaseA.yaml
+
+train:
+  teacher_thinking: true      # hashed: a thinking-off resume state or run folder is refused here, and the reverse
+  probe_rollouts: 128         # the probe set: all 32 prompts x 4 rollouts of step 0 (phaseA.yaml: 16, i.e. 4
+                              #   prompts); kl_to_base then uses every rollout of a probe step

@@ -1,12 +1,13 @@
 # critic-handoff
 
-Compares on-policy self-distillation (OPSD) with a PPO handoff on **Qwen3-1.7B** (thinking off everywhere).
-In OPSD the teacher is the same model, given the reference solution in its prompt.
+Compares on-policy self-distillation (OPSD) with a PPO handoff on **Qwen3-1.7B** (thinking off everywhere, except
+the teacher of one Phase A variant). In OPSD the teacher is the same model, given the reference solution in its prompt.
 
 **Status.** Phase 0 (inference only) is done: it checked that the experiment is worth running, built the
-training set and recorded step-0 baselines (`data/`). Phase A (OPSD training, arms van and sq) has run van-s0.
-The sideways critic (see "Critic") is implemented and tested on CPU; start it with its smoke test. Phase B (PPO
-handoff): its math is implemented and tested on CPU (`ppo.py`, see "Phase B math"); the trainer is a TODO stub.
+training set and recorded step-0 baselines (`data/`). Phase A (OPSD training, arms van and sq; five runs) and
+both critics (see "Critic") are finished. A Phase A variant with the teacher thinking (`configs/phaseA_tthink.yaml`)
+is implemented and tested on CPU. Phase B (PPO handoff): its math is implemented and tested on CPU (`ppo.py`, see
+"Phase B math"); the trainer is a TODO stub.
 
 ## Setup
 
@@ -18,6 +19,18 @@ pip install -e ".[dev]"            # add ",ifeval" for scripts/ifeval_step0.sh, 
 pytest -q                          # CPU only, no network needed (network-dependent tests skip themselves)
 huggingface-cli login              # or export HF_TOKEN=...; needed for --hf_repo and gated downloads
 ```
+
+**Exact versions.** The pins in `pyproject.toml` are loose (`>=`). `constraints/` holds the exact versions a set of
+runs used; install with them on a training machine:
+
+```bash
+pip install -e ".[dev]" -c constraints/cuda-phaseA.txt    # what the Dec 8 Phase A runs and both critics recorded
+python scripts/freeze_env.py constraints/rocm-phaseB.txt  # writes the same packages from the current environment
+```
+
+`scripts/freeze_env.py` writes torch, vllm, transformers, peft, datasets, pyarrow, numpy, math-verify and
+huggingface_hub exactly as installed (eval-anything is pinned by commit in `pyproject.toml`). A resume refuses to
+run in another environment than its run's first session (see Phase A's "Resume").
 
 **NVIDIA (CUDA) and AMD (ROCm) run the same code.** Attention is PyTorch SDPA, so there's no flash-attn and
 nothing CUDA-only. PyTorch on ROCm reuses `torch.cuda` and the `"cuda"` device string.
@@ -151,8 +164,30 @@ pushed, the reason goes into the metrics row (`early_stop`) and run_meta (status
 `train_opsd.py` exits with code 3. It is operational (not hashed): rerun with `train.stop_on_probe_rise=null` to
 continue past a stop.
 
+**Sampler-gap stop.** The gap (mean |vLLM log-prob - trainer log-prob| over the step's sampled tokens) is measured
+before the step's update. Above `train.sampler_gap_stop` (0.05 nats; over the five Phase A runs, 381 steps, it
+averaged about 0.010 and never exceeded 0.0154) the update is not applied: the state after the previous step is
+saved, `early_stop = {reason: "sampler_gap", step, value, threshold}` goes into the metrics row and run_meta, the
+run is pushed and exits with code 3. It is operational and independent of `train.stop_on_probe_rise`; null turns
+it off. `train.sampler_gap_warn` (0.025) only logs.
+
+**Teacher thinking (variant).** `configs/phaseA_tthink.yaml` sets `train.teacher_thinking: true`: the teacher's
+prompt is rendered with Qwen3's thinking mode on while the student still samples with it off, the official OPSD
+recipe's default (`--student_thinking False --teacher_thinking True`). The teacher prompt then ends with the bare
+assistant header `<|im_start|>assistant\n` (no empty think block) and the student's sampled tokens follow it
+directly, as the official code concatenates them: nothing is inserted or stripped and the loss covers every
+completion position. A thinking-mode model expects `<think>` at position 0, so D is large there; these runs' metrics
+rows add `D_t0_mean` (D at position 0), `D_rest_mean` and `think_tag_rate` (the share of rollouts whose text
+contains `<think>`). Their probe set is all 128 rollouts of step 0, 32 prompts (`train.probe_rollouts: 128`;
+phaseA.yaml's 16 is 4 prompts), and `kl_to_base` uses every rollout of a probe step. Prompt order and rollout seeds
+are van's. Runs go to `runs/phaseA/<arm>-tthink-s<seed>`; the flag is hashed when true, so such a run never resumes
+a plain run's state or writes into its folder, nor the reverse.
+
 Prompt order and rollout seeds come from `train.seed` alone, so van and sq with the same seed see the same
-prompts with the same random streams (common random numbers).
+prompts with the same random streams (common random numbers). Every metrics row records `prompt_ids_sha` and
+`rollout_sha` (sha256 over the step's (prompt_id, sample_idx, completion token ids), sorted):
+`python scripts/crn_check.py runs/phaseA/van-s0 runs/phaseA/sq-s0` reports the first step where two runs' prompts
+or rollouts differ, recomputing the hashes from the rollout parquets for runs that predate them.
 
 ### Commands
 
@@ -169,9 +204,9 @@ Read these from `runs/pilot/metrics.jsonl`:
 - **Peak memory.** `peak_gpu_mem_gb` is training alone; `gpu_mem_used_gb` is the whole GPU, vLLM included. Near
   40 GB, lower `train.micro_batch_tokens`. Far below, raise it, or set `train.gradient_checkpointing=false` for
   speed.
-- **`sampler_gap`**: mean |vLLM log-prob - trainer log-prob| over the sampled tokens. A few hundredths of a nat
-  is bf16 noise. Above `train.sampler_gap_warn` (0.1) the log warns: vLLM is probably sampling with a stale or
-  base adapter.
+- **`sampler_gap`**: mean |vLLM log-prob - trainer log-prob| over the sampled tokens. About 0.01 nat is bf16 noise.
+  Above `train.sampler_gap_warn` (0.025) the log warns; above `train.sampler_gap_stop` (0.05) the run stops before
+  the update (see "Sampler-gap stop"): vLLM is probably sampling with a stale or base adapter.
 - **`n_micro_batches`** per step.
 
 The full runs, each into its own run dir and Hub folder:
@@ -180,6 +215,14 @@ The full runs, each into its own run dir and Hub folder:
 for arm in van sq; do for seed in 0 1; do
   python scripts/train_opsd.py train.arm=$arm train.seed=$seed --hf_repo <hf-user>/critic-handoff-runs
 done; done
+```
+
+The teacher-thinking variant, into `runs/phaseA/van-tthink-s<seed>`:
+
+```bash
+for seed in 0 1; do
+  python scripts/train_opsd.py --config configs/phaseA_tthink.yaml train.seed=$seed --hf_repo <hf-user>/critic-handoff-runs
+done
 ```
 
 The capped sq runs (the pre-registered fallback), into `runs/phaseA/sqcap-s<seed>`; exit code 3 means the
@@ -203,8 +246,13 @@ old-formula hash matches and those two settings equal the ones in the run's `run
 record the checkout (`git_commit`, `git_dirty`): one written from a tree with uncommitted changes is never
 resumed, and none is resumed while the tree has uncommitted changes. Another commit never blocks a resume; it is
 logged with the files it changed under `src/critic_handoff/`. States without these fields (2666a3e or earlier)
-resume as before. Every (re)start appends `{start_step, commit, dirty, started_at}` to `resume_history` in the
-stage's run_meta. After losing the machine, run
+resume as before. Every (re)start appends `{start_step, commit, dirty, started_at, env}` to `resume_history` in
+the stage's run_meta, `env` being the session's Python, packages (`runmeta.PACKAGES`, eval-anything's commit
+included) and platform (GPU, backend, CUDA/HIP version, driver; read in a child process, so CUDA is not initialized
+before vLLM starts). A resume compares its session with the run's first one on Python major.minor, torch, vllm,
+transformers, peft, eval-anything's commit, math-verify, the GPU name and the backend, and refuses on any difference
+unless `--allow_env_change` is passed; the entry then records the flag and the differences. Runs whose sessions
+recorded no env yet are compared from their next session on. After losing the machine, run
 `python scripts/hub_sync.py pull --repo <hf-user>/critic-handoff-runs --path phaseA/van-s0 --dest runs`, then
 the same command.
 
@@ -228,18 +276,29 @@ every 10 steps:
 
 | Path | Contents |
 |---|---|
-| `metrics.jsonl` | One row per step; the source of truth (`--wandb` mirrors it to W&B). `step` k is the policy after k updates; `rollout_step` (k-1) is the policy that sampled the row's rollouts. Fields: lr, loss, token_mean_D, D_p50/p90/p99/max, top1pct_share_of_D, answer_share_of_D, mean_r, sq_w_max, sq_eff_token_frac and sq_capped_frac (the sq weights as used, w = c / mean c with c = min(D, tau), logged for both arms; sq_capped_frac is the share of tokens with D > tau, null uncapped), early_stop (only on the step the guard stopped at), grad_norm_preclip, clipped, reward_mean, truncation_rate, finished_accuracy, mean_completion_len, sampler_gap(_signed), new_tokens_per_s, timings, peak_gpu_mem_gb, gpu_mem_used_gb, n_micro_batches, probe_D, kl_to_base, grading counts |
+| `metrics.jsonl` | One row per step; the source of truth (`--wandb` mirrors it to W&B). `step` k is the policy after k updates; `rollout_step` (k-1) is the policy that sampled the row's rollouts. Fields: lr, loss, token_mean_D, D_p50/p90/p99/max, top1pct_share_of_D, answer_share_of_D, mean_r, sq_w_max, sq_eff_token_frac and sq_capped_frac (the sq weights as used, w = c / mean c with c = min(D, tau), logged for both arms; sq_capped_frac is the share of tokens with D > tau, null uncapped), early_stop (only on the step a guard stopped at), grad_norm_preclip, clipped, reward_mean, truncation_rate, n_truncated_output (completions that reached max_new_tokens), n_truncated_context (finish_reason "length" with a shorter completion), n_empty, finished_accuracy, mean_completion_len, sampler_gap(_signed), new_tokens_per_s, timings, peak_gpu_mem_gb, gpu_mem_used_gb, n_micro_batches, probe_D, kl_to_base, probe64_D, grading counts, prompt_ids_sha and rollout_sha (see "Prompt order"), by_group (gsm8k, math_L3, math_L4, math_L5: n_rollouts, reward_mean, reward_minus_p0 = mean of reward minus the prompt's Phase 0 p_hat, truncation_rate, mean_completion_len, token_mean_D), and for teacher-thinking runs D_t0_mean, D_rest_mean, think_tag_rate |
 | `rollouts/step_XXXX.parquet` | Every rollout sampled by the policy after XXXX updates, for training a critic offline later: prompt and completion token ids, text, finish reason, truncated, reward, grade status, temperature, vLLM's sampled-token log-probs, the trainer's student and teacher log-probs of the same tokens, D per token, adapter sha256 |
 | `top_tokens.jsonl` | Per step, the 20 tokens with the largest D, with w = D / mean D and decoded context |
-| `probe_set.parquet` | The fixed probe set: the first 16 rollouts of step 0 |
+| `probe_set.parquet` | The fixed probe set: the first `train.probe_rollouts` rollouts of step 0 (16; 128 for the teacher-thinking variant) |
 | `evals.jsonl` | MATH-500 + GSM8K test mean@4 (and finished_accuracy) at steps 25, 50, 75 and 100, plus step 0 (see above). Full outputs in `eval/step_XXXX/` |
 | `adapters/step_XXXX/` | PEFT adapters every 10 steps and at eval steps; vLLM and `evaluation.eval_checkpoint` load them |
 | `fork_step0050/` | A permanent full state at K = 50 (adapter, optimizer, scheduler, RNG): Phase B forks from it |
 | `resume/` | The latest full state. The optimizer state is ~0.9 GB, so the Hub gets it only every 20 steps, at K and at the end |
-| `run_meta.json`, `timing.json` | Provenance (stage `phaseA`: git commit, resolved config, config hash, the pool's size, fingerprint and excluded ids, platform, packages) and totals |
+| `run_meta.json`, `timing.json` | Provenance (stage `phaseA`: git commit, resolved config, config hash, the pool's size, fingerprints (v1 and v2) and excluded ids, the shared probe file, platform, packages, resume_history with every session's env) and totals. The final status (done, stopped or failed) is pushed after it is written |
 
 **Probes**, no grad, on the policies after 0, 10, 20, ... updates. They are logged in the metrics row whose
 `rollout_step` is that policy, so the probe of the policy after 20 updates is in the `step` 21 row.
+- `probe64_D` is probe_D on the shared probe `data/probe64.parquet` (`train.probe_file`): Phase 0's base-model
+  sample 0 of 64 `critic_heldout` prompts (never trained on), the same for every run and seed. A run's own probe set
+  is 4 prompts, other ones per seed, and probe_D on 4 random prompts moves by +-33% with the choice of prompts (+-8%
+  with 64). It is measurement only: the early stop reads probe_D. `python scripts/build_probe.py --hf_repo
+  <hf-user>/critic-handoff-runs` builds the file and its manifest `data/probe64.json` from Phase 0's stored filter
+  rollouts (no generation; settings in phaseA.yaml's `probe64` section); commit both. A run refuses to start if the
+  file is missing or its manifest names another model revision or prompt fingerprint (`train.probe_file=null` runs
+  without it). A thinking-teacher run scores it with its own teacher prompt (thinking on).
+  `python scripts/probe_report.py --run sqcap-s0 --steps 0 10 20 30 --hf_repo ...` recomputes `probe64_D` and the
+  run's own `probe_D` for saved adapters of a finished run (step 0 is the base model; steps 0/10/20/30 are the probes
+  of rows 1/11/21/31) into `<run>/probe_report.json`: whether sqcap-s0's stop at step 31 survives the larger probe.
 - `probe_D` is the mean D between the teacher and the current student on the fixed probe set. It should fall
   over training; if it hasn't fallen by 5% at step 20, the log says the learning rate is probably too low for
   LoRA.
@@ -348,9 +407,11 @@ run prints the same after its first 2 rollout steps. **Resume:** rerun the same 
 its `resume/` state, pulled from the Hub first if the machine was lost. Each LR directory's `manifest.json`
 records what its results depend on: the config hash and the settings behind it, run, window, K, LR, the trunk
 (arm, seed, git commit, Phase A config hash), a sha256 over the window's rollout files, the validation prompt
-ids and the held-out file's sha256, and the critic code commit and whether the tree was clean. A finished LR is
-reused, or a stopped one resumed, only if all of these match, it started from a clean tree, the tree is clean
-now, and none of the code a replay or its resume runs (`train_critic.CRITIC_CODE`: `critic.py`,
+ids and the held-out file's sha256, and the critic code commit and whether the tree was clean; its
+`resume_history` records every session's env, as Phase A's. A stopped LR resumes only in its first session's
+environment unless `--allow_env_change`, which the new entry records. A finished LR is reused, or a stopped one
+resumed, only if all of these match, it started from a clean tree, the tree is clean now, and none of the code
+a replay or its resume runs (`train_critic.CRITIC_CODE`: `critic.py`,
 `train_critic.py`, `losses.py`, `stats.py`, `scoring.py`, `batching.py`, `train_opsd.py`, `checkpoint.py`,
 `config.py`, `platform.py`) changed between that commit and HEAD. A later commit touching any of them blocks
 resuming the LR: check out the recorded commit (`manifest.json` -> `code.commit`) to continue it. A later
@@ -405,6 +466,15 @@ Checked against the pinned datasets, the train pool has **13,054 prompts** (GSM8
 fingerprint `b464c8590082bac0`). One question appears twice in MATH train; the second copy,
 `math-train-algebra-959`, is dropped. The **contamination check** (normalized question text vs MATH-500 and
 GSM8K test) finds **0** overlaps. It runs every time the pool is built and fails hard if the count is ever > 0.
+
+**Pool fingerprint v2.** `data.pool_fingerprint` hashes each example's id, answer and question; it is unchanged
+(recorded runs and resume states depend on it). The reference solutions are the teacher's input, so
+`data.pool_fingerprint_v2` hashes id, answer, question and solution. `data/pool_fingerprint_v2.json`
+(`python scripts/pool_fingerprint.py`; `--check` recomputes and compares) holds both for the train pool (13,054
+prompts), the filtered pool (5,117) and the Phase A pool (5,116), with the dataset revisions and the `datasets`
+version it was made with. Phase A and the critic's held-out generation compute them whenever they load the pool,
+record them in run_meta and refuse to start when one differs from the committed value (only pools that are the
+same prompts are compared: the same ids, or the same pool file and excluded ids).
 
 ## Reproducibility
 
@@ -575,7 +645,9 @@ install.
 ## Layout
 
 ```
-configs/      base.yaml (fixed settings), phase0.yaml, phaseA.yaml, critic.yaml, evals.yaml + evals_code.yaml
+configs/      base.yaml (fixed settings), phase0.yaml, phaseA.yaml, phaseA_tthink.yaml (teacher thinking), critic.yaml,
+              evals.yaml + evals_code.yaml
+constraints/  exact package versions per platform (pip install -e . -c constraints/<file>)
 src/critic_handoff/
   config.py      YAML inheritance (base:) + key=value overrides; derive_seed; `python -m critic_handoff.config --get`
   prompts.py     the only place prompts are defined; PROMPT_VERSION
@@ -592,10 +664,11 @@ src/critic_handoff/
   stats.py       explained variance, MSE/MAE, OLS, Spearman, noise ceiling, TD deltas and advantages, bins
   checkpoint.py  PEFT adapters and atomic resume/fork states (optimizer, scheduler, RNG)
   evaluation.py  eval_checkpoint (eval-anything quick_eval), sandbox policy for code evals
-  platform.py    cuda vs rocm, GPU name
-  runmeta.py     run_meta.json and timing.json; the clean-tree guard
+  platform.py    cuda vs rocm, GPU name and driver (platform_info_isolated: without initializing CUDA)
+  runmeta.py     run_meta.json and timing.json; the clean-tree guard; session environments and their check
   train_ppo.py   TODO stub (Phase B)
-scripts/      phase0.py, promote_phase0.py, train_opsd.py, train_critic.py, eval_report.py, hub_sync.py, ...
+scripts/      phase0.py, promote_phase0.py, train_opsd.py, train_critic.py, eval_report.py, hub_sync.py,
+              pool_fingerprint.py, build_probe.py, probe_report.py, crn_check.py, freeze_env.py, ...
 data/         committed, small Phase 0 outputs + provenance (data/README.md)
 runs/         gitignored run outputs (synced to a private HF dataset repo)
 tests/        CPU-only, offline

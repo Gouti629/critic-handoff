@@ -15,6 +15,8 @@ and in the private Hugging Face dataset repo (`scripts/hub_sync.py`).
 | `phase0/pass_rates.jsonl` | Step 0b: per-prompt `{id, source, level, n, k, p_hat, n_truncated, n_truncated_correct, n_grading_timeouts, n_grading_crashes, mean_tokens, shard}`. Truncated samples are graded like any other (see the README's "Decisions"). Grading timeouts and crashes scored 0 |
 | `phase0/timing.json` | Wall time and new tokens/s per stage |
 | `phase0/run_meta.json` | Per stage: git commit, resolved config, platform, package versions, PROMPT_VERSION, grader |
+| `pool_fingerprint_v2.json` | `scripts/pool_fingerprint.py`: fingerprints v1 (id, answer, question) and v2 (with the reference solution) of the train pool, the filtered pool and the Phase A pool, the dataset revisions and the `datasets` version. Runs refuse a pool that differs from it |
+| `probe64.parquet`, `probe64.json` | `scripts/build_probe.py` (not built yet: it needs Phase 0's filter rollouts from the Hub): the shared 64-prompt probe set (critic_heldout prompts, Phase 0's base-model sample 0) and its manifest (prompt ids, seed, model revision, prompt fingerprint, sha256) |
 
 IDs are `gsm8k-train-<i>`, `gsm8k-test-<i>`, `math-train-<subject>-<i>`, `math500-<i>`, where `<i>` is the
 row index in the source split (see `src/critic_handoff/data.py`). Row indices only name the same questions at

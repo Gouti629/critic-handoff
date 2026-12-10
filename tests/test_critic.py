@@ -1236,3 +1236,33 @@ def test_lr_dirs_are_reused_or_resumed_only_with_the_same_manifest(pipeline, mon
         assert "the critic code changed since" in refusal() and "src/critic_handoff/stats.py" in caplog.text
         m.setattr(runmeta, "git_changed_files", lambda base, paths, root=None: None)
         assert "which git cannot compare" in refusal()
+
+
+def test_an_lr_resume_in_another_environment_is_refused_unless_allowed_and_recorded(pipeline, monkeypatch, caplog):
+    p = pipeline
+    first = {"python": "3.12.4", "packages": {"torch": "2.14.0", "vllm": "0.33.0", "transformers": "5.20.2",
+                                              "peft": "0.22.0", "eval-anything_commit": "abc", "math-verify": "0.9.0"},
+             "platform": {"gpu_name": "NVIDIA A100-SXM4-40GB", "backend": "cuda"}}
+    sessions = {"now": first}
+    monkeypatch.setattr(runmeta, "session_env", lambda: copy.deepcopy(sessions["now"]))
+    write_trunk(p.hub.root / "phaseA" / "van-s0", p.cfg, steps=range(4))
+    real = _disconnect_at_rollout_step_2(monkeypatch)
+    with pytest.raises(RuntimeError, match="simulated disconnect"):
+        train_critic.main(p.args)
+    monkeypatch.setattr(train_critic, "train_on_items", real)
+    lr_dir = p.runs / "critic" / "van-s0" / "w0-3" / "lr_0.01"
+
+    def history():
+        return json.loads((lr_dir / "manifest.json").read_text(encoding="utf-8"))["resume_history"]
+
+    assert [(h["start_step"], h["env"]) for h in history()] == [(0, first)]  # the LR's first session
+    sessions["now"] = {**first, "packages": {**first["packages"], "vllm": "0.34.0"}}
+    caplog.clear()
+    assert train_critic.main(p.args) == 2  # refused, naming the difference
+    assert "vllm: 0.33.0 -> 0.34.0" in caplog.text and "--allow_env_change" in caplog.text
+    assert checkpoint.read_state_meta(lr_dir / "resume")["next_step"] == 2  # untouched
+    assert train_critic.main([*p.args, "--allow_env_change"]) == 0
+    assert [r["rollout_step"] for r in read_rows(lr_dir / "metrics.jsonl")] == [0, 1, 2, 3]
+    resumed = history()
+    assert [h["start_step"] for h in resumed] == [0, 2] and resumed[0]["env"] == first  # the first record is kept
+    assert resumed[1]["allow_env_change"] is True and resumed[1]["env_changes"] == ["vllm: 0.33.0 -> 0.34.0"]
