@@ -12,6 +12,11 @@ engine:
   gpu_memory_utilization: 0.30  # AMD MI300X (192 GB): ~58 GB for vLLM, the rest for the base, three adapters, two
                                 #   optimizers and the logits. Set it from the pilot's gpu_mem_used_gb / peak_gpu_mem_gb
 
+train:
+  sampler_gap_stop: 0.05      # nats: Phase B's stop before an update. Commit the pilot's value here before the full
+                              #   runs: max(phaseB.pilot.gap_stop_floor, gap_stop_factor x its mean sampler_gap), as
+                              #   ROCm's kernels may sit at another baseline than CUDA's (~0.010 over Phase A's steps)
+
 phaseB:
   branch: b2                  # b1 OPSD-continue | b2 PPO + sideways critic | b3 PPO + warm-up critic | b4 PPO + cold critic
   trunk_root: runs/phaseA     # <trunk_root>/<Phase A run name>/fork_step00K0/adapter, probe_set.parquet, run_meta.json
@@ -31,7 +36,8 @@ phaseB:
     minibatches: 4            # per epoch, prompt-grouped (train_critic.prompt_minibatches): 8 prompts x 4 rollouts each
     lambda_actor: 0.95        # GAE lambda of the advantages
     lambda_critic: 1.0        # the value targets: lambda 1 is the reward R at every position (the only one supported)
-    gamma: 1.0                # no discount inside a completion
+    gamma: 1.0                # no discount inside a completion (the only value: the critic's target R is the return
+                              #   at lambda_critic 1 only without one)
     rho_tol: 1.0e-3           # check_rho: mean |rho - 1| on the first minibatch of a step's first epoch must stay below
     whiten_eps: 1.0e-8        # advantages (A - mean) / sqrt(var + eps) over the batch's valid tokens
   critic:                     # b2-b4: adapter "v" + value head (critic.ValueModel), as configs/critic.yaml trains them
@@ -51,3 +57,5 @@ phaseB:
     runs: 8                   # 4 branches x 2 trunk seeds: the projection's run count
     margin: 0.15              # the projection's safety margin on the measured step time
     min_steps: 30             # the smallest N_B worth running: the largest N_B >= 30 that fits --hours is printed
+    gap_stop_floor: 0.05      # the pilot prints train.sampler_gap_stop = max(0.05, 4.0 x its mean sampler_gap):
+    gap_stop_factor: 4.0      #   never below Phase A's stop, and 4x above the baseline the MI300X shows

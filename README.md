@@ -706,7 +706,8 @@ inherits phaseA.yaml: the model, LoRA, sampling, pool, prompt order, rollout see
 | b4 PPO + cold critic | PPO with the ramp | fresh, no warm-up |
 
 - **Start.** The policy adapter is loaded from `runs/phaseA/van-s<seed>/fork_step0050/adapter/`. Fresh critics
-  use `derive_seed(trunk seed, "critic", LR)` and head bias 0.483. The critic's AdamW runs at `selected_lr` from
+  use `derive_seed(trunk seed, "critic", LR)` and head bias 0.483: exactly the initialization `train_critic` gave
+  the sideways critic, so b2-b4 start from the same one. The critic's AdamW runs at `selected_lr` from
   `runs/critic/van-s0/w0-49/selection.json`, the same file for both seeds; the run refuses to start without it.
   The head runs at 10x that LR, with 10 warmup updates then constant (B3's warm-up updates count) and clip 1.0.
   The trunk's recorded Phase A config hash must equal that of this config's Phase A settings, so a branch samples
@@ -734,8 +735,10 @@ inherits phaseA.yaml: the model, LoRA, sampling, pool, prompt order, rollout see
      use, so rho is exactly 1 on its first minibatch;
    - KL(policy || pi_K) and V(s_t).
    A sampler gap above `train.sampler_gap_stop` stops here.
-3. GAE (lambda 0.95, gamma 1) gives the advantages, whitened over the batch's valid tokens. The value targets are
-   R (lambda_critic 1).
+3. `ppo.gae` twice, with R at each rollout's last valid token (EOS-ended or truncated) and V = 0 after it:
+   - lambda 0.95 (gamma 1) gives the advantages, whitened once over the whole batch's valid tokens;
+   - lambda_critic 1 gives the value targets, which are R at every valid token (checked). The critic never trains
+     on the advantages.
 4. First step only: C_b.
 5. 2 epochs x 4 prompt-grouped minibatches (`train_critic.prompt_minibatches`, seeded with (seed, "phaseB", step,
    epoch)). Per minibatch:
@@ -758,15 +761,34 @@ python scripts/train_ppo.py --branch b2 --seed 0 --pilot --hours 60 --hf_repo <h
 ```
 
 It prints and writes `pilot_report.json`:
-- per step: the sampler gap, and |rho - 1| on the first minibatch;
+- the adapters it loaded: the policy (the fork's file and sha256, KL to pi_K = 0 at the fork, and whether vLLM's
+  first adapter was exactly the fork's file) and the critic (sideways checkpoint and sha256, or fresh and its seed);
+- per step: alpha, the sampler gap (vLLM's LoRA serving), and |rho - 1| on the first minibatch;
 - C_b;
+- a checkpoint round trip: `resume/` after the last step, loaded back through the resume path (identity checks,
+  `restore`) and compared with the live state: every policy and critic tensor, both optimizers and schedulers, the
+  RNG and C_b;
 - the mean time per phase (generate, grade, probe, old_logprobs, values, ramp_constant, teacher, policy_update,
   critic_update) and peak memory;
 - t_step, and the hours for 8 runs x N_B steps at t_step plus 15%;
 - the largest N_B >= 30 that fits `--hours`.
 
-Set `engine.gpu_memory_utilization` (0.30 on the MI300X) from its memory numbers. Then the eight runs, each into
-`runs/phaseB/<branch>-s<seed>` (Hub `phaseB/<branch>-s<seed>`):
+A pilot that stops early (the sampler gap, the rho check) still prints and writes what it measured. It keeps
+`train.sampler_gap_stop` at 0.05: if the MI300X's gap sits above that, the pilot stops at its first step with the
+gap in its report; rerun it with `train.sampler_gap_stop=null` to measure all its steps.
+
+Commit two things before the eight runs:
+
+```bash
+# 1. configs/phaseB.yaml, train.sampler_gap_stop: the value the pilot prints, max(0.05, 4 x its mean sampler gap)
+# 2. the environment, frozen; every machine of the eight runs installs from it
+python scripts/freeze_env.py constraints/rocm-phaseB.txt
+pip install -e ".[dev]" -c constraints/rocm-phaseB.txt
+```
+
+Set `engine.gpu_memory_utilization` (0.30 on the MI300X) from its memory numbers. The pilot is an engineering check,
+not a result: nothing else is tuned from it. Then the eight runs, each into `runs/phaseB/<branch>-s<seed>` (Hub
+`phaseB/<branch>-s<seed>`):
 
 ```bash
 for seed in 0 1; do for branch in b1 b2 b3 b4; do
@@ -775,8 +797,10 @@ done; done
 ```
 
 Rerunning a command resumes from `resume/`.
-- **What must match:** a resume refuses another branch, seed, trunk, fork state, critic (LR, source, weights),
-  pool or config hash (`train_ppo.OPERATIONAL_KEYS` may change, e.g. more `phaseB.steps`).
+- **What must match:** a resume refuses another branch, seed, K, trunk, fork state (the sha256 of its adapter and
+  `state.json`), critic (LR, source, weights), pool or config hash (`train_ppo.OPERATIONAL_KEYS` may change, e.g.
+  more `phaseB.steps`). It also refuses an incomplete state: a file of it missing, or files without `state.json`.
+  An interrupted write leaves the previous state in place (`checkpoint.write_dir_atomic`).
 - **Checkout and environment:** a dirty checkout or a changed environment is refused, as in Phase A.
 - **Run directory:** a run directory never takes another branch, seed or trunk.
 - **Exit codes:** 2 for a refusal, 3 for an early stop.
@@ -785,10 +809,10 @@ Rerunning a command resumes from `resume/`.
 
 | Path | Contents |
 |---|---|
-| `metrics.jsonl` | One row per step: alpha, C_b (and on the first row the measured norms), lr, reward_mean, truncation_rate, finished_accuracy, mean_completion_len, sampler_gap, probe_D, kl_to_base, probe64_D, kl_to_pi_K, loss_ppo (per epoch), loss_opsd (alpha < 1), clip_frac and approx_kl (per epoch), rho_dev_mean/max (first minibatch), the policy's pre-clip gradient norms, grad_norm_ppo_mb0 and grad_norm_opsd_mb0 (ramp steps), value_loss (per epoch), critic_grad_norms, online EV per minibatch and the critic's online_pre_update_* metrics, ev_v0, advantage and value stats, by_group, truncation counts, rollout_sha, timings, memory; b1 rows carry Phase A's OPSD fields instead of the PPO ones |
+| `metrics.jsonl` | One row per step. Every branch: lr, reward_mean, truncation_rate (and n_truncated_output, n_truncated_context, n_empty), finished_accuracy, mean_completion_len, n_tokens, sampler_gap, probe_D and kl_to_base (every probe_every steps, on the trunk's probe set), probe64_D, kl_to_pi_K, the policy's pre-clip gradient norms, micro_batch_tokens, rollouts_total (the run's rollouts so far, B3's warm-up included), by_group, rollout_sha, prompt_ids_sha, timings, memory. PPO branches add alpha, C_b (on the first row also the measured norms), loss_ppo (per epoch), loss_opsd (alpha < 1), clip_frac and approx_kl (per epoch), rho_dev_mean/max (first minibatch), grad_norm_ppo_mb0 and grad_norm_opsd_mb0 (ramp steps), value_loss (per epoch), critic_grad_norms and lr_critic, online EV per minibatch and the critic's online_pre_update_* metrics, ev_v0 and ev_v0_reward (V(s_0) against R), critic_bias (mean V(s_0) - mean R, before the step's updates), advantage and value stats, critic_micro_batch_tokens and critic_oom_halvings. b1 rows carry Phase A's OPSD fields instead of the PPO ones |
 | `rollouts/step_XXXX.parquet` | Phase A's rollout schema plus branch, alpha, old_logprob[t], value[t], advantage[t]; D[t] where computed (b1; alpha < 1) |
-| `warmup/` | b3: the warm-up's rollouts (`step_0100.parquet` ...) and `metrics.jsonl` (train_on_items' rows); counted in `timing.json`'s total_rollouts |
+| `warmup/` | b3: the warm-up's rollouts (`step_0100.parquet` ...) and `metrics.jsonl` (train_on_items' rows, with rollout_sha, prompt_ids_sha and rollouts_total) |
 | `adapters/step_XXXX/`, `critic/step_XXXX/` | Every 10 steps, at eval steps and at the end: the policy (vLLM format, the policy's tensors only) and the critic (`ValueModel.save`) |
 | `evals.jsonl`, `eval/step_XXXX/` | `evaluation.eval_checkpoint` every 10 steps and at K+20 and K+N_B; b1 also evaluates pi_K at step K, once per seed |
-| `resume/` | One atomic state: `policy/`, `policy_optimizer.pt`, `policy_scheduler.pt`, `critic/`, `critic_optimizer.pt`, `critic_scheduler.pt` (b2-b4), `rng.pt`, `state.json` (step, branch, trunk, fork sha256, critic LR/sha256, C_b, config hash; written last) |
-| `run_meta.json`, `timing.json` | Provenance as Phase A's, plus the trunk, the fork state's sha256, the critic's source, LR and sha256, C_b and the warm-up; `pilot_report.json` for a pilot |
+| `resume/` | One atomic state: `policy/`, `policy_optimizer.pt`, `policy_scheduler.pt`, `critic/`, `critic_optimizer.pt`, `critic_scheduler.pt` (b2-b4), `rng.pt`, `state.json` (step, branch, seed, K, trunk, the fork state's sha256s, the critic's source, LR and sha256, C_b and its norms, the run's rollout counts, config hash, commit and clean-tree flag; written last) |
+| `run_meta.json`, `timing.json` | Provenance as Phase A's, plus the trunk, the fork state's sha256, the critic's source, LR and sha256, C_b and the warm-up; `pilot_report.json` for a pilot. `timing.json`: this session's work (steps_done, rollouts), and the run's `warmup_rollouts` and `total_rollouts` (warm-up included, across sessions: the count Fig 2 charges a branch) |

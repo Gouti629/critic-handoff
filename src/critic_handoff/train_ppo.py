@@ -20,7 +20,8 @@ A PPO step (rollout step s, producing policy step s+1, alpha = ppo.ramp_alpha(s+
   1. vLLM samples P x G with the current policy, graded (Trainer.sample_batch); the probes on Phase A's schedule
   2. no grad, before any update: the old log-probs from the training model (never vLLM's) and KL(pi_theta || pi_K),
      computed in the micro-batches the first epoch will use, so rho = 1 exactly on its first minibatch; V(s_t)
-  3. GAE (lambda_actor) -> advantages, whitened over the batch's valid tokens; value targets R (lambda_critic 1)
+  3. ppo.gae twice: lambda_actor -> advantages, whitened over the batch's valid tokens; lambda_critic (1) -> the
+     value targets, which are R at every valid token (checked)
   4. the first step only: the ramp constant C_b (ppo.ramp_constant over the first epoch's minibatches), stored
   5. epochs x prompt-grouped minibatches: the blended policy update (ppo.blended_backward with alpha and C_b; the
      teacher's logits only while alpha < 1), clip, AdamW; then a critic update on the same minibatch (value loss
@@ -65,7 +66,7 @@ from critic_handoff import (
 )
 from critic_handoff import platform as chplatform
 from critic_handoff.config import ConfigError, derive_seed, load_config, resolve_path
-from critic_handoff.critic import ValueModel, _active_adapter, _lora_flags, _restore_flags
+from critic_handoff.critic import HEAD_CONFIG, HEAD_WEIGHTS, ValueModel, _active_adapter, _lora_flags, _restore_flags
 from critic_handoff.train_opsd import EarlyStopped, ResumeError, _timer, _write_parquet, read_rows, step_name
 
 logger = logging.getLogger("phaseB")
@@ -81,8 +82,15 @@ CRITICS_DIR = "critic"  # critic/step_XXXX/: ValueModel.save of the critic after
 WARMUP_DIR = "warmup"  # b3: warmup/step_XXXX.parquet and warmup/metrics.jsonl
 PILOT_REPORT = "pilot_report.json"
 STATE_FILE = checkpoint.STATE_FILE
-POLICY_PARTS = ("policy", "policy_optimizer.pt", "policy_scheduler.pt", "rng.pt")
-CRITIC_PARTS = ("critic", "critic_optimizer.pt", "critic_scheduler.pt")
+ADAPTER_CONFIG = "adapter_config.json"
+# the files of a resume state (state.json aside): a state missing one is incomplete and is refused
+POLICY_PARTS = (f"policy/{checkpoint.ADAPTER_WEIGHTS}", f"policy/{ADAPTER_CONFIG}", "policy_optimizer.pt",
+                "policy_scheduler.pt", "rng.pt")
+CRITIC_PARTS = (f"critic/{checkpoint.ADAPTER_WEIGHTS}", f"critic/{ADAPTER_CONFIG}", f"critic/{HEAD_WEIGHTS}",
+                f"critic/{HEAD_CONFIG}", "critic_optimizer.pt", "critic_scheduler.pt")
+# what Phase B reads from the trunk's fork state (and pulls from the Hub): its sha256 is the fork state's identity
+FORK_FILES = (f"{checkpoint.ADAPTER_SUBDIR}/{checkpoint.ADAPTER_WEIGHTS}",
+              f"{checkpoint.ADAPTER_SUBDIR}/{ADAPTER_CONFIG}", STATE_FILE)
 TIMING_KEYS = ("generate", "grade", "probe", "old_logprobs", "values", "ramp_constant", "teacher", "policy_update",
                "critic_update", "save", "eval", "push")
 KL_REF_ATOL = 1e-6  # at the fork, before any update, KL(pi_theta || pi_K) must be 0: the policy is the fork's
@@ -151,12 +159,14 @@ def validate_config(cfg: Mapping) -> None:
         raise ConfigError(f"phaseB.ppo.clip_eps must be in (0, 1), got {pp.get('clip_eps')!r}")
     integer(pp, "epochs", 1, "phaseB.ppo")
     integer(pp, "minibatches", 1, "phaseB.ppo")
-    for key in ("lambda_actor", "gamma"):
-        if not (_number(pp.get(key)) and 0 <= pp[key] <= 1):
-            raise ConfigError(f"phaseB.ppo.{key} must be a number in [0, 1], got {pp.get(key)!r}")
+    if not (_number(pp.get("lambda_actor")) and 0 <= pp["lambda_actor"] <= 1):
+        raise ConfigError(f"phaseB.ppo.lambda_actor must be a number in [0, 1], got {pp.get('lambda_actor')!r}")
     if pp.get("lambda_critic") != 1.0:
         raise ConfigError(f"phaseB.ppo.lambda_critic must be 1.0 (the value target is the reward R at every "
                           f"position, the critic's own target), got {pp.get('lambda_critic')!r}")
+    if pp.get("gamma") != 1.0:
+        raise ConfigError(f"phaseB.ppo.gamma must be 1.0: the lambda_critic = 1 returns are the reward R at every "
+                          f"position (the critic's target) only without a discount, got {pp.get('gamma')!r}")
     if not (_number(pp.get("rho_tol")) and pp["rho_tol"] > 0):
         raise ConfigError(f"phaseB.ppo.rho_tol must be a number > 0 (write 1.0e-3), got {pp.get('rho_tol')!r}")
     if not (_number(pp.get("whiten_eps")) and pp["whiten_eps"] >= 0):
@@ -191,6 +201,9 @@ def validate_config(cfg: Mapping) -> None:
         integer(pilot, key, 1, "phaseB.pilot")
     if not (_number(pilot.get("margin")) and pilot["margin"] >= 0):
         raise ConfigError(f"phaseB.pilot.margin must be a number >= 0, got {pilot.get('margin')!r}")
+    for key in ("gap_stop_floor", "gap_stop_factor"):
+        if not (_number(pilot.get(key)) and pilot[key] > 0):
+            raise ConfigError(f"phaseB.pilot.{key} must be a number > 0, got {pilot.get(key)!r}")
 
 
 def phase_a_part(cfg: Mapping) -> dict:
@@ -245,12 +258,14 @@ def files_sha256(paths: Sequence[Path]) -> str:
     return digest.hexdigest()
 
 
-def dir_sha256(root: Path) -> str:
-    """sha256 over every file under ``root`` (relative path and sha256, sorted)."""
-    digest = hashlib.sha256()
-    for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        digest.update(f"{path.relative_to(root).as_posix()}\t{runmeta.file_sha256(path)}\n".encode())
-    return digest.hexdigest()
+def fork_state_sha256(fork_dir: Path) -> str:
+    """The trunk's fork state as Phase B reads it (FORK_FILES: the adapter's weights and config, state.json), so it
+    is the same on the trunk's machine and on one that pulled only those files."""
+    return files_sha256([fork_dir / rel for rel in FORK_FILES])
+
+
+def dir_size_gb(root: Path) -> float:
+    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file()) / 1e9
 
 
 # ------------------------------------------------------------------------------------------------ inputs
@@ -329,10 +344,9 @@ def gather_inputs(cfg: Mapping, hub: train_critic.CriticHub | None = None) -> In
     trunk_root = resolve_path(pb["trunk_root"])
     trunk_dir = trunk_root / trunk
     fork_dir = trunk_dir / train_opsd.fork_name(K)
-    wanted = {f"{fork_dir.name}/{checkpoint.ADAPTER_SUBDIR}/**": fork_dir / checkpoint.ADAPTER_SUBDIR /
-              checkpoint.ADAPTER_WEIGHTS, f"{fork_dir.name}/{STATE_FILE}": fork_dir / STATE_FILE,
-              train_opsd.PROBE_SET: trunk_dir / train_opsd.PROBE_SET,
-              runmeta.RUN_META: trunk_dir / runmeta.RUN_META}
+    wanted = {f"{fork_dir.name}/{rel}": fork_dir / rel for rel in FORK_FILES}
+    wanted.update({train_opsd.PROBE_SET: trunk_dir / train_opsd.PROBE_SET,
+                   runmeta.RUN_META: trunk_dir / runmeta.RUN_META})
     _pull(hub, trunk_dir, trunk_root, [rel for rel, path in wanted.items() if not path.is_file()])
     missing = [str(path) for path in wanted.values() if not path.is_file()]
     if missing:
@@ -346,7 +360,7 @@ def gather_inputs(cfg: Mapping, hub: train_critic.CriticHub | None = None) -> In
     check_trunk_config(cfg, trunk_dir, trunk_meta)
     inputs = Inputs(trunk=trunk, trunk_dir=trunk_dir, fork_dir=fork_dir,
                     fork_adapter_sha256=rollout.adapter_sha256(fork_dir / checkpoint.ADAPTER_SUBDIR),
-                    fork_state_sha256=dir_sha256(fork_dir), trunk_meta=dict(trunk_meta))
+                    fork_state_sha256=fork_state_sha256(fork_dir), trunk_meta=dict(trunk_meta))
     if branch not in PPO_BRANCHES:
         return inputs
     cc = pb["critic"]
@@ -526,13 +540,20 @@ def check_run_dir(run_dir: Path, cfg: Mapping) -> None:
 def resume_point(run_dir: Path, cfg: Mapping, *, chash: str, inputs: Inputs, pool_stats: Mapping,
                  git: Mapping | None) -> dict | None:
     """The resume state's meta, or None without one. Raises ResumeError if it is not this run's: branch, seed, trunk,
-    fork, critic LR, source and weights, pool and config hash must match; the checkout rules are Phase A's."""
-    meta = checkpoint.read_state_meta(run_dir / train_opsd.RESUME_DIR)
+    fork state, critic LR, source and weights, pool and config hash must match; the checkout rules are Phase A's. A
+    resume/ that holds files but no state.json (written last) is incomplete: refused, never taken for a fresh start.
+    PhaseB.restore refuses a state missing one of its parts."""
+    path = run_dir / train_opsd.RESUME_DIR
+    meta = checkpoint.read_state_meta(path)
     if meta is None:
+        if path.is_dir() and any(path.iterdir()):
+            raise ResumeError(f"refusing to resume from {path}: it has no {STATE_FILE}, which a complete state writes "
+                              f"last. Delete {path.name}/ to start the branch over from K.")
         return None
     critic = inputs.critic_record() or {}
     expected = {"branch": cfg["phaseB"]["branch"], "seed": cfg["train"]["seed"], "trunk": inputs.trunk,
                 "fork_step": cfg["phaseB"]["fork_step"], "fork_adapter_sha256": inputs.fork_adapter_sha256,
+                "fork_state_sha256": inputs.fork_state_sha256,
                 "critic_lr": critic.get("lr"), "critic_source": critic.get("source"),
                 "critic_sha256": critic.get("sha256"), "pool_fingerprint": pool_stats["fingerprint"],
                 "hash_version": HASH_VERSION, "config_hash": chash}
@@ -568,6 +589,27 @@ def _cpu(obj):
     return copy.deepcopy(obj)
 
 
+def _differences(a, b, where: str = "") -> list[str]:
+    """The paths at which two nested states (tensors, arrays, mappings, sequences, scalars) are not equal."""
+    if torch.is_tensor(a) or torch.is_tensor(b):
+        same = (torch.is_tensor(a) and torch.is_tensor(b) and a.dtype == b.dtype and a.shape == b.shape
+                and torch.equal(a.cpu(), b.cpu()))
+        return [] if same else [where or "tensor"]
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        same = isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and np.array_equal(a, b)
+        return [] if same else [where or "array"]
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        if set(a) != set(b):
+            return [f"{where}: keys {sorted(map(str, set(a) ^ set(b)))[:5]}"]
+        return [d for k in a for d in _differences(a[k], b[k], f"{where}.{k}" if where else str(k))]
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if len(a) != len(b):
+            return [f"{where}: {len(a)} entries, then {len(b)}"]
+        return [d for i, (x, y) in enumerate(zip(a, b)) for d in _differences(x, y, f"{where}[{i}]")]
+    both_nan = isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b)
+    return [] if a == b or both_nan else [where or "value"]
+
+
 # ----------------------------------------------------------------------------------------------- trainer
 
 
@@ -598,9 +640,12 @@ class PhaseB(train_opsd.Trainer):
         self.C: float | None = None  # the ramp constant C_b, measured on the first batch
         self.C_info: dict | None = None
         self.warmup_done = self.branch != WARMUP
+        # the run's rollouts so far (resume states carry them): B3's warm-up, and every completed step's, warm-up
+        # included (Fig 2 charges B3 for its warm-up)
+        self.warmup_rollouts = self.rollouts_total = 0
         self.probe_set = pq.read_table(inputs.trunk_dir / train_opsd.PROBE_SET).to_pylist()  # the trunk's
         self.eval_at = set() if pilot else set(eval_steps(cfg, n_steps))
-        self.totals.update(rollouts=0, warmup_rollouts=0)
+        self.totals.update(rollouts=0, warmup_rollouts=0)  # this session's
 
     # -- state
 
@@ -608,13 +653,15 @@ class PhaseB(train_opsd.Trainer):
         critic = self.inputs.critic_record() or {}
         return {"step": step, "branch": self.branch, "seed": self.seed, "trunk": self.inputs.trunk,
                 "fork_step": self.K, "fork_adapter_sha256": self.inputs.fork_adapter_sha256,
+                "fork_state_sha256": self.inputs.fork_state_sha256,
                 "critic_lr": critic.get("lr"), "critic_source": critic.get("source"),
                 "critic_sha256": critic.get("sha256"), "pool_fingerprint": self.pool_stats["fingerprint"],
                 "pool_fingerprint_v2": self.pool_stats.get("fingerprint_v2"), "config_hash": self.chash,
                 "hash_version": HASH_VERSION, "C_b": self.C, "ramp_constant": self.C_info,
-                "warmup_done": self.warmup_done, "critic_micro_batch_tokens": self.budget.tokens,
-                "prompt_version": prompts.PROMPT_VERSION, "git_commit": self.git.get("commit"),
-                "git_dirty": self.git.get("dirty"), "saved_at": runmeta.now_iso()}
+                "warmup_done": self.warmup_done, "warmup_rollouts": self.warmup_rollouts,
+                "rollouts_total": self.rollouts_total, "critic_micro_batch_tokens": self.budget.tokens,
+                "critic_oom_halvings": self.budget.halvings, "prompt_version": prompts.PROMPT_VERSION,
+                "git_commit": self.git.get("commit"), "git_dirty": self.git.get("dirty"), "saved_at": runmeta.now_iso()}
 
     def save_state(self, path: Path, step: int) -> None:
         """One atomic directory: the policy adapter, its optimizer and scheduler, the critic and its optimizer and
@@ -636,12 +683,12 @@ class PhaseB(train_opsd.Trainer):
 
     def restore(self, path: Path) -> dict:
         """Load a save_state directory; refuses one whose parts do not match this branch (a critic for b1, none for
-        b2-b4, or a part missing)."""
+        b2-b4, or a file missing: POLICY_PARTS, CRITIC_PARTS)."""
         meta = checkpoint.read_state_meta(path)
         if meta is None:
             raise FileNotFoundError(f"no complete Phase B state in {path}")
         wanted = POLICY_PARTS + (CRITIC_PARTS if self.vm is not None else ())
-        missing = [p for p in wanted if not (path / p).exists()]
+        missing = [p for p in wanted if not (path / p).is_file()]
         stray = [p for p in CRITIC_PARTS if self.vm is None and (path / p).exists()]
         if missing or stray:
             raise ResumeError(f"refusing to resume from {path}: its parts do not match branch {self.branch} "
@@ -660,7 +707,10 @@ class PhaseB(train_opsd.Trainer):
         checkpoint.set_rng_state(load("rng.pt"))
         self.C, self.C_info = meta.get("C_b"), meta.get("ramp_constant")
         self.warmup_done = bool(meta.get("warmup_done", self.branch != WARMUP))
+        self.warmup_rollouts = int(meta.get("warmup_rollouts") or 0)
+        self.rollouts_total = int(meta.get("rollouts_total") or 0)
         self.budget.tokens = int(meta.get("critic_micro_batch_tokens") or self.budget.tokens)
+        self.budget.halvings = int(meta.get("critic_oom_halvings") or 0)
         for row in read_rows(self.run_dir / train_opsd.METRICS):
             if row.get("probe_D") is not None:
                 self.probe_history[int(row["rollout_step"])] = float(row["probe_D"])
@@ -707,7 +757,12 @@ class PhaseB(train_opsd.Trainer):
         self.optimizer.zero_grad(set_to_none=True)
         if self.critic_optimizer is not None:
             self.critic_optimizer.zero_grad(set_to_none=True)
-        self.stop_before_update(s, items, probe, 0, info, why, branch=self.branch, **fields)
+        self.stop_before_update(s, items, probe, 0, info, why, **fields)
+
+    def stop_before_update(self, s: int, items: Sequence[Mapping], probe: Mapping, n_batches: int, info: Mapping,
+                           why: str, **fields) -> None:
+        """Phase A's stop (b1's guards call it directly), with the branch in the metrics row."""
+        super().stop_before_update(s, items, probe, n_batches, info, why, **{"branch": self.branch, **fields})
 
     # -- passes
 
@@ -766,8 +821,10 @@ class PhaseB(train_opsd.Trainer):
             it["value"] = np.asarray(v, dtype=np.float32)
 
     def advantages(self, items: Sequence[Mapping]) -> dict:
-        """GAE with lambda_actor and gamma over each rollout (R at its last token, V = 0 after it), whitened over the
-        batch's valid tokens; the value targets are R (lambda_critic 1, the critic's own)."""
+        """ppo.gae twice over each rollout (R at its last valid token only, V = 0 after it, EOS-ended or truncated):
+        lambda_actor -> the advantages, whitened over the batch's valid tokens (once per batch); lambda_critic -> the
+        value targets, which with lambda 1 and gamma 1 are R at every valid token: checked, because the critic's update
+        (train_critic.minibatch_backward) trains on R. The actor's advantages are never the critic's targets."""
         lengths = [len(it["completion_token_ids"]) for it in items]
         T = max(lengths, default=0)
         V = torch.zeros((len(items), T), dtype=torch.float64)
@@ -777,6 +834,10 @@ class PhaseB(train_opsd.Trainer):
             mask[b, :n] = True
         R = torch.tensor([float(it["reward"]) for it in items], dtype=torch.float64)
         A, _ = ppo.gae(V, R, mask, lam=self.pp["lambda_actor"], gamma=self.pp["gamma"])
+        _, returns = ppo.gae(V, R, mask, lam=self.pp["lambda_critic"], gamma=self.pp["gamma"])
+        if not torch.equal(returns[mask], R.unsqueeze(1).expand_as(returns)[mask]):
+            raise RuntimeError("the lambda_critic returns are not the reward R at every valid token, which is what the "
+                               "critic trains on: phaseB.ppo.lambda_critic and gamma must be 1.0")
         white = ppo.whiten(A, mask, eps=self.pp["whiten_eps"])
         for b, (it, n) in enumerate(zip(items, lengths)):
             it["advantage"] = white[b, :n].numpy().astype(np.float32)
@@ -876,9 +937,14 @@ class PhaseB(train_opsd.Trainer):
             _write_parquet(rollout_rows(items, arm=self.arm, seed=self.seed, s=s, branch=self.branch, alpha=None,
                                         adapter_id=sampled["adapter_id"], temperature=temperature),
                            rollout_schema(), out / f"{step_name(s)}.parquet")
+            self.warmup_rollouts += len(items)
+            self.rollouts_total += len(items)
             row = {"warmup_step": s - lo + 1, "rollout_step": s, "branch": self.branch, "seed": self.seed, **m,
                    "reward_mean": float(np.mean([it["reward"] for it in items])), "adapter_id": sampled["adapter_id"],
-                   "grading": sampled["grading"], "new_tokens": sampled["generation"]["new_tokens"],
+                   "rollout_sha": rollout.rollout_sha(items),
+                   "prompt_ids_sha": rollout.prompt_ids_sha(self.schedule.step_ids(s)),
+                   "rollouts_total": self.rollouts_total, "grading": sampled["grading"],
+                   "new_tokens": sampled["generation"]["new_tokens"],
                    "timings": {k: round(v, 3) for k, v in timings.items()},
                    "wall_seconds": round(time.perf_counter() - started, 2), "finished_at": runmeta.now_iso()}
             data.append_jsonl(out / train_opsd.METRICS, [row])
@@ -889,7 +955,7 @@ class PhaseB(train_opsd.Trainer):
                         row["reward_mean"])
         self.warmup_done = True
         self.save_state(self.run_dir / train_opsd.RESUME_DIR, self.K)  # a resume does not redo the warm-up
-        self.record_meta(warmup={"rollout_steps": [lo, hi], "rollouts": self.totals["warmup_rollouts"],
+        self.record_meta(warmup={"rollout_steps": [lo, hi], "rollouts": self.warmup_rollouts,
                                  "finished_at": runmeta.now_iso()})
 
     # -- the steps
@@ -919,7 +985,8 @@ class PhaseB(train_opsd.Trainer):
             summary.update(train_opsd.thinking_stats(items))
         row = {"step": s + 1, "rollout_step": s, "branch": self.branch, "seed": self.seed, "alpha": None,
                "lr": lr, **summary, "grad_norm_preclip": norm, "clipped": norm > self.tc["grad_clip"],
-               "kl_to_pi_K": ref["kl_to_pi_K"], **probe, "n_micro_batches": opsd["n_micro_batches"]}
+               "kl_to_pi_K": ref["kl_to_pi_K"], **probe, "n_micro_batches": opsd["n_micro_batches"],
+               "micro_batch_tokens": self.tc["micro_batch_tokens"]}
         data.append_jsonl(self.run_dir / train_opsd.TOP_TOKENS, [{
             "step": s + 1, "rollout_step": s,
             "tokens": train_opsd.top_tokens(items, self.tok, self.tc["top_tokens"], self.tc["top_tokens_context"])}])
@@ -938,16 +1005,21 @@ class PhaseB(train_opsd.Trainer):
             ref = self.reference_pass(items, groups0, old_logprobs=True)
         if s == self.K:
             self.check_fork(ref["kl_to_pi_K"])
+        # a stop's metrics row: the step's ramp weight and what it sampled with
+        at_stop = {"alpha": alpha, "kl_to_pi_K": ref["kl_to_pi_K"], "adapter_id": sampled["adapter_id"]}
         gap = train_opsd.sampler_gap(items)
         if self.gap_stop is not None and gap is not None and not gap <= self.gap_stop:  # before any update
             self.stop(s, items, probe, {"reason": "sampler_gap", "step": step, "value": gap,
                                         "threshold": self.gap_stop},
-                      f"the sampler gap is {gap:.4g} nats, above train.sampler_gap_stop={self.gap_stop}")
+                      f"the sampler gap is {gap:.4g} nats, above train.sampler_gap_stop={self.gap_stop}", **at_stop)
         with _timer(timings, "values", sync=self.cuda):
             self.value_pass(items)
+        # the critic before the step's updates: V(s_0) against R (EV), and its bias mean V(s_0) - mean R
         v0 = [float(it["value"][0]) for it in items if len(it["value"])]
+        r0 = [float(it["reward"]) for it in items if len(it["value"])]
         pre = {"ev_v0": train_critic.ev_v0(items, [it["value"] for it in items]),
-               "ev_v0_reward": stats.explained_variance([it["reward"] for it in items if len(it["value"])], v0)}
+               "ev_v0_reward": stats.explained_variance(r0, v0), "v0_mean": float(np.mean(v0)) if v0 else None,
+               "critic_bias": float(np.mean(v0) - np.mean(r0)) if v0 else None}
         adv = self.advantages(items)
         measured = None
         if self.C is None:  # the first Phase B batch: C_b, before any policy update
@@ -982,7 +1054,7 @@ class PhaseB(train_opsd.Trainer):
                     except ppo.RhoCheckError as exc:
                         self.stop(s, items, probe, {"reason": "rho_check", "step": step,
                                                     "rho_dev_mean": st.rho_dev_mean, "rho_dev_max": st.rho_dev_max,
-                                                    "tol": pp["rho_tol"]}, str(exc))
+                                                    "tol": pp["rho_tol"]}, str(exc), **at_stop)
                 loss_opsd = sum_D / n_tok if n_tok and alpha < 1 else 0.0
                 loss = alpha * (st.loss if st.loss is not None else 0.0) + (1 - alpha) * (self.C or 0.0) * loss_opsd
                 with _timer(timings, "policy_update", sync=self.cuda):
@@ -992,7 +1064,7 @@ class PhaseB(train_opsd.Trainer):
                     self.stop(s, items, probe, {"reason": "non_finite", "step": step, "epoch": epoch, "minibatch": m,
                                                 "loss": loss, "grad_norm_preclip": norm},
                               f"the policy loss is {loss} and its pre-clip gradient norm {norm} (epoch {epoch}, "
-                              f"minibatch {m})", snap=snap)
+                              f"minibatch {m})", snap=snap, **at_stop)
                 lrs.append(float(self.optimizer.param_groups[0]["lr"]))
                 self.optimizer.step()
                 self.scheduler.step()
@@ -1015,7 +1087,7 @@ class PhaseB(train_opsd.Trainer):
                     self.stop(s, items, probe, {"reason": "non_finite", "step": step, "epoch": epoch, "minibatch": m,
                                                 "value_loss": sse / max(n_valid, 1), "critic_grad_norm": c_norm},
                               f"the value loss sum is {sse} and the critic's pre-clip gradient norm {c_norm} (epoch "
-                              f"{epoch}, minibatch {m})", snap=snap)
+                              f"{epoch}, minibatch {m})", snap=snap, **at_stop)
                 if n_valid:
                     lrs_critic.append(float(self.critic_optimizer.param_groups[0]["lr"]))
                     self.critic_optimizer.step()
@@ -1056,7 +1128,10 @@ class PhaseB(train_opsd.Trainer):
                "value_loss": sse_total / n_value if n_value else None, "value_loss_by_epoch": sse_by_epoch,
                "critic_grad_norms": critic_norms, "online_ev_by_minibatch": online_ev,
                **train_critic.online_metrics(items, online_values), **pre, **adv,
-               "n_updates": len(norms), "n_critic_updates": len(critic_norms)}
+               "n_updates": len(norms), "n_critic_updates": len(critic_norms),
+               # token budgets: the policy's (fixed, as Phase A's); the critic's, halved and retried on an OOM
+               "micro_batch_tokens": tc["micro_batch_tokens"], "critic_micro_batch_tokens": self.budget.tokens,
+               "critic_oom_halvings": self.budget.halvings}
         return self.finish(s, items, sampled, row, timings, started, alpha=alpha)
 
     def finish(self, s: int, items: Sequence[Mapping], sampled: Mapping, row: dict, timings: Counter,
@@ -1077,7 +1152,9 @@ class PhaseB(train_opsd.Trainer):
         if step in self.eval_at:
             with _timer(timings, "eval"):
                 self.evaluate(step)
+        self.rollouts_total += len(items)  # before the row and the state: both count this step
         row.update(**train_opsd.truncation_counts(items, self.cfg["sampling"]["max_new_tokens"]),
+                   rollouts_total=self.rollouts_total,
                    new_tokens=sampled["generation"]["new_tokens"],
                    new_tokens_per_s=sampled["generation"]["new_tokens_per_s"], grading=sampled["grading"], **memory,
                    adapter_id=sampled["adapter_id"], rollout_sha=rollout.rollout_sha(items),
@@ -1139,24 +1216,88 @@ class PhaseB(train_opsd.Trainer):
             self.totals["generation_seconds"] += row["timings"]["generate"]
         return dict(self.totals)
 
+    # -- the pilot's checks
+
+    def round_trip(self) -> dict:
+        """The pilot's checkpoint check, after its last step: resume/ (saved there) goes back through the resume path
+        (resume_point's identity checks, restore) and must equal the live state: every policy and critic tensor, both
+        optimizers and schedulers, the RNG streams and C_b."""
+        path = self.run_dir / train_opsd.RESUME_DIR
+        started = time.perf_counter()
+        live = {**self.snapshot(), "C_b": self.C, "ramp_constant": self.C_info}
+        try:
+            meta = resume_point(self.run_dir, self.cfg, chash=self.chash, inputs=self.inputs,
+                                pool_stats=self.pool_stats, git=self.git)
+            identity = None if meta is not None else "no resume state"
+        except ResumeError as exc:  # e.g. a pilot run with --allow_dirty: its state cannot be resumed
+            meta, identity = checkpoint.read_state_meta(path), str(exc)
+        loaded_step = meta.get("step") if meta else None
+        differences = []
+        if meta is not None:
+            try:
+                self.restore(path)  # checks every part before it loads any
+            except ResumeError as exc:
+                differences = [f"restore refused: {exc}"]
+            else:
+                loaded = {**self.snapshot(), "C_b": self.C, "ramp_constant": self.C_info}
+                differences = _differences(live, loaded)
+        ok = identity is None and not differences and loaded_step == self.last
+        parts = [*POLICY_PARTS, *(CRITIC_PARTS if self.vm is not None else ())]
+        out = {"ok": ok, "step": loaded_step, "identity": identity or "accepted", "differences": differences[:20],
+               "n_differences": len(differences), "parts": parts,
+               "size_gb": round(dir_size_gb(path), 3) if path.is_dir() else None,
+               "seconds": round(time.perf_counter() - started, 2)}
+        (logger.info if ok else logger.error)("checkpoint round trip at policy step %s: %s", loaded_step,
+                                              "identical" if ok else out)
+        return out
+
+    def adapters_info(self, rows: Sequence[Mapping]) -> dict:
+        """What the pilot loaded: the policy adapter (the fork's file, and whether vLLM's first adapter was exactly
+        it), the KL to pi_K at the fork, and the critic (b2: the sideways checkpoint; b3, b4: fresh)."""
+        first = next((r for r in rows if r.get("rollout_step") == self.K), None) or {}
+        policy = {"adapter": POLICY, "source": train_opsd._rel(self.inputs.fork_adapter),
+                  "sha256": self.inputs.fork_adapter_sha256, "n_tensors": len(self.params),
+                  "kl_to_pi_K_at_fork": first.get("kl_to_pi_K"),
+                  "vllm_first_adapter_is_the_fork_file": (first["adapter_id"] == self.inputs.fork_adapter_sha256
+                                                          if first.get("adapter_id") else None)}
+        critic = None
+        if self.vm is not None:
+            critic = {**(self.inputs.critic_record() or {}), "adapter": self.vm.adapter,
+                      "n_tensors": len(self.vm.adapter_parameters()), "head_in_features": self.vm.head.in_features}
+        return {"policy": policy, "critic": critic}
+
 
 # ----------------------------------------------------------------------------------------------- the pilot
 
 
-def pilot_report(cfg: Mapping, rows: Sequence[Mapping], hours: float | None) -> dict:
-    """What the pilot measured, and the projection: hours for phaseB.pilot.runs runs x phaseB.steps steps at the
-    measured mean step time plus phaseB.pilot.margin, and the largest N_B >= phaseB.pilot.min_steps that fits
-    ``hours`` (capped where B3's warm-up prompts begin)."""
+def pilot_report(cfg: Mapping, rows: Sequence[Mapping], hours: float | None, *, adapters: Mapping | None = None,
+                 round_trip: Mapping | None = None, stopped: Mapping | None = None) -> dict:
+    """What the pilot measured (``rows``: its metrics rows, a stop's row included), and what comes out of it:
+    - the projection: hours for phaseB.pilot.runs runs x phaseB.steps steps at the mean step time of the completed
+      steps plus phaseB.pilot.margin, and the largest N_B >= phaseB.pilot.min_steps that fits ``hours`` (capped
+      where B3's warm-up prompts begin);
+    - Phase B's train.sampler_gap_stop = max(gap_stop_floor, gap_stop_factor x the mean sampler gap of its steps),
+      to commit to configs/phaseB.yaml before the full runs."""
     pb, pc = cfg["phaseB"], cfg["phaseB"]["pilot"]
-    t_step = float(np.mean([r["wall_seconds"] for r in rows])) if rows else None
+    done = [r for r in rows if "early_stop" not in r]
+    t_step = float(np.mean([r["wall_seconds"] for r in done])) if done else None
     per_step = t_step * (1.0 + pc["margin"]) if t_step else None
-    out = {"steps": [r["step"] for r in rows], "t_step_s": t_step,
-           "timings_mean_s": ({k: float(np.mean([r["timings"].get(k, 0.0) for r in rows])) for k in TIMING_KEYS}
-                              if rows else {}),
-           "sampler_gap": [r.get("sampler_gap") for r in rows], "rho_dev_mean": [r.get("rho_dev_mean") for r in rows],
-           "rho_dev_max": [r.get("rho_dev_max") for r in rows], "C_b": rows[0].get("C_b") if rows else None,
-           "peak_gpu_mem_gb": max((r.get("peak_gpu_mem_gb") or 0.0 for r in rows), default=None),
-           "gpu_mem_used_gb": max((r.get("gpu_mem_used_gb") or 0.0 for r in rows), default=None),
+    gaps = [r["sampler_gap"] for r in rows if r.get("sampler_gap") is not None]
+    gap_mean = float(np.mean(gaps)) if gaps else None
+    out = {"steps": [r["step"] for r in rows], "alpha": [r.get("alpha") for r in rows], "t_step_s": t_step,
+           "timings_mean_s": ({k: float(np.mean([r["timings"].get(k, 0.0) for r in done])) for k in TIMING_KEYS}
+                              if done else {}),
+           "sampler_gap": [r.get("sampler_gap") for r in rows], "sampler_gap_mean": gap_mean,
+           "sampler_gap_stop": (max(pc["gap_stop_floor"], pc["gap_stop_factor"] * gap_mean)
+                                if gap_mean is not None else None),
+           "gap_stop_floor": pc["gap_stop_floor"], "gap_stop_factor": pc["gap_stop_factor"],
+           "rho_dev_mean": [r.get("rho_dev_mean") for r in rows], "rho_dev_max": [r.get("rho_dev_max") for r in rows],
+           "C_b": next((r["C_b"] for r in rows if r.get("C_b") is not None), None),
+           "peak_gpu_mem_gb": max((r.get("peak_gpu_mem_gb") or 0.0 for r in done), default=None),
+           "gpu_mem_used_gb": max((r.get("gpu_mem_used_gb") or 0.0 for r in done), default=None),
+           "adapters": dict(adapters) if adapters is not None else None,
+           "checkpoint_round_trip": dict(round_trip) if round_trip is not None else None,
+           "stopped": dict(stopped) if stopped is not None else None,
            "runs": pc["runs"], "n_b": pb["steps"], "margin": pc["margin"],
            "projected_hours": pc["runs"] * pb["steps"] * per_step / 3600 if per_step else None,
            "hours": hours, "largest_n_b": None, "hours_for_min_steps": None}
@@ -1174,23 +1315,65 @@ def print_pilot(report: Mapping) -> None:
         return "n/a" if x is None else format(x, spec)
 
     timings = ", ".join(f"{k} {v:.1f}s" for k, v in report["timings_mean_s"].items() if v)
-    lines = ["", "=" * 100, f"Phase B pilot: policy steps {report['steps']}",
-             f"  sampler_gap per step: {[fmt(x) for x in report['sampler_gap']]}",
-             f"  |rho - 1| on the first minibatch: mean {[fmt(x) for x in report['rho_dev_mean']]}, max "
-             f"{[fmt(x) for x in report['rho_dev_max']]}",
-             f"  C_b = {fmt(report['C_b'])}",
-             f"  per step (mean): {timings}",
-             f"  peak memory: {fmt(report['peak_gpu_mem_gb'], '.1f')} GB training, "
-             f"{fmt(report['gpu_mem_used_gb'], '.1f')} GB on the GPU",
-             f"  t_step = {fmt(report['t_step_s'], '.1f')} s",
-             f"  projected: {report['runs']} runs x {report['n_b']} steps x t_step x {1 + report['margin']:.2f} = "
-             f"{fmt(report['projected_hours'], '.1f')} h"]
+    lines = ["", "=" * 100, f"Phase B pilot: policy steps {report['steps']}"]
+    adapters = report.get("adapters") or {}
+    policy, critic = adapters.get("policy"), adapters.get("critic")
+    if policy:
+        lines.append(f"  policy adapter {policy['adapter']!r} loaded from {policy['source']} (sha256 "
+                     f"{policy['sha256'][:12]}, {policy['n_tensors']} tensors); KL(pi_theta || pi_K) at the fork "
+                     f"{fmt(policy['kl_to_pi_K_at_fork'])}; vLLM's first adapter is the fork's file: "
+                     f"{policy['vllm_first_adapter_is_the_fork_file']}")
+    if critic:
+        where = critic["checkpoint"] if critic["source"] == "sideways" else f"seed {critic['seed']}"
+        sha = f", sha256 {critic['sha256'][:12]}" if critic.get("sha256") else ""
+        lines.append(f"  critic adapter {critic['adapter']!r} + head ({critic['n_tensors']} tensors): "
+                     f"{critic['source']} ({where}{sha}), LR {fmt(critic['lr'])}")
+    elif adapters:
+        lines.append("  no critic (b1)")
+    gap_stop = report["sampler_gap_stop"]
+    lines += [f"  alpha per step: {[fmt(x) for x in report['alpha']]}",
+              f"  sampler_gap per step (vLLM's LoRA serving): {[fmt(x) for x in report['sampler_gap']]}, mean "
+              f"{fmt(report['sampler_gap_mean'])}",
+              f"  |rho - 1| on the first minibatch: mean {[fmt(x) for x in report['rho_dev_mean']]}, max "
+              f"{[fmt(x) for x in report['rho_dev_max']]}",
+              f"  C_b = {fmt(report['C_b'])}"]
+    trip = report.get("checkpoint_round_trip")
+    if trip:
+        verdict = "identical" if trip["ok"] else (f"FAILED: identity {trip['identity']}; {trip['n_differences']} "
+                                                  f"differences {trip['differences'][:5]}")
+        lines.append(f"  checkpoint: resume/ at policy step {trip['step']} ({fmt(trip['size_gb'], '.2f')} GB) saved "
+                     f"and loaded back through the resume path in {trip['seconds']:.1f} s: {verdict}")
+    lines += [f"  per step (mean): {timings}",
+              f"  peak memory: {fmt(report['peak_gpu_mem_gb'], '.1f')} GB training, "
+              f"{fmt(report['gpu_mem_used_gb'], '.1f')} GB on the GPU",
+              f"  t_step = {fmt(report['t_step_s'], '.1f')} s",
+              f"  projected: {report['runs']} runs x {report['n_b']} steps x t_step x {1 + report['margin']:.2f} = "
+              f"{fmt(report['projected_hours'], '.1f')} h"]
     if report["hours"] is not None:
         largest = report["largest_n_b"]
         lines.append(f"  within {report['hours']} h: the largest N_B >= the minimum is "
                      f"{largest if largest is not None else 'none'} (the minimum needs "
                      f"{fmt(report['hours_for_min_steps'], '.1f')} h)")
+    if report.get("stopped"):
+        lines.append(f"  STOPPED: {report['stopped'].get('reason')} at policy step {report['stopped'].get('step')}: "
+                     f"{report['stopped']}")
+    lines += ["  before the full runs, commit:",
+              f"    configs/phaseB.yaml  train.sampler_gap_stop: {fmt(gap_stop, '.3g')}   (max("
+              f"{report['gap_stop_floor']}, {report['gap_stop_factor']} x the mean sampler_gap "
+              f"{fmt(report['sampler_gap_mean'])}))",
+              "    constraints/rocm-phaseB.txt  (python scripts/freeze_env.py constraints/rocm-phaseB.txt)"]
     print("\n".join([*lines, "=" * 100, ""]), flush=True)
+
+
+def finish_pilot(cfg: Mapping, run_dir: Path, trainer: PhaseB, hours: float | None, *,
+                 round_trip: Mapping | None = None, stopped: Mapping | None = None) -> dict:
+    """pilot_report over the pilot's metrics rows: written to pilot_report.json and printed."""
+    rows = [r for r in read_rows(run_dir / train_opsd.METRICS) if r.get("step", 0) > cfg["phaseB"]["fork_step"]]
+    report = pilot_report(cfg, rows, hours, adapters=trainer.adapters_info(rows), round_trip=round_trip,
+                          stopped=stopped)
+    runmeta.atomic_write_json(run_dir / PILOT_REPORT, report)
+    print_pilot(report)
+    return report
 
 
 # ------------------------------------------------------------------------------------------------- driver
@@ -1239,6 +1422,7 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
                                            "allow_env_change": allow_env_change, "env_changes": env_changes}])
     runmeta.write_stage_meta(run_dir, meta)
     wall = time.time()
+    trainer, round_trip = None, None
     try:
         with grading.GradingPool(cfg) as grader:
             llm = rollout.make_llm(cfg, enable_lora=True)
@@ -1249,11 +1433,15 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
             if state is not None:
                 trainer.restore(run_dir / train_opsd.RESUME_DIR)
             totals = trainer.run(start)
-            if pilot and pilot_eval_limit:
-                trainer.evaluate(trainer.last)
+            if pilot:
+                round_trip = trainer.round_trip()  # before anything else touches the RNG
+                if pilot_eval_limit:
+                    trainer.evaluate(trainer.last)
     except EarlyStopped as stop:
         meta.update(status="stopped", early_stop=stop.info, finished_at=runmeta.now_iso(),
                     platform=chplatform.platform_info())
+        if pilot and trainer is not None:  # what the pilot measured up to the stop (the gap, |rho - 1|, ...)
+            meta["pilot_report"] = finish_pilot(cfg, run_dir, trainer, hours, stopped=stop.info)
         runmeta.write_stage_meta(run_dir, meta)
         hub.push(f"phaseB {name} stopped at step {stop.info['step']}", include_resume=True)
         raise
@@ -1265,20 +1453,17 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
         raise
 
     seconds = totals.get("generation_seconds", 0.0)
+    # this session's work, and the run's rollouts so far (warmup_rollouts and total_rollouts: from every session, so
+    # B3's warm-up stays counted after a resume)
     entry = {"wall_seconds": round(time.time() - wall, 1), "start_step": start, "steps_done": totals.get("steps", 0),
-             "rollouts": totals.get("rollouts", 0), "warmup_rollouts": totals.get("warmup_rollouts", 0),
-             "total_rollouts": totals.get("rollouts", 0) + totals.get("warmup_rollouts", 0),
-             "new_tokens": totals.get("new_tokens", 0), "generation_seconds": round(seconds, 1),
-             "finished_at": runmeta.now_iso()}
+             "rollouts": totals.get("rollouts", 0), "warmup_rollouts": trainer.warmup_rollouts,
+             "total_rollouts": trainer.rollouts_total, "new_tokens": totals.get("new_tokens", 0),
+             "generation_seconds": round(seconds, 1), "finished_at": runmeta.now_iso()}
     runmeta.update_timing(run_dir, STAGE, entry)
     meta.update(status="done", finished_at=entry["finished_at"], wall_seconds=entry["wall_seconds"],
                 platform=chplatform.platform_info(), totals=entry)
     if pilot:
-        report = pilot_report(cfg, [r for r in read_rows(run_dir / train_opsd.METRICS) if r.get("step", 0) > K],
-                              hours)
-        runmeta.atomic_write_json(run_dir / PILOT_REPORT, report)
-        meta["pilot_report"] = report
-        print_pilot(report)
+        meta["pilot_report"] = finish_pilot(cfg, run_dir, trainer, hours, round_trip=round_trip)
     runmeta.write_stage_meta(run_dir, meta)
     hub.push_meta(f"phaseB {name} done")  # the last step's push went out before the final status
     logger.info("Phase B %s: policy steps %d..%d done in %.1f min; outputs in %s", name, start + 1, K + n_steps,
