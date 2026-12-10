@@ -6,8 +6,8 @@ the teacher of one Phase A variant). In OPSD the teacher is the same model, give
 **Status.** Phase 0 (inference only) is done: it checked that the experiment is worth running, built the
 training set and recorded step-0 baselines (`data/`). Phase A (OPSD training, arms van and sq; five runs) and
 both critics (see "Critic") are finished. A Phase A variant with the teacher thinking (`configs/phaseA_tthink.yaml`)
-is implemented and tested on CPU. Phase B (PPO handoff): its math is implemented and tested on CPU (`ppo.py`, see
-"Phase B math"); the trainer is a TODO stub.
+is implemented and tested on CPU. Phase B (PPO handoff, see "Phase B") is implemented and tested on CPU; run its
+GPU pilot first.
 
 ## Setup
 
@@ -646,7 +646,7 @@ install.
 
 ```
 configs/      base.yaml (fixed settings), phase0.yaml, phaseA.yaml, phaseA_tthink.yaml (teacher thinking), critic.yaml,
-              evals.yaml + evals_code.yaml
+              phaseB.yaml, evals.yaml + evals_code.yaml
 constraints/  exact package versions per platform (pip install -e . -c constraints/<file>)
 src/critic_handoff/
   config.py      YAML inheritance (base:) + key=value overrides; derive_seed; `python -m critic_handoff.config --get`
@@ -666,9 +666,9 @@ src/critic_handoff/
   evaluation.py  eval_checkpoint (eval-anything quick_eval), sandbox policy for code evals
   platform.py    cuda vs rocm, GPU name and driver (platform_info_isolated: without initializing CUDA)
   runmeta.py     run_meta.json and timing.json; the clean-tree guard; session environments and their check
-  train_ppo.py   TODO stub (Phase B)
+  train_ppo.py   Phase B: the four branches, the PPO step, the ramp constant, B3's warm-up, resume, the pilot
 scripts/      phase0.py, promote_phase0.py, train_opsd.py, train_critic.py, eval_report.py, hub_sync.py,
-              pool_fingerprint.py, build_probe.py, probe_report.py, crn_check.py, freeze_env.py, ...
+              train_ppo.py, pool_fingerprint.py, build_probe.py, probe_report.py, crn_check.py, freeze_env.py, ...
 data/         committed, small Phase 0 outputs + provenance (data/README.md)
 runs/         gitignored run outputs (synced to a private HF dataset repo)
 tests/        CPU-only, offline
@@ -690,12 +690,129 @@ selected away with `torch.where`, so a non-finite value there changes nothing.
 | `blended_backward` | One micro-batch of (1 - alpha) C grad L_OPSD + alpha grad L_PPO: vanilla OPSD by `losses.opsd_backward` (closed form), PPO by autograd, combined on the logits in fp32 and backpropagated once; one normalization by the minibatch's valid tokens. alpha = 1 never reads the teacher logits |
 | `check_rho` | Mean \|rho - 1\| on the first minibatch of a step's first epoch must be < tol (`RhoCheckError`) |
 
-## Not implemented yet (Phase B)
+## Phase B: the PPO handoff
 
-Each stub's docstring states its job and the Phase 0 step it unlocks:
-- `train_ppo.py`: 0f, ramp constant C; 0g, policy LR check.
+Each vanilla Phase A trunk (`van-s0`, `van-s1`) forks at K = 50 into four branches, each trained for N_B = 50
+policy steps (rollout steps 50..99 make policy steps 51..100). Every setting is in `configs/phaseB.yaml`, which
+inherits phaseA.yaml: the model, LoRA, sampling, pool, prompt order, rollout seeds, grading and the policy's AdamW
+(lr 5.0e-6, 10 warmup updates then constant, clip 1.0) are Phase A's. The loop is
+`src/critic_handoff/train_ppo.py`, the math `ppo.py` (see "Phase B math").
 
-Phase B starts from the full state at K = 50 (`fork_step0050/`) and the critic that `critic_eval.json` passes,
-loaded with `ValueModel.from_dir` next to the policy adapter; its warm-up reuses `train_critic.train_on_items`
-on fresh rollouts. Phase 0's step 0c (port check) is done as CPU tests; 0d (training-step timing) is the
-Phase A pilot.
+| Branch | Policy | Critic |
+|---|---|---|
+| b1 OPSD-continue | Phase A's vanilla OPSD step (train_opsd.Trainer's sample / OPSD pass / update), fresh AdamW | none |
+| b2 PPO + sideways critic | PPO with the ramp | the trunk's sideways critic: `runs/critic/van-s<seed>/w0-49/lr_<LR>/checkpoints/step_0050` (weights only) |
+| b3 PPO + warm-up critic | PPO with the ramp | fresh, then 10 critic-only steps on frozen pi_K rollouts (the prompts and seeds of rollout steps 100..109) |
+| b4 PPO + cold critic | PPO with the ramp | fresh, no warm-up |
+
+- **Start.** The policy adapter is loaded from `runs/phaseA/van-s<seed>/fork_step0050/adapter/`. Fresh critics
+  use `derive_seed(trunk seed, "critic", LR)` and head bias 0.483: exactly the initialization `train_critic` gave
+  the sideways critic, so b2-b4 start from the same one. The critic's AdamW runs at `selected_lr` from
+  `runs/critic/van-s0/w0-49/selection.json`, the same file for both seeds; the run refuses to start without it.
+  The head runs at 10x that LR, with 10 warmup updates then constant (B3's warm-up updates count) and clip 1.0.
+  The trunk's recorded Phase A config hash must equal that of this config's Phase A settings, so a branch samples
+  exactly the batches the trunk would have; the four branches of a seed share their first batch.
+- **One model.** The frozen bf16 base holds the policy adapter "default", a frozen copy of the fork ("pi_K",
+  for the KL to pi_K) and, for b2-b4, the critic's adapter "v" + value head.
+  - vLLM, `adapters/` and `resume/policy` get "default" alone (`selected_adapters=["default"]`); the critic is
+    saved with `ValueModel.save`.
+  - Adapter switches (`ValueModel.activated`, `train_ppo.with_adapter`, and `train_opsd.adapters_disabled` for
+    the teacher) put every adapter's requires_grad back: PEFT's `set_adapter` and `disable_adapter` freeze every
+    adapter but the active one.
+  - At the fork, KL(policy || pi_K) must be exactly 0 before any update: a start-up check.
+- **The ramp.** The batch producing policy step K+j is trained with alpha = min(1, j / 10): 0.1 for the first
+  batch, 1 from step K+10. The policy gradient is (1 - alpha) C_b grad L_OPSD + alpha grad L_PPO, and the teacher's
+  logits are computed only while alpha < 1.
+  - C_b is measured once, on the first batch (pi_K's rollouts), before any policy update (b3: after its
+    warm-up): per minibatch of the first epoch, the norms of grad L_PPO and grad L_OPSD alone, with no update.
+  - C_b = median / median. It is stored in the metrics row, run_meta and the resume state, so a resume reuses it.
+
+**One PPO step** (rollout step s, producing policy step s+1):
+1. vLLM samples 32 prompts x 4 rollouts with the current policy (Phase A's prompts and seeds), which are graded;
+   the probes run on Phase A's schedule (the trunk's `probe_set.parquet`, and `probe64_D`).
+2. No grad, before any update:
+   - the old log-probs, from the training model (never vLLM's), in the micro-batches the first epoch's updates
+     use, so rho is exactly 1 on its first minibatch;
+   - KL(policy || pi_K) and V(s_t).
+   A sampler gap above `train.sampler_gap_stop` stops here.
+3. `ppo.gae` twice, with R at each rollout's last valid token (EOS-ended or truncated) and V = 0 after it:
+   - lambda 0.95 (gamma 1) gives the advantages, whitened once over the whole batch's valid tokens;
+   - lambda_critic 1 gives the value targets, which are R at every valid token (checked). The critic never trains
+     on the advantages.
+4. First step only: C_b.
+5. 2 epochs x 4 prompt-grouped minibatches (`train_critic.prompt_minibatches`, seeded with (seed, "phaseB", step,
+   epoch)). Per minibatch:
+   - the blended policy update (`ppo.blended_backward` with alpha and C_b), clip, AdamW;
+   - then a critic update on the same minibatch (masked MSE against R, deferred normalization), clip, AdamW.
+   `ppo.check_rho` runs on the first minibatch of the first epoch, before its update: mean |rho - 1| must be
+   < 1.0e-3. On ramp steps the two terms' gradient norms are also logged on that minibatch.
+6. A failed rho check, or a non-finite loss or gradient norm, stops the run. The state from before the step's
+   first update is saved (kept in CPU memory during the step), the reason goes into the metrics row and run_meta,
+   and the run exits with code 3.
+
+### Commands
+
+The GPU pilot first: 3 steps of one branch into `runs/phaseB_pilot/<branch>-s<seed>`, no push, no evals
+(`--pilot_eval_limit N` adds a smoke eval). It needs the trunk's and the critic's files (pulled with `--hf_repo`),
+and `data/probe64.parquet` (see Phase A's "Probes"; or `train.probe_file=null`).
+
+```bash
+python scripts/train_ppo.py --branch b2 --seed 0 --pilot --hours 60 --hf_repo <hf-user>/critic-handoff-runs
+```
+
+It prints and writes `pilot_report.json`:
+- the adapters it loaded: the policy (the fork's file and sha256, KL to pi_K = 0 at the fork, and whether vLLM's
+  first adapter was exactly the fork's file) and the critic (sideways checkpoint and sha256, or fresh and its seed);
+- per step: alpha, the sampler gap (vLLM's LoRA serving), and |rho - 1| on the first minibatch;
+- C_b;
+- a checkpoint round trip: `resume/` after the last step, loaded back through the resume path (identity checks,
+  `restore`) and compared with the live state: every policy and critic tensor, both optimizers and schedulers, the
+  RNG and C_b;
+- the mean time per phase (generate, grade, probe, old_logprobs, values, ramp_constant, teacher, policy_update,
+  critic_update) and peak memory;
+- t_step, and the hours for 8 runs x N_B steps at t_step plus 15%;
+- the largest N_B >= 30 that fits `--hours`.
+
+A pilot that stops early (the sampler gap, the rho check) still prints and writes what it measured. It keeps
+`train.sampler_gap_stop` at 0.05: if the MI300X's gap sits above that, the pilot stops at its first step with the
+gap in its report; rerun it with `train.sampler_gap_stop=null` to measure all its steps.
+
+Commit two things before the eight runs:
+
+```bash
+# 1. configs/phaseB.yaml, train.sampler_gap_stop: the value the pilot prints, max(0.05, 4 x its mean sampler gap)
+# 2. the environment, frozen; every machine of the eight runs installs from it
+python scripts/freeze_env.py constraints/rocm-phaseB.txt
+pip install -e ".[dev]" -c constraints/rocm-phaseB.txt
+```
+
+Set `engine.gpu_memory_utilization` (0.30 on the MI300X) from its memory numbers. The pilot is an engineering check,
+not a result: nothing else is tuned from it. Then the eight runs, each into `runs/phaseB/<branch>-s<seed>` (Hub
+`phaseB/<branch>-s<seed>`):
+
+```bash
+for seed in 0 1; do for branch in b1 b2 b3 b4; do
+  python scripts/train_ppo.py --branch $branch --seed $seed --hf_repo <hf-user>/critic-handoff-runs
+done; done
+```
+
+Rerunning a command resumes from `resume/`.
+- **What must match:** a resume refuses another branch, seed, K, trunk, fork state (the sha256 of its adapter and
+  `state.json`), critic (LR, source, weights), pool or config hash (`train_ppo.OPERATIONAL_KEYS` may change, e.g.
+  more `phaseB.steps`). It also refuses an incomplete state: a file of it missing, or files without `state.json`.
+  An interrupted write leaves the previous state in place (`checkpoint.write_dir_atomic`).
+- **Checkout and environment:** a dirty checkout or a changed environment is refused, as in Phase A.
+- **Run directory:** a run directory never takes another branch, seed or trunk.
+- **Exit codes:** 2 for a refusal, 3 for an early stop.
+
+### Outputs
+
+| Path | Contents |
+|---|---|
+| `metrics.jsonl` | One row per step. Every branch: lr, reward_mean, truncation_rate (and n_truncated_output, n_truncated_context, n_empty), finished_accuracy, mean_completion_len, n_tokens, sampler_gap, probe_D and kl_to_base (every probe_every steps, on the trunk's probe set), probe64_D, kl_to_pi_K, the policy's pre-clip gradient norms, micro_batch_tokens, rollouts_total (the run's rollouts so far, B3's warm-up included), by_group, rollout_sha, prompt_ids_sha, timings, memory. PPO branches add alpha, C_b (on the first row also the measured norms), loss_ppo (per epoch), loss_opsd (alpha < 1), clip_frac and approx_kl (per epoch), rho_dev_mean/max (first minibatch), grad_norm_ppo_mb0 and grad_norm_opsd_mb0 (ramp steps), value_loss (per epoch), critic_grad_norms and lr_critic, online EV per minibatch and the critic's online_pre_update_* metrics, ev_v0 and ev_v0_reward (V(s_0) against R), critic_bias (mean V(s_0) - mean R, before the step's updates), advantage and value stats, critic_micro_batch_tokens and critic_oom_halvings. b1 rows carry Phase A's OPSD fields instead of the PPO ones |
+| `rollouts/step_XXXX.parquet` | Phase A's rollout schema plus branch, alpha, old_logprob[t], value[t], advantage[t]; D[t] where computed (b1; alpha < 1) |
+| `warmup/` | b3: the warm-up's rollouts (`step_0100.parquet` ...) and `metrics.jsonl` (train_on_items' rows, with rollout_sha, prompt_ids_sha and rollouts_total) |
+| `adapters/step_XXXX/`, `critic/step_XXXX/` | Every 10 steps, at eval steps and at the end: the policy (vLLM format, the policy's tensors only) and the critic (`ValueModel.save`) |
+| `evals.jsonl`, `eval/step_XXXX/` | `evaluation.eval_checkpoint` every 10 steps and at K+20 and K+N_B; b1 also evaluates pi_K at step K, once per seed |
+| `resume/` | One atomic state: `policy/`, `policy_optimizer.pt`, `policy_scheduler.pt`, `critic/`, `critic_optimizer.pt`, `critic_scheduler.pt` (b2-b4), `rng.pt`, `state.json` (step, branch, seed, K, trunk, the fork state's sha256s, the critic's source, LR and sha256, C_b and its norms, the run's rollout counts, config hash, commit and clean-tree flag; written last) |
+| `run_meta.json`, `timing.json` | Provenance as Phase A's, plus the trunk, the fork state's sha256, the critic's source, LR and sha256, C_b and the warm-up; `pilot_report.json` for a pilot. `timing.json`: this session's work (steps_done, rollouts), and the run's `warmup_rollouts` and `total_rollouts` (warm-up included, across sessions: the count Fig 2 charges a branch) |

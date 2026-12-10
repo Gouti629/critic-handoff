@@ -547,6 +547,20 @@ def _minibatch_backward(value_model: ValueModel, items: Sequence[Mapping], max_t
     return values, sse, n_valid, len(batches)
 
 
+def minibatch_backward(value_model: ValueModel, optimizer, items: Sequence[Mapping], budget: TokenBudget):
+    """_minibatch_backward of one optimizer minibatch, redone at half the micro-batch budget after a CUDA OOM (the
+    failed attempt's partial gradient discarded first). Run it inside value_model.activated(). Phase B's critic
+    updates use it too."""
+    while True:
+        try:
+            return _minibatch_backward(value_model, items, budget.tokens)
+        except _OOM:
+            pass  # leave the except block first: its traceback holds the failed pass's tensors
+        optimizer.zero_grad(set_to_none=True)
+        _free_memory()
+        budget.halve("training minibatch")
+
+
 def ev_v0(items: Sequence[Mapping], values: Sequence[np.ndarray | None]) -> float | None:
     """EV of V(s_0) (each item's first value) against the mean reward of its prompt's rollouts among ``items``."""
     by_prompt: dict[str, list[float]] = defaultdict(list)
@@ -649,15 +663,7 @@ def train_on_items(value_model: ValueModel, optimizer, scheduler, items: Sequenc
     with value_model.activated():
         for g in groups:
             mb = [items[i] for i in g]
-            while True:
-                try:
-                    mb_values, _sse, n_valid, n_batches = _minibatch_backward(value_model, mb, budget.tokens)
-                    break
-                except _OOM:
-                    pass
-                optimizer.zero_grad(set_to_none=True)
-                _free_memory()
-                budget.halve("training minibatch")
+            mb_values, _sse, n_valid, n_batches = minibatch_backward(value_model, optimizer, mb, budget)
             n_micro += n_batches
             for i, v in zip(g, mb_values):
                 values[i] = v

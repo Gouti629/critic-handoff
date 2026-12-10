@@ -502,6 +502,19 @@ def make_optimizer(cfg: Mapping, params: Sequence[torch.Tensor]):
     return optimizer, scheduler
 
 
+@contextlib.contextmanager
+def adapters_disabled(model) -> Iterator[None]:
+    """model.disable_adapter() (the base model inside the block), with every LoRA parameter's requires_grad put back
+    after it: on exit PEFT re-enables the active adapter alone and freezes any other one (Phase B's critic "v")."""
+    flags = [(p, p.requires_grad) for n, p in model.named_parameters() if "lora_" in n]
+    try:
+        with model.disable_adapter():
+            yield
+    finally:
+        for p, flag in flags:
+            p.requires_grad_(flag)
+
+
 def policy_logits(model, prompt_ids, completions, *, adapter: bool, grad: bool):
     """scoring.completion_logits with the adapter on or off. grad=True runs in train mode, where HF applies
     gradient checkpointing; dropout is 0 everywhere, so the mode changes nothing else."""
@@ -510,7 +523,7 @@ def policy_logits(model, prompt_ids, completions, *, adapter: bool, grad: bool):
         if not grad:
             stack.enter_context(torch.no_grad())  # not inference_mode: these logits meet autograd tensors
         if not adapter:
-            stack.enter_context(model.disable_adapter())
+            stack.enter_context(adapters_disabled(model))
         return scoring.completion_logits(model, prompt_ids, completions)
 
 
@@ -963,20 +976,7 @@ def resume_point(run_dir: Path, cfg: Mapping, *, arm: str, seed: int, chash: str
         raise ResumeError(f"refusing to resume from {run_dir / RESUME_DIR}: {'; '.join(diffs)}. A resume continues "
                           "the same run (arm, seed, pool and every setting outside train_opsd.OPERATIONAL_KEYS). "
                           "Use a new run_dir, or delete resume/ to start over.")
-    if "git_dirty" in meta:
-        git = git or {}
-        if meta["git_dirty"]:
-            raise ResumeError(f"refusing to resume from {run_dir / RESUME_DIR}: it was written by a run started with "
-                              "uncommitted changes, so no commit records its code. Delete resume/ to start over.")
-        if git.get("dirty"):
-            raise ResumeError(f"refusing to resume from {run_dir / RESUME_DIR}: the git tree has uncommitted changes. "
-                              "A resume continues only from a clean tree: commit or stash them.")
-        then, now = meta.get("git_commit"), git.get("commit")
-        if then and now and then != now:
-            changed = runmeta.git_changed_files(then, ["src/critic_handoff"])
-            logger.warning("resuming %s, written at commit %s, at commit %s; changed under src/critic_handoff/: %s",
-                           run_dir / RESUME_DIR, then[:12], now[:12],
-                           "unknown (git cannot compare the commits)" if changed is None else changed or "nothing")
+    check_state_checkout(meta, git, run_dir / RESUME_DIR)
     if version is None:
         logger.warning("%s has no hash_version (written by a5c1e99 or earlier): accepted, since its config hash "
                        "(old formula) matches and %s equal the run's run_meta.json; new states record hash_version "
@@ -984,16 +984,37 @@ def resume_point(run_dir: Path, cfg: Mapping, *, arm: str, seed: int, chash: str
     return meta
 
 
-def start_history(run_dir: Path) -> list[dict]:
+def check_state_checkout(meta: Mapping, git: Mapping | None, path: Path) -> None:
+    """A resume state that records its checkout (git_commit, git_dirty) continues only if it was written from a clean
+    tree and this checkout (``git``) is clean too; another commit is only logged, with the files it changes under
+    src/critic_handoff/. A state without those fields is not checked. Phase B's resume states use it too."""
+    if "git_dirty" not in meta:
+        return
+    git = git or {}
+    if meta["git_dirty"]:
+        raise ResumeError(f"refusing to resume from {path}: it was written by a run started with uncommitted changes, "
+                          f"so no commit records its code. Delete {path.name}/ to start over.")
+    if git.get("dirty"):
+        raise ResumeError(f"refusing to resume from {path}: the git tree has uncommitted changes. A resume continues "
+                          "only from a clean tree: commit or stash them.")
+    then, now = meta.get("git_commit"), git.get("commit")
+    if then and now and then != now:
+        changed = runmeta.git_changed_files(then, ["src/critic_handoff"])
+        logger.warning("resuming %s, written at commit %s, at commit %s; changed under src/critic_handoff/: %s",
+                       path, then[:12], now[:12],
+                       "unknown (git cannot compare the commits)" if changed is None else changed or "nothing")
+
+
+def start_history(run_dir: Path, stage: str = STAGE) -> list[dict]:
     """The earlier (re)starts of this run, from its run_meta.json: the resume_history list, or for a run_meta written
-    before that list existed, the one start it describes. Each is {start_step, commit, dirty, started_at}."""
-    prev = (runmeta.read_run_meta(run_dir).get("stages") or {}).get(STAGE)
+    before that list existed, the one start it describes. Each is {start_step, commit, dirty, started_at, env}."""
+    prev = (runmeta.read_run_meta(run_dir).get("stages") or {}).get(stage)
     if not isinstance(prev, Mapping):
         return []
     if "resume_history" in prev:
         return list(prev["resume_history"] or [])
     git = prev.get("git") or {}
-    return [{"start_step": (prev.get(STAGE) or {}).get("start_step"), "commit": git.get("commit"),
+    return [{"start_step": (prev.get(stage) or {}).get("start_step"), "commit": git.get("commit"),
              "dirty": git.get("dirty"), "started_at": prev.get("started_at")}]
 
 
@@ -1083,6 +1104,7 @@ class Trainer:
         self.tau = self.tc.get("sq_weight_cap_nats")  # the sq weight cap; None uncapped
         self.stop_rise = self.tc.get("stop_on_probe_rise")  # the early-stop guard; None off
         self.teacher_thinking = bool(self.tc.get("teacher_thinking", False))  # the teacher's prompt: thinking on
+        self.save_adapters: list[str] | None = None  # adapters saved for vLLM (None: every one; Phase B: the policy)
         self.gap_stop = self.tc.get("sampler_gap_stop")  # the sampler-gap stop; None off
         # train.probe_file's rows as probe items (probe64_D), with the teacher prompt this run's teacher sees
         self.probe64 = probe_items(probe_rows, self.teacher_thinking) if probe_rows is not None else None
@@ -1214,17 +1236,14 @@ class Trainer:
 
     # -- the step
 
-    def step(self, s: int) -> dict:
-        tc, cfg, run_dir = self.tc, self.cfg, self.run_dir
-        step, G = s + 1, tc["rollouts_per_prompt"]
-        timings: Counter = Counter(dict.fromkeys(TIMING_KEYS, 0.0))
-        started = time.perf_counter()
-        if self.cuda:
-            torch.cuda.reset_peak_memory_stats()
-
+    def sample_batch(self, s: int, timings: Counter) -> tuple[list[dict], dict]:
+        """Steps 1-3 of rollout step s: save the policy adapter for vLLM (adapter_current/), sample P x G with the
+        prompt order and rollout seeds of train.seed, grade. Returns (items, {adapter_id, generation, grading}).
+        Phase B samples its steps, and B3 its warm-up, through here too."""
         # 1. vLLM samples with exactly the weights being trained
         with _timer(timings, "save"):
-            adapter_dir = checkpoint.save_adapter(self.model, run_dir / ADAPTER_CURRENT, atomic=False)
+            adapter_dir = checkpoint.save_adapter(self.model, self.run_dir / ADAPTER_CURRENT, atomic=False,
+                                                  selected_adapters=self.save_adapters)
             adapter_id = rollout.adapter_sha256(adapter_dir)
 
         # 2. P prompts x G rollouts, 3. rewards
@@ -1232,7 +1251,8 @@ class Trainer:
         s_ids, t_ids = self.encode(examples)
         seeds = [rollout_seed(self.seed, s, ex["id"]) for ex in examples]
         with _timer(timings, "generate"):
-            outs = rollout.sample(self.llm, s_ids, cfg, n=G, seed=seeds, lora_path=adapter_dir, return_logprobs=True)
+            outs = rollout.sample(self.llm, s_ids, self.cfg, n=self.tc["rollouts_per_prompt"], seed=seeds,
+                                  lora_path=adapter_dir, return_logprobs=True)
         before = self.grader.counts()
         with _timer(timings, "grade"):
             rewards, statuses = grade_rollouts(self.grader, outs, examples)
@@ -1248,18 +1268,13 @@ class Trainer:
                     "sampler_logprobs": list(sample["logprobs"]), "reward": rewards[i][j],
                     "grade_status": statuses[i][j], "p_hat": ex.get("p_hat"),
                 })
+        return items, {"adapter_id": adapter_id, "generation": outs.stats, "grading": grading_counts}
 
-        if s == 0:  # the fixed probe set: the first rollouts of step 0
-            self.probe_set = [{k: it[k] for k in probe_schema().names} for it in items[: tc["probe_rollouts"]]]
-            _write_parquet(self.probe_set, probe_schema(), run_dir / PROBE_SET)
-        probe = self.no_probe()
-        if s % tc["probe_every"] == 0:
-            with _timer(timings, "probe", sync=self.cuda):
-                probe = self.probes(items, s)
-        # the guard decides at the probe; the step still completes, then the run stops after it
-        rise = probe_rise(self.probe_history, s, self.stop_rise) if probe["probe_D"] is not None else None
-
-        # 4-5. micro-batches: teacher scores (no grad), student forward + closed-form backward
+    def opsd_pass(self, s: int, items: Sequence[Mapping], timings: Counter) -> dict:
+        """Steps 4-5: per token-budget micro-batch, the teacher's logits (adapter off, no grad) and the student's
+        (adapter on, grad) -> losses.opsd_backward, which accumulates the un-normalized gradient; D, r, logp_s and
+        logp_t go into each item. Returns the step's sums for the deferred normalization (opsd_update)."""
+        tc = self.tc
         batches = micro_batches(items, tc["micro_batch_tokens"])
         n_tokens, sum_D, sum_c, sum_cD = 0, 0.0, 0.0, 0.0
         for b, idx in enumerate(batches):
@@ -1288,22 +1303,28 @@ class Trainer:
                     it[name] = values[j, :n].copy()
             del stats, mask, targets
         self.model.eval()
+        return {"n_tokens": n_tokens, "sum_D": sum_D, "sum_c": sum_c, "sum_cD": sum_cD, "n_micro_batches": len(batches)}
+
+    def opsd_update(self, s: int, items: Sequence[Mapping], probe: Mapping, opsd: Mapping,
+                    timings: Counter) -> tuple[float, float, float]:
+        """Step 6: the sampler-gap stop (before any update), deferred normalization -> clip -> the non-finite guards
+        -> AdamW -> scheduler -> zero_grad. Returns (loss, pre-clip gradient norm, lr of the update)."""
+        tc, step = self.tc, s + 1
+        n_batches = opsd["n_micro_batches"]
         gap = sampler_gap(items)  # measured before the update: a gap above train.sampler_gap_stop stops the run
         if self.gap_stop is not None and gap is not None and not gap <= self.gap_stop:  # NaN stops too
-            self.stop_before_update(s, items, probe, len(batches), {
+            self.stop_before_update(s, items, probe, n_batches, {
                 "reason": "sampler_gap", "step": step, "value": gap, "threshold": self.gap_stop},
                 f"the sampler gap is {gap:.4g} nats, above train.sampler_gap_stop={self.gap_stop}: vLLM is not "
                 "sampling with the weights being trained (a stale or wrong adapter)")
-
-        # 6. deferred normalization -> clip -> AdamW -> scheduler
         with _timer(timings, "optimizer", sync=self.cuda):
-            step_loss = losses.loss_value(self.arm, n_tokens, sum_D, sum_cD, sum_c)
+            step_loss = losses.loss_value(self.arm, opsd["n_tokens"], opsd["sum_D"], opsd["sum_cD"], opsd["sum_c"])
             if self.stop_rise is not None and not math.isfinite(step_loss):
-                self.stop_non_finite(s, items, probe, len(batches), loss=step_loss, grad_norm=None)
-            losses.finalize_grads(self.params, self.arm, n_tokens, sum_c)
+                self.stop_non_finite(s, items, probe, n_batches, loss=step_loss, grad_norm=None)
+            losses.finalize_grads(self.params, self.arm, opsd["n_tokens"], opsd["sum_c"])
             grad_norm = float(torch.nn.utils.clip_grad_norm_(self.params, tc["grad_clip"]))
             if self.stop_rise is not None and not math.isfinite(grad_norm):
-                self.stop_non_finite(s, items, probe, len(batches), loss=step_loss, grad_norm=grad_norm)
+                self.stop_non_finite(s, items, probe, n_batches, loss=step_loss, grad_norm=grad_norm)
             if not math.isfinite(grad_norm):
                 raise RuntimeError(f"step {step}: the gradient norm is {grad_norm}")
             lr = float(self.optimizer.param_groups[0]["lr"])
@@ -1312,6 +1333,31 @@ class Trainer:
             self.optimizer.zero_grad(set_to_none=True)
             if self.cuda:
                 torch.cuda.empty_cache()
+        return step_loss, grad_norm, lr
+
+    def step(self, s: int) -> dict:
+        tc, cfg, run_dir = self.tc, self.cfg, self.run_dir
+        step = s + 1
+        timings: Counter = Counter(dict.fromkeys(TIMING_KEYS, 0.0))
+        started = time.perf_counter()
+        if self.cuda:
+            torch.cuda.reset_peak_memory_stats()
+        items, sampled = self.sample_batch(s, timings)
+        adapter_id = sampled["adapter_id"]
+
+        if s == 0:  # the fixed probe set: the first rollouts of step 0
+            self.probe_set = [{k: it[k] for k in probe_schema().names} for it in items[: tc["probe_rollouts"]]]
+            _write_parquet(self.probe_set, probe_schema(), run_dir / PROBE_SET)
+        probe = self.no_probe()
+        if s % tc["probe_every"] == 0:
+            with _timer(timings, "probe", sync=self.cuda):
+                probe = self.probes(items, s)
+        # the guard decides at the probe; the step still completes, then the run stops after it
+        rise = probe_rise(self.probe_history, s, self.stop_rise) if probe["probe_D"] is not None else None
+
+        # 4-5. micro-batches: teacher scores (no grad), student forward + closed-form backward; 6. the update
+        opsd = self.opsd_pass(s, items, timings)
+        _, grad_norm, lr = self.opsd_update(s, items, probe, opsd, timings)
         memory = gpu_memory() if self.cuda else {"peak_gpu_mem_gb": None, "gpu_mem_used_gb": None}
 
         # 7. per-rollout outputs
@@ -1347,8 +1393,10 @@ class Trainer:
         row = {"step": step, "rollout_step": s, "arm": self.arm, "seed": self.seed, "lr": lr, **summary,
                **truncation_counts(items, cfg["sampling"]["max_new_tokens"]),
                "grad_norm_preclip": grad_norm, "clipped": grad_norm > tc["grad_clip"], **probe,
-               "new_tokens": outs.stats["new_tokens"], "new_tokens_per_s": outs.stats["new_tokens_per_s"],
-               "n_micro_batches": len(batches), "grading": grading_counts, **memory, "adapter_id": adapter_id,
+               "new_tokens": sampled["generation"]["new_tokens"],
+               "new_tokens_per_s": sampled["generation"]["new_tokens_per_s"],
+               "n_micro_batches": opsd["n_micro_batches"], "grading": sampled["grading"], **memory,
+               "adapter_id": adapter_id,
                "rollout_sha": rollout.rollout_sha(items),
                "prompt_ids_sha": rollout.prompt_ids_sha(self.schedule.step_ids(s)), "by_group": group_metrics(items)}
         if rise is not None:

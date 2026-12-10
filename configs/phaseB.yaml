@@ -1,0 +1,61 @@
+# Phase B: the PPO handoff from Phase A's OPSD fork at K (README, "Phase B"). Inherits phaseA.yaml, so the model,
+# LoRA, sampling (T 1.0, top_p 1.0, 2048 tokens, thinking off), pool, prompt order, rollout seeds, grading, the
+# policy's AdamW (lr, betas, eps, weight decay, warmup, clip) and the probes are Phase A's.
+#   python scripts/train_ppo.py --branch b2 --seed 0 [key=value ...] --hf_repo USER/REPO      (rerun to resume)
+#   python scripts/train_ppo.py --branch b2 --seed 0 --pilot --hours 60                       (3-step GPU pilot)
+# Floats need a dot (1.0e-3): YAML 1.1 reads 1e-3 as a string, and the config check rejects it.
+base: phaseA.yaml
+
+run_dir: null                 # null -> <phaseB.out_root>/<branch>-s<seed> (<phaseB.pilot_root>/... with --pilot)
+
+engine:
+  gpu_memory_utilization: 0.30  # AMD MI300X (192 GB): ~58 GB for vLLM, the rest for the base, three adapters, two
+                                #   optimizers and the logits. Set it from the pilot's gpu_mem_used_gb / peak_gpu_mem_gb
+
+train:
+  sampler_gap_stop: 0.05      # nats: Phase B's stop before an update. Commit the pilot's value here before the full
+                              #   runs: max(phaseB.pilot.gap_stop_floor, gap_stop_factor x its mean sampler_gap), as
+                              #   ROCm's kernels may sit at another baseline than CUDA's (~0.010 over Phase A's steps)
+
+phaseB:
+  branch: b2                  # b1 OPSD-continue | b2 PPO + sideways critic | b3 PPO + warm-up critic | b4 PPO + cold critic
+  trunk_root: runs/phaseA     # <trunk_root>/<Phase A run name>/fork_step00K0/adapter, probe_set.parquet, run_meta.json
+  critic_root: runs/critic    # <critic_root>/<trunk run>/w<lo>-<hi>/lr_<lr>/checkpoints/step_00K0 (b2)
+  out_root: runs/phaseB       # <out_root>/<branch>-s<seed>; Hub phaseB/<branch>-s<seed>
+  pilot_root: runs/phaseB_pilot
+  fork_step: 50               # K: Phase B's policy step K is the trunk's fork state
+  steps: 50                   # N_B: rollout steps K .. K+N_B-1, policy steps K+1 .. K+N_B; K + N_B <= 100
+  ramp_steps: 10              # alpha = min(1, (step - K) / ramp_steps) for the update producing policy step `step`
+  eval_every: 10              # evaluation.eval_checkpoint every 10 policy steps, and always at K+20 and K+N_B
+  eval_always: [20]           # steps after K always evaluated (K+20), besides K+N_B
+  warmup_rollout_steps: [100, 109]  # B3's 10 critic-only warm-up steps: these rollout steps' prompts and seeds, which
+                              #   neither Phase A's 100 steps nor Phase B's main steps use
+  ppo:
+    clip_eps: 0.2             # rho clipped to [0.8, 1.2]
+    epochs: 2                 # passes over each batch
+    minibatches: 4            # per epoch, prompt-grouped (train_critic.prompt_minibatches): 8 prompts x 4 rollouts each
+    lambda_actor: 0.95        # GAE lambda of the advantages
+    lambda_critic: 1.0        # the value targets: lambda 1 is the reward R at every position (the only one supported)
+    gamma: 1.0                # no discount inside a completion (the only value: the critic's target R is the return
+                              #   at lambda_critic 1 only without one)
+    rho_tol: 1.0e-3           # check_rho: mean |rho - 1| on the first minibatch of a step's first epoch must stay below
+    whiten_eps: 1.0e-8        # advantages (A - mean) / sqrt(var + eps) over the batch's valid tokens
+  critic:                     # b2-b4: adapter "v" + value head (critic.ValueModel), as configs/critic.yaml trains them
+    selection: runs/critic/van-s0/w0-49/selection.json  # selected_lr: the same file for both seeds (critic.yaml's rule)
+    window: [0, 49]           # the sideways critic's window (its checkpoint directory w0-49)
+    head_lr_mult: 10          # the value head's LR = 10 x the adapter's (critic.yaml)
+    betas: [0.9, 0.999]       # AdamW, as critic.yaml
+    eps: 1.0e-8
+    weight_decay: 0.0
+    warmup_steps: 10          # optimizer steps of linear warmup, then constant; B3's warm-up updates count
+    grad_clip: 1.0            # global norm over adapter + head
+    head_init_bias: 0.483     # fresh critics (b3, b4): V starts at the filtered pool's mean p_hat, as critic.yaml
+    micro_batch_tokens: 16384 # padded tokens per critic micro-batch (no logits); halved on CUDA OOM, logged
+    min_micro_batch_tokens: 1024
+  pilot:                      # --pilot: an end-to-end GPU check before the eight full runs (no Hub push)
+    steps: 3                  # rollout steps K .. K+2
+    runs: 8                   # 4 branches x 2 trunk seeds: the projection's run count
+    margin: 0.15              # the projection's safety margin on the measured step time
+    min_steps: 30             # the smallest N_B worth running: the largest N_B >= 30 that fits --hours is printed
+    gap_stop_floor: 0.05      # the pilot prints train.sampler_gap_stop = max(0.05, 4.0 x its mean sampler_gap):
+    gap_stop_factor: 4.0      #   never below Phase A's stop, and 4x above the baseline the MI300X shows
