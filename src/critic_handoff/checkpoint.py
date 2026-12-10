@@ -22,7 +22,7 @@ import os
 import random
 import re
 import shutil
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -76,12 +76,16 @@ def write_dir_atomic(path: str | os.PathLike, write: Callable[[Path], None]) -> 
     return path
 
 
-def save_adapter(model, path: str | os.PathLike, atomic: bool = True) -> Path:
-    """PEFT save_pretrained (safetensors) of the trainable adapter into ``path``."""
+def save_adapter(model, path: str | os.PathLike, atomic: bool = True,
+                 selected_adapters: Sequence[str] | None = None) -> Path:
+    """PEFT save_pretrained (safetensors) of the trainable adapter into ``path``. ``selected_adapters`` (e.g.
+    ["default"]) saves only those: next to Phase B's critic adapter "v", vLLM's directory must hold the policy
+    alone ("default" is written at the directory's root)."""
     path = Path(path)
     target = _fresh_tmp(path) if atomic else path
     # save_embedding_layers=False: only LoRA weights are trained; this also skips PEFT's vocabulary check.
-    model.save_pretrained(str(target), safe_serialization=True, save_embedding_layers=False)
+    kwargs = {"selected_adapters": list(selected_adapters)} if selected_adapters is not None else {}
+    model.save_pretrained(str(target), safe_serialization=True, save_embedding_layers=False, **kwargs)
     if atomic:
         _replace_dir(target, path)
     return path
