@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -121,3 +122,29 @@ def test_push_can_upload_only_some_files(tmp_path, monkeypatch):
     monkeypatch.setattr(hub_sync, "push", lambda *args, **kwargs: seen.update(kwargs) or "x")
     assert hub_sync.main(["push", "--repo", "me/runs", "--path", str(tmp_path), "--include", "run_meta.json"]) == 0
     assert seen["include"] == ["run_meta.json"]
+
+
+def test_exists_answers_per_file_and_fails_loudly_when_the_repo_cannot_be_read(capsys, monkeypatch):
+    """Phase B refuses a fresh start over a run the Hub holds: it asks which of the run's files are there."""
+
+    class Holding(FakeApi):
+        def __init__(self, files, **kwargs):
+            super().__init__(**kwargs)
+            self.files = set(files)
+
+        def file_exists(self, repo_id, filename, repo_type=None):
+            self.calls.append(("file_exists", repo_id, filename, repo_type))
+            return filename in self.files
+
+    api = Holding({"phaseB/b2-ramp10-van-s0/metrics.jsonl"})
+    assert hub_sync.exists("me/runs", "phaseB/b2-ramp10-van-s0/", ["resume/state.json", "metrics.jsonl"],
+                           api=api) == {"resume/state.json": False, "metrics.jsonl": True}
+    assert ("file_exists", "me/runs", "phaseB/b2-ramp10-van-s0/resume/state.json", "dataset") in api.calls
+    with pytest.raises(hub_sync.HubError, match="cannot read dataset repo me/runs"):
+        hub_sync.exists("me/runs", "phaseB/x", ["metrics.jsonl"], api=Holding((), error=PermissionError("401")))
+    monkeypatch.setattr(hub_sync, "_api", lambda api=None: Holding({"phaseB/x/metrics.jsonl"}))
+    assert hub_sync.main(["exists", "--repo", "me/runs", "--path", "phaseB/x", "--file", "metrics.jsonl",
+                          "--file", "resume/state.json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"metrics.jsonl": True, "resume/state.json": False}
+    monkeypatch.setattr(hub_sync, "_api", lambda api=None: Holding((), error=PermissionError("401")))
+    assert hub_sync.main(["exists", "--repo", "me/runs", "--path", "phaseB/x", "--file", "metrics.jsonl"]) == 1

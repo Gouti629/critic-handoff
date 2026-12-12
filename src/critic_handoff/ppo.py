@@ -22,6 +22,8 @@ blended_backward  One micro-batch of the minibatch gradient (1 - alpha) C grad L
                   (autograd). Both are means over the same valid tokens, so one deferred normalization serves both.
 check_rho         The first minibatch of every step's first epoch is scored by the policy that produced the old
                   log-probs: mean |rho - 1| over its valid tokens must be < tol, or RhoCheckError.
+token_entropy     H_t = -sum_v p log p of the policy at each valid position, fp32, chunked, no grad (the metrics'
+                  entropy, from the logits the reference pass already computes).
 """
 
 from __future__ import annotations
@@ -86,6 +88,29 @@ def token_logprobs(logits: torch.Tensor, targets: torch.Tensor, chunk_size: int 
     parts = [torch.log_softmax(logits[:, s : s + step].to(work), dim=-1).gather(-1, idx[:, s : s + step]).squeeze(-1)
              for s in range(0, T, step)]
     return torch.cat(parts, dim=1) if parts else logits.new_zeros(tuple(logits.shape[:2]), dtype=work)
+
+
+def token_entropy(logits: torch.Tensor, mask: torch.Tensor, chunk_size: int | None = None) -> torch.Tensor:
+    """H_t = -sum_v p_t(v) log p_t(v) of the softmax at each position, (B, T), 0 where ``mask`` is False; no grad,
+    fp32 math (float64 for float64 logits), ``chunk_size`` positions at a time (it bounds the fp32 copy of the
+    logits). Masked positions are selected away with torch.where: a non-finite logit of padding changes nothing. A
+    -inf logit (p = 0) adds 0; a NaN at a valid position stays NaN."""
+    if logits.dim() != 3 or tuple(mask.shape) != tuple(logits.shape[:2]):
+        raise ValueError(f"logits {tuple(logits.shape)} must be (B, T, V) and mask {tuple(mask.shape)} (B, T)")
+    if chunk_size is not None and not (_is_int(chunk_size) and chunk_size >= 1):
+        raise ValueError(f"chunk_size must be None or an integer >= 1, got {chunk_size!r}")
+    work = _work_dtype(logits.dtype)
+    T = logits.shape[1]
+    step = chunk_size or max(T, 1)
+    parts = []
+    with torch.no_grad():
+        zero = torch.zeros((), dtype=work, device=logits.device)
+        for s in range(0, T, step):
+            logp = torch.log_softmax(logits[:, s : s + step].to(work), dim=-1)
+            parts.append(-torch.where(torch.isneginf(logp), zero, logp.exp() * logp).sum(-1))
+            del logp
+        H = torch.cat(parts, dim=1) if parts else logits.new_zeros(tuple(logits.shape[:2]), dtype=work)
+        return torch.where(mask.to(device=H.device, dtype=torch.bool), H, zero)
 
 
 # ------------------------------------------------------------------------------------------- policy loss

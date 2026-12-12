@@ -43,6 +43,7 @@ import numpy as np
 
 from critic_handoff import data, grading, runmeta, stats
 from critic_handoff.config import dataset_revisions, load_config, resolve_path
+from critic_handoff.evaluation import per_problem
 
 logger = logging.getLogger("eval_report")
 
@@ -172,15 +173,6 @@ def eval_metrics(examples: Sequence[Mapping], references: Mapping[str, Mapping],
         out["by_level"] = {str(level): {"n_examples": len(g), "graded_accuracy": _mean(g),
                                         "lenient_accuracy": _mean(lenient_level)}
                            for level, (g, lenient_level) in sorted(by_level.items())}
-    return out
-
-
-def per_problem(examples: Sequence[Mapping]) -> dict[str, tuple[int, int]]:
-    """example_id -> (samples graded correct, samples), under the eval's own grades."""
-    out = {}
-    for ex in examples:
-        samples = ex.get("samples") or []
-        out[ex["example_id"]] = (sum(float(s.get("score") or 0.0) >= 1.0 for s in samples), len(samples))
     return out
 
 

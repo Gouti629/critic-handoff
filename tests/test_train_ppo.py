@@ -1,10 +1,14 @@
 """Phase B end to end on CPU: a real tiny Phase A trunk (train_opsd on conftest's fake vLLM engine and grader with a
-tiny Qwen3) forked at K = 2, a sideways critic checkpoint, then the four branches. No GPU, no network."""
+tiny Qwen3) forked at K = 2, the critic pipeline's files for it (a sideways critic checkpoint, its LR selection, its
+held-out targets at K and the per-prompt V(s_0) it recorded), then the branches and variants. No GPU, no network."""
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
+import fnmatch
+import io
 import json
 import shutil
 import statistics
@@ -39,11 +43,12 @@ from critic_handoff import (  # noqa: E402
     rollout,
     runmeta,
     scoring,
+    stats,
     train_critic,
     train_opsd,
     train_ppo,
 )
-from critic_handoff.config import ConfigError, derive_seed, load_config, revisions  # noqa: E402
+from critic_handoff.config import ConfigError, derive_seed, load_config, resolve_path, revisions  # noqa: E402
 from critic_handoff.critic import ValueModel  # noqa: E402
 from critic_handoff.train_opsd import read_rows  # noqa: E402
 
@@ -60,6 +65,13 @@ def make_pool(n=8):
 
 
 POOL = make_pool()
+# the critic pipeline's held-out prompts (data/heldout.json's critic_heldout), never in the pool, 2 samples each
+HELDOUT = [{"id": f"math-train-algebra-{100 + i}" if i % 2 == 0 else f"gsm8k-train-{100 + i}",
+            "source": "math" if i % 2 == 0 else "gsm8k", "level": 3 + i % 3 if i % 2 == 0 else None, "p_hat": 0.5}
+           for i in range(6)]
+HELDOUT_REWARDS = [(0, 0), (0, 1), (1, 1), (1, 0), (0, 0), (1, 1)]  # p_hat_K 0, 0.5, 1, 0.5, 0, 1
+EVAL_CONFIGS = [{"name": "math500", "dataset": "HuggingFaceH4/MATH-500"},
+                {"name": "gsm8k", "dataset": "openai/gsm8k"}]
 
 
 def patch_world(mp) -> SimpleNamespace:
@@ -79,12 +91,16 @@ def patch_world(mp) -> SimpleNamespace:
 
     def eval_checkpoint(cfg, adapter_path=None, **kwargs):
         assert (Path(adapter_path) / "adapter_model.safetensors").is_file()
-        evals.append({"adapter_path": Path(adapter_path), **kwargs})
+        names = [c["name"] for c in kwargs.get("eval_configs") or EVAL_CONFIGS]
+        k = cfg["eval"]["samples_per_prompt"]
+        evals.append({"adapter_path": Path(adapter_path), "sets": names, "samples_per_prompt": k, **kwargs})
         return {"results_path": None, "wall_seconds": 1.0, "dataset_revisions": {}, "grading": {"scorer_calls": 1},
-                "summary": {"math500": {"metric": "mean@4", "score": 0.5, "n": 2}}}
+                "summary": {n: {"metric": f"mean@{k}", "score": 0.5, "n": 2, "generation_seconds": 0.25}
+                            for n in names}}
 
     mp.setattr(rollout, "make_llm", make_llm)
     mp.setattr(evaluation, "eval_checkpoint", eval_checkpoint)
+    mp.setattr(evaluation, "load_eval_configs", lambda cfg, with_code=False: copy.deepcopy(EVAL_CONFIGS))
     return SimpleNamespace(engines=engines, evals=evals)
 
 
@@ -92,7 +108,7 @@ def write_inputs(files: Path, cfg) -> None:
     files.mkdir(parents=True, exist_ok=True)
     (files / "pool.jsonl").write_text("".join(json.dumps({"id": ex["id"], "source": ex["source"], "level": ex["level"],
                                                           "p_hat": 0.5}) + "\n" for ex in POOL), encoding="utf-8")
-    (files / "heldout.json").write_text(json.dumps({"math500": [], "gsm8k_test": [], "critic_heldout": [],
+    (files / "heldout.json").write_text(json.dumps({"math500": [], "gsm8k_test": [], "critic_heldout": HELDOUT,
                                                     "revisions": revisions(cfg)}), encoding="utf-8")
 
 
@@ -105,28 +121,6 @@ def phase_a_settings(cfg, files: Path) -> None:
                         probe_every=2, probe_rollouts=2, probe_flat_step=2, top_tokens=5, top_tokens_context=3,
                         pool_file=str(files / "pool.jsonl"), heldout_file=str(files / "heldout.json"),
                         step0_eval=str(files / "none.json"), exclude_ids=[], sampler_gap_stop=None, probe_file=None)
-
-
-@pytest.fixture(scope="module")
-def trunk_template(tmp_path_factory):
-    """runs/phaseA/van-s0: a real tiny Phase A run of K steps (fork state at K), built once for the module."""
-    root = tmp_path_factory.mktemp("template")
-    with pytest.MonkeyPatch.context() as mp:
-        checkout = GitCheckout(root / "git")
-        mp.setattr(runmeta, "repo_root", lambda: checkout.root)
-        patch_world(mp)
-        cfg = load_config("configs/phaseA.yaml")
-        write_inputs(root / "files", cfg)
-        phase_a_settings(cfg, root / "files")
-        cfg["run_dir"] = str(root / "runs" / "phaseA" / "van-s0")
-        train_opsd.train(cfg)
-        # the trunk continued, for comparing Phase B's batches with Phase A's
-        cfg["train"].update(steps=K + 2, eval_steps=[])
-        cfg["run_dir"] = str(root / "continued")
-        world = patch_world(mp)
-        train_opsd.train(cfg)
-        continued_calls = list(world.engines[-1].calls)
-    return SimpleNamespace(root=root, continued_calls=continued_calls)
 
 
 def write_critic(critic_root: Path, cfg) -> Path:
@@ -146,11 +140,69 @@ def write_critic(critic_root: Path, cfg) -> Path:
     return ckpt
 
 
+def heldout_path(critic_root: Path) -> Path:
+    return critic_root / "van-s0" / f"heldout_p{K}.parquet"
+
+
+def write_heldout_targets(critic_root: Path, trunk: Path, ckpt: Path) -> None:
+    """What the critic pipeline writes for the trunk at K: heldout_p2.parquet (2 samples of each held-out prompt from
+    the trunk's adapters/step_0002) and, for its selected critic, critic_eval_prompts.parquet (V(s_0) per prompt,
+    computed on a model of its own)."""
+    tok, rows = StubChatTokenizer(), []
+    sha = rollout.adapter_sha256(trunk / "adapters" / f"step_{K:04d}")
+    for i, (rec, rewards) in enumerate(zip(HELDOUT, HELDOUT_REWARDS)):
+        s_ids = prompts.encode(prompts.student_messages(f"Q{100 + i}: held out {'?' * (i + 2)}"), tok)
+        for j, reward in enumerate(rewards):
+            completion = [50 + i, 60 + j, 70, EOS]
+            rows.append({"arm": "van", "seed": 0, "step": K, "prompt_id": rec["id"], "sample_idx": j,
+                         "source": rec["source"], "level": rec["level"], "rollout_seed": 1000 + i,
+                         "student_prompt_ids": s_ids, "completion_token_ids": completion,
+                         "completion_len": len(completion), "finish_reason": "stop", "truncated": False,
+                         "reward": reward, "grade_status": "ok", "text": "so \\boxed{1}", "temperature": 1.0,
+                         "sampler_logprobs": [-0.5] * len(completion), "adapter_id": sha})
+    train_opsd._write_parquet(rows, train_critic.heldout_schema(), heldout_path(critic_root))
+    vm = ValueModel.from_dir(make_tiny_qwen3(vocab_size=256, max_position_embeddings=1024), ckpt)
+    v0 = train_critic.predict_states(vm, [rows[2 * i]["student_prompt_ids"] for i in range(len(HELDOUT))],
+                                     train_critic.TokenBudget(10**6, 1))
+    train_opsd._write_parquet([{"prompt_id": rec["id"], "source": rec["source"], "level": rec["level"],
+                                "p_hat_k": float(np.mean(rw)), "p_hat_base": 0.5, "v0": float(v)}
+                               for rec, rw, v in zip(HELDOUT, HELDOUT_REWARDS, v0)],
+                              train_critic.prompt_rows_schema(),
+                              critic_root / "van-s0" / "w0-1" / train_critic.CRITIC_EVAL_PROMPTS)
+
+
+@pytest.fixture(scope="module")
+def trunk_template(tmp_path_factory):
+    """runs/phaseA/van-s0, a real tiny Phase A run of K+1 steps (the fork state at K, and probe_D at rollout step K in
+    its metrics), and runs/critic/van-s0, the critic pipeline's files for it; built once for the module."""
+    root = tmp_path_factory.mktemp("template")
+    with pytest.MonkeyPatch.context() as mp:
+        checkout = GitCheckout(root / "git")
+        mp.setattr(runmeta, "repo_root", lambda: checkout.root)
+        patch_world(mp)
+        cfg = load_config("configs/phaseA.yaml")
+        write_inputs(root / "files", cfg)
+        phase_a_settings(cfg, root / "files")
+        cfg["train"]["steps"] = K + 1  # operational: its metrics row of rollout step K holds pi_K's probe_D
+        cfg["run_dir"] = str(root / "runs" / "phaseA" / "van-s0")
+        train_opsd.train(cfg)
+        ckpt = write_critic(root / "runs" / "critic", cfg)
+        write_heldout_targets(root / "runs" / "critic", root / "runs" / "phaseA" / "van-s0", ckpt)
+        # the trunk continued, for comparing Phase B's batches with Phase A's
+        cfg["train"].update(steps=K + 2, eval_steps=[])
+        cfg["run_dir"] = str(root / "continued")
+        world = patch_world(mp)
+        train_opsd.train(cfg)
+        continued_calls = list(world.engines[-1].calls)
+    return SimpleNamespace(root=root, continued_calls=continued_calls)
+
+
 @pytest.fixture
 def world(trunk_template, tmp_path, monkeypatch, git_checkout):
-    """A Phase B config on the copied trunk, a sideways critic, the stand-ins, and a clean git checkout under test."""
+    """A Phase B config on the copied trunk and critic files, the stand-ins, and a clean git checkout under test."""
     runs = tmp_path / "runs"
-    shutil.copytree(trunk_template.root / "runs" / "phaseA", runs / "phaseA")
+    for part in ("phaseA", "critic"):
+        shutil.copytree(trunk_template.root / "runs" / part, runs / part)
     files = tmp_path / "files"
     shutil.copytree(trunk_template.root / "files", files)
     fakes = patch_world(monkeypatch)
@@ -159,22 +211,37 @@ def world(trunk_template, tmp_path, monkeypatch, git_checkout):
     # the trunk ran from these paths: the pool file's location is not hashed (only its content, via the pool)
     cfg["train"].update(pool_file=str(trunk_template.root / "files" / "pool.jsonl"),
                         heldout_file=str(trunk_template.root / "files" / "heldout.json"))
-    ckpt = write_critic(runs / "critic", cfg)
     pb = cfg["phaseB"]
     pb.update(trunk_root=str(runs / "phaseA"), critic_root=str(runs / "critic"), out_root=str(runs / "phaseB"),
               pilot_root=str(runs / "phaseB_pilot"), fork_step=K, steps=2, ramp_steps=2, eval_every=2,
               eval_always=[], warmup_rollout_steps=[6, 7])
     pb["critic"].update(selection=str(runs / "critic" / "van-s0" / "w0-1" / "selection.json"), window=[0, 1],
                         micro_batch_tokens=700, min_micro_batch_tokens=8)
+    ckpt = runs / "critic" / "van-s0" / "w0-1" / train_critic.lr_name(LR) / "checkpoints" / f"step_{K:04d}"
     return SimpleNamespace(cfg=cfg, runs=runs, ckpt=ckpt, fakes=fakes, tmp_path=tmp_path, monkeypatch=monkeypatch,
                            trunk=runs / "phaseA" / "van-s0", template=trunk_template, git=git_checkout)
 
 
-def train(world, branch, **pb):
+def configure(world, branch, **pb) -> dict:
+    """The world's config for ``branch``: b1 with the pre-registered ramp_steps (it runs only with 10), b2-b4 with the
+    world's (2: alpha 0.5, then 1), then ``pb``."""
     cfg = copy.deepcopy(world.cfg)
-    cfg["phaseB"].update(branch=branch, **pb)
+    cfg["phaseB"]["branch"] = branch
+    if branch == "b1":
+        cfg["phaseB"]["ramp_steps"] = train_ppo.PRIMARY_RAMP_STEPS
+    cfg["phaseB"].update(pb)
+    return cfg
+
+
+def train(world, branch, **pb):
+    cfg = configure(world, branch, **pb)
     train_ppo.train(cfg)
     return train_ppo.run_dir_for(cfg), cfg
+
+
+def run_path(world, branch, ramp=2, pilot=False) -> Path:
+    name = "b1-van-s0" if branch == "b1" else f"{branch}-{'switch' if ramp == 1 else f'ramp{ramp}'}-van-s0"
+    return world.runs / ("phaseB_pilot" if pilot else "phaseB") / name
 
 
 def _tensors(path: Path) -> dict:
@@ -183,9 +250,27 @@ def _tensors(path: Path) -> dict:
     return load_file(str(path / "adapter_model.safetensors"))
 
 
+def edit_safetensors(path: Path, change) -> None:
+    """Rewrite a safetensors file with ``change(tensors)``, read from its bytes: Windows refuses to overwrite a file
+    that load_file still has memory-mapped."""
+    from safetensors.torch import load, save_file
+
+    tensors = load(path.read_bytes())
+    change(tensors)
+    save_file(tensors, str(path))
+
+
 def policy_params(model) -> dict:
     names = set(checkpoint.adapter_parameter_names(model, train_ppo.POLICY))
     return {n: p.detach().clone() for n, p in model.named_parameters() if n in names}
+
+
+def phase_b_meta(run: Path) -> dict:
+    return runmeta.read_run_meta(run)["stages"]["phaseB"]
+
+
+def no_generation(world) -> bool:
+    return all(not e.calls for e in world.fakes.engines)
 
 
 # --------------------------------------------------------------------------------------- the four branches
@@ -207,17 +292,24 @@ def test_each_branch_trains_two_steps_and_writes_every_output(world, branch, mon
     monkeypatch.setattr(ppo, "blended_backward", blended)
     monkeypatch.setattr(train_critic, "minibatch_backward", critic)
     run, cfg = train(world, branch)
+    assert run == run_path(world, branch)
     rows = read_rows(run / "metrics.jsonl")
     assert [r["step"] for r in rows] == [K + 1, K + 2] and [r["rollout_step"] for r in rows] == [K, K + 1]
-    assert {r["branch"] for r in rows} == {branch}
+    assert {r["branch"] for r in rows} == {branch} and {r["ramp"] for r in rows} == {None if branch == "b1" else
+                                                                                       "ramp2"}
     assert rows[0]["kl_to_pi_K"] == 0.0 and rows[1]["kl_to_pi_K"] > 0  # the fork's policy, then an updated one
     for row in rows:
         for key in ("reward_mean", "truncation_rate", "finished_accuracy", "mean_completion_len", "n_tokens",
-                    "sampler_gap", "probe_D", "kl_to_base", "kl_to_pi_K", "grad_norm_preclip", "lr", "timings",
-                    "peak_gpu_mem_gb", "rollout_sha", "prompt_ids_sha", "by_group", "n_truncated_output",
-                    "n_truncated_context", "n_empty", "adapter_id", "micro_batch_tokens", "rollouts_total"):
+                    "sampler_gap", "probe_D", "kl_to_base", "kl_to_pi_K", "entropy", "grad_norm_preclip", "lr",
+                    "timings", "peak_gpu_mem_gb", "rollout_sha", "prompt_ids_sha", "by_group", "n_truncated_output",
+                    "n_truncated_context", "n_empty", "adapter_id", "adapter_sha256", "micro_batch_tokens",
+                    "rollouts_total"):
             assert key in row, key
+        assert row["entropy"] > 0
     assert rows[0]["probe_D"] is not None and rows[1]["probe_D"] is None  # probe_every = 2: policy step K
+    # adapters/step_XXXX's sha256, recorded where it was saved (eval steps and the last one: K+2 only)
+    assert rows[0]["adapter_sha256"] is None
+    assert rows[1]["adapter_sha256"] == rollout.adapter_sha256(run / "adapters" / f"step_{K + 2:04d}")
     warmup = 8 if branch == "b3" else 0
     assert [r["rollouts_total"] for r in rows] == [warmup + 4, warmup + 8]  # B3 is charged for its warm-up
     table = pq.read_table(run / "rollouts" / f"step_{K:04d}.parquet")
@@ -227,13 +319,21 @@ def test_each_branch_trains_two_steps_and_writes_every_output(world, branch, mon
     for r in first:
         n = r["completion_len"]
         assert len(r["old_logprob"]) == len(r["D"]) == len(r["sampler_logprobs"]) == n
-    meta = runmeta.read_run_meta(run)["stages"]["phaseB"]
+    meta = phase_b_meta(run)
     pbm = meta["phaseB"]
     assert meta["status"] == "done" and (pbm["branch"], pbm["seed"], pbm["trunk"]) == (branch, 0, "van-s0")
+    assert pbm["name"] == run.name and pbm["ramp"] == (None if branch == "b1" else "ramp2")
     assert pbm["fork_adapter_sha256"] == rollout.adapter_sha256(world.trunk / "fork_step0002" / "adapter")
     assert meta["resume_history"][0]["env"]["python"] and pbm["config_hash"] == train_ppo.config_hash(cfg)
+    # the anchors passed before any generation: pi_K's probe_D is the trunk's, to the last bit
+    anchors = pbm["anchors"]
+    assert anchors["ok"] and anchors["probe_D"]["measured"] == anchors["probe_D"]["recorded"]
+    trunk_row = next(r for r in read_rows(world.trunk / "metrics.jsonl") if r["rollout_step"] == K)
+    assert anchors["probe_D"]["recorded"] == trunk_row["probe_D"] and anchors["vllm_adapter"]["n_differences"] == 0
+    assert (anchors["sideways_critic"] is not None) is (branch == "b2")
     state = checkpoint.read_state_meta(run / "resume")
     assert state["step"] == K + 2 and state["branch"] == branch and state["fork_step"] == K and state["seed"] == 0
+    assert state["ramp_steps"] == cfg["phaseB"]["ramp_steps"] and state["ramp"] == pbm["ramp"]
     assert state["fork_state_sha256"] == pbm["fork_state_sha256"] == train_ppo.fork_state_sha256(
         world.trunk / "fork_step0002")
     assert state["rollouts_total"] == warmup + 8 and state["config_hash"] == pbm["config_hash"]
@@ -247,6 +347,7 @@ def test_each_branch_trains_two_steps_and_writes_every_output(world, branch, mon
         assert [r["alpha"] for r in rows] == [None, None] and rows[0]["loss"] > 0
         assert [r["value"] for r in first] == [None] * 4 and first[0]["teacher_logprob_sampled"] is not None
         assert pbm["critic"] is None and not (run / "critic").exists()
+        assert "critic_heldout_K" not in pbm and not (run / "critic_heldout_K.json").exists()
         assert calls == {"blended": 0, "critic": 0}  # OPSD only: no PPO term, no critic
         return
     # 2 steps x 2 epochs x 2 minibatches, and b3's warm-up: 2 steps x 2 minibatches
@@ -270,12 +371,20 @@ def test_each_branch_trains_two_steps_and_writes_every_output(world, branch, mon
     assert [r["D"] for r in second] == [None] * 4 and {r["alpha"] for r in second} == {1.0}
     assert (run / "critic" / f"step_{K + 2:04d}" / "value_head.safetensors").is_file()
     assert pbm["critic"]["lr"] == LR and pbm["critic"]["source"] == ("sideways" if branch == "b2" else "fresh")
+    # H2, before the first update: in run_meta, its files and the first metrics row only
+    h2 = json.loads((run / "critic_heldout_K.json").read_text(encoding="utf-8"))
+    assert pbm["critic_heldout_K"] == h2 == rows[0]["critic_heldout_K"] and "critic_heldout_K" not in rows[1]
+    assert (h2["n_prompts"], h2["n_samples"], h2["critic"]) == (6, 2, pbm["critic"]["source"])
     if branch == "b2":
         assert pbm["critic"]["sha256"] is not None
+        assert anchors["sideways_critic"]["ok"] and anchors["sideways_critic"]["max_abs_diff"] < 1e-5
+    if branch == "b4":  # a fresh critic: V = 0.483 everywhere, no variance explained
+        assert h2["v0_mean"] == pytest.approx(0.483) and h2["ev"] == pytest.approx(0.0, abs=1e-12)
     if branch == "b3":
         assert sorted(p.name for p in (run / "warmup").glob("*.parquet")) == ["step_0006.parquet", "step_0007.parquet"]
         assert [r["rollout_step"] for r in read_rows(run / "warmup" / "metrics.jsonl")] == [6, 7]
         assert (timing["warmup_rollouts"], timing["total_rollouts"]) == (8, 16)
+        assert h2["after_warmup"] is True
     else:
         assert not (run / "warmup").exists() and timing["total_rollouts"] == 8
 
@@ -304,6 +413,97 @@ def test_the_four_branches_of_a_seed_share_their_first_batch(world):
     assert len(set(shas.values())) == 1
     fork = rollout.adapter_sha256(world.trunk / "fork_step0002" / "adapter")
     assert set(adapters.values()) == {fork}  # every branch's vLLM sampled with exactly the fork's adapter file
+
+
+# ------------------------------------------------------------------------------- names and the two variants
+
+
+def test_run_names_and_folders_of_every_branch_variant_and_trunk():
+    names = set()
+    for config, variant in (("configs/phaseB.yaml", "ramp10"), ("configs/phaseB_switch.yaml", "switch")):
+        for thinking in (False, True):
+            for seed in (0, 1, 2):
+                for branch in train_ppo.BRANCHES:
+                    cfg = load_config(config, [f"phaseB.branch={branch}", f"train.seed={seed}",
+                                               f"train.teacher_thinking={str(thinking).lower()}"])
+                    if branch == "b1" and variant == "switch":  # b1 has no ramp: never under the switch config
+                        with pytest.raises(ConfigError, match="b1 has no ramp"):
+                            train_ppo.validate_config(cfg)
+                        continue
+                    train_ppo.validate_config(cfg)
+                    trunk = f"van-tthink-s{seed}" if thinking else f"van-s{seed}"
+                    name = f"b1-{trunk}" if branch == "b1" else f"{branch}-{variant}-{trunk}"
+                    assert (train_ppo.trunk_name(cfg), train_ppo.run_name(cfg)) == (trunk, name)
+                    assert train_ppo.variant(cfg) == (None if branch == "b1" else variant)
+                    assert train_ppo.run_dir_for(cfg) == resolve_path(f"runs/phaseB/{name}")
+                    assert train_ppo.run_dir_for(cfg, pilot=True) == resolve_path(f"runs/phaseB_pilot/{name}")
+                    names.add(name)
+    assert len(names) == 2 * 3 * (4 + 3)  # every branch x variant x trunk has a folder (and Hub path) of its own
+    assert {"b1-van-s0", "b2-ramp10-van-s0", "b2-switch-van-s0", "b4-ramp10-van-tthink-s0"} <= names
+    other = load_config("configs/phaseB.yaml", ["phaseB.branch=b2", "phaseB.ramp_steps=3"])
+    assert train_ppo.run_name(other) == "b2-ramp3-van-s0"
+    with pytest.raises(SystemExit) as refused:  # on the command line: a refusal, exit 2
+        train_ppo.main(["--config", "configs/phaseB_switch.yaml", "--branch", "b1", "--seed", "0"])
+    assert refused.value.code == 2
+
+
+def test_a_variant_never_writes_into_another_variants_run_dir(world):
+    ramp, _ = train(world, "b2", steps=1)
+    switch = configure(world, "b2", ramp_steps=1, steps=1)
+    assert train_ppo.run_dir_for(switch) == run_path(world, "b2", ramp=1) != ramp
+    switch["run_dir"] = str(ramp)  # forced into the ramp run's folder
+    with pytest.raises(train_opsd.ResumeError, match=r"holds Phase B branch b2 \(ramp_steps 2\).*ramp_steps 1"):
+        train_ppo.train(switch)
+    assert [r["step"] for r in read_rows(ramp / "metrics.jsonl")] == [K + 1]  # untouched
+
+
+@pytest.mark.parametrize("branch", ["b2", "b4"])
+def test_the_switch_updates_with_alpha_1_from_the_first_step_without_c_b_or_the_teacher(world, monkeypatch, branch):
+    world.cfg["train"]["probe_every"] = 5  # operational: no probe at rollout steps K, K+1 (probe_D runs a teacher)
+    seen = {"sampling": False, "teacher_forwards": 0, "alphas": [], "teacher_logits": []}
+    real_sample, real_disabled, real_blended = train_ppo.PhaseB.sample_batch, train_opsd.adapters_disabled, \
+        ppo.blended_backward
+
+    def sample_batch(self, s, timings):
+        seen["sampling"] = True
+        return real_sample(self, s, timings)
+
+    @contextlib.contextmanager
+    def adapters_disabled(model):  # an adapters-off forward: the teacher (or the probes' base)
+        seen["teacher_forwards"] += seen["sampling"]
+        with real_disabled(model):
+            yield
+
+    def blended(*args, **kwargs):
+        seen["alphas"].append(kwargs["alpha"])
+        seen["teacher_logits"].append(kwargs.get("teacher_logits"))
+        return real_blended(*args, **kwargs)
+
+    def never(*args, **kwargs):
+        raise AssertionError("the switch measures neither C_b nor the term norms")
+
+    monkeypatch.setattr(train_ppo.PhaseB, "sample_batch", sample_batch)
+    monkeypatch.setattr(train_opsd, "adapters_disabled", adapters_disabled)
+    monkeypatch.setattr(ppo, "blended_backward", blended)
+    monkeypatch.setattr(train_ppo.PhaseB, "measure_ramp_constant", never)
+    monkeypatch.setattr(train_ppo.PhaseB, "term_norm", never)
+    run, cfg = train(world, branch, ramp_steps=1)
+    assert run == run_path(world, branch, ramp=1) and run.name == f"{branch}-switch-van-s0"
+    rows = read_rows(run / "metrics.jsonl")
+    assert [r["step"] for r in rows] == [K + 1, K + 2]
+    assert [r["alpha"] for r in rows] == [1.0, 1.0] and {r["ramp"] for r in rows} == {"switch"}
+    assert set(seen["alphas"]) == {1.0} and seen["teacher_logits"] == [None] * len(seen["alphas"])
+    assert seen["teacher_forwards"] == 0  # no adapters-off forward once sampling started
+    for row in rows:
+        assert row["C_b"] is None and "ramp_constant" not in row and row["loss_opsd"] is None
+        assert row["grad_norm_ppo_mb0"] is None and row["timings"]["teacher"] == 0.0
+        assert row["timings"]["ramp_constant"] == 0.0 and row["n_updates"] == 4
+    assert {r["alpha"] for r in pq.read_table(run / "rollouts" / f"step_{K:04d}.parquet").to_pylist()} == {1.0}
+    state = checkpoint.read_state_meta(run / "resume")
+    assert (state["C_b"], state["ramp"], state["ramp_steps"]) == (None, "switch", 1)
+    pbm = phase_b_meta(run)["phaseB"]
+    assert (pbm["ramp"], pbm["ramp_steps"], pbm["ramp_constant"]) == ("switch", 1, None)
+    assert pbm["anchors"]["ok"] and rows[0]["critic_heldout_K"] == pbm["critic_heldout_K"]
 
 
 # ----------------------------------------------------------------------------------------- the ramp constant
@@ -342,10 +542,11 @@ def test_a_resume_mid_ramp_reproduces_the_next_step_with_the_same_alpha_and_c_b(
     monkeypatch.setattr(train_ppo.PhaseB, "ppo_step", crash_at_second_step)
     with pytest.raises(RuntimeError, match="simulated crash"):
         train(world, "b2", ramp_steps=3)
-    run = world.runs / "phaseB" / "b2-s0"
+    run = run_path(world, "b2", ramp=3)
     assert checkpoint.read_state_meta(run / "resume")["step"] == K + 1  # saved after the first update (C_b)
-    measured = {"n": 0}
-    real_measure = train_ppo.PhaseB.measure_ramp_constant
+    measured = {"n": 0, "anchors": 0, "h2": 0}
+    real_measure, real_anchors, real_h2 = (train_ppo.PhaseB.measure_ramp_constant, train_ppo.PhaseB.check_anchors,
+                                           train_ppo.PhaseB.measure_heldout_K)
 
     def counting(self, items, groups):
         measured["n"] += 1
@@ -353,18 +554,26 @@ def test_a_resume_mid_ramp_reproduces_the_next_step_with_the_same_alpha_and_c_b(
 
     monkeypatch.setattr(train_ppo.PhaseB, "ppo_step", real_step)
     monkeypatch.setattr(train_ppo.PhaseB, "measure_ramp_constant", counting)
+    monkeypatch.setattr(train_ppo.PhaseB, "check_anchors", lambda self: measured.__setitem__("anchors", 1))
+    monkeypatch.setattr(train_ppo.PhaseB, "measure_heldout_K", lambda self: measured.__setitem__("h2", 1))
+    first = phase_b_meta(run)["phaseB"]
     train(world, "b2", ramp_steps=3)
-    assert measured["n"] == 0  # the resume reuses C_b
+    assert measured == {"n": 0, "anchors": 0, "h2": 0}  # the resume reuses C_b and skips the start's checks
+    meta = phase_b_meta(run)["phaseB"]
+    assert meta["anchors"] == first["anchors"] and meta["critic_heldout_K"] == first["critic_heldout_K"]  # kept
     resumed = read_rows(run / "metrics.jsonl")
     assert [r["step"] for r in resumed] == [K + 1, K + 2]
-    assert runmeta.read_run_meta(run)["stages"]["phaseB"]["phaseB"]["start_step"] == K + 1
+    assert meta["start_step"] == K + 1
 
     world.cfg["run_dir"] = str(world.tmp_path / "straight")  # the same run without the crash
+    monkeypatch.setattr(train_ppo.PhaseB, "check_anchors", real_anchors)
+    monkeypatch.setattr(train_ppo.PhaseB, "measure_heldout_K", real_h2)
     train(world, "b2", ramp_steps=3)
     straight = read_rows(world.tmp_path / "straight" / "metrics.jsonl")
     assert resumed[1]["alpha"] == straight[1]["alpha"] == pytest.approx(2 / 3)  # still in the ramp
     assert resumed[1]["C_b"] == straight[1]["C_b"] == straight[0]["ramp_constant"]["C_b"]
-    for key in ("loss_ppo", "loss_opsd", "value_loss", "grad_norm_preclip", "kl_to_pi_K", "reward_mean", "clip_frac"):
+    for key in ("loss_ppo", "loss_opsd", "value_loss", "grad_norm_preclip", "kl_to_pi_K", "reward_mean", "clip_frac",
+                "entropy"):
         assert resumed[1][key] == pytest.approx(straight[1][key], rel=1e-6), key
     a, b = _tensors(run / "adapters" / f"step_{K + 2:04d}"), _tensors(world.tmp_path / "straight" / "adapters" /
                                                                        f"step_{K + 2:04d}")
@@ -475,7 +684,7 @@ def test_each_rollouts_reward_sits_on_its_last_token_eos_ended_or_truncated(worl
 def test_padding_and_nans_at_padded_positions_change_nothing(world, monkeypatch):
     """All four rollouts of a step in one minibatch and one micro-batch: prompts of different lengths (left padding)
     and completions of different lengths (right padding). The old log-probs match each rollout scored alone, and NaN
-    logits and values at every padded position leave the run bit-identical."""
+    logits and values at every padded position leave the run bit-identical, the entropy and the anchors included."""
     world.cfg["train"]["micro_batch_tokens"] = 2000  # operational
     ppo_cfg = {**world.cfg["phaseB"]["ppo"], "minibatches": 1}
     alone, shapes = [], []
@@ -515,12 +724,41 @@ def test_padding_and_nans_at_padded_positions_change_nothing(world, monkeypatch)
     assert any(p > 1 and c > 1 for p, c in shapes)  # left- and right-padded micro-batches were scored
     a, b = read_rows(clean / "metrics.jsonl"), read_rows(poisoned / "metrics.jsonl")
     for key in ("loss_ppo", "loss_opsd", "value_loss", "grad_norms_preclip", "critic_grad_norms", "kl_to_pi_K",
-                "probe_D", "kl_to_base", "clip_frac", "approx_kl", "rho_dev_mean", "C_b", "adv_mean_raw",
+                "entropy", "probe_D", "kl_to_base", "clip_frac", "approx_kl", "rho_dev_mean", "C_b", "adv_mean_raw",
                 "online_pre_update_token_mse"):
         assert [r[key] for r in a] == [r[key] for r in b], key
+    assert phase_b_meta(clean)["phaseB"]["anchors"]["probe_D"]["measured"] == \
+        phase_b_meta(poisoned)["phaseB"]["anchors"]["probe_D"]["measured"]
     for sub in (f"adapters/step_{K + 2:04d}", f"critic/step_{K + 2:04d}"):
         x, y = _tensors(clean / sub), _tensors(poisoned / sub)
         assert x.keys() == y.keys() and all(torch.equal(x[k], y[k]) for k in x), sub
+
+
+def test_entropy_is_the_policys_token_mean_entropy_against_a_float64_reference(world, monkeypatch):
+    seen = []
+    real = train_ppo.PhaseB.reference_pass
+
+    def reference_pass(self, items, groups, *, old_logprobs):
+        out = real(self, items, groups, old_logprobs=old_logprobs)
+        total, n = 0.0, 0
+        for it in items:  # each rollout alone, float64 softmax of the same policy
+            logits, mask = train_opsd.policy_logits(self.model, [it["student_prompt_ids"]],
+                                                    [it["completion_token_ids"]], adapter=True, grad=False)
+            logp = torch.log_softmax(logits.double(), dim=-1)
+            H = -(logp.exp() * logp).sum(-1)[mask]
+            total, n = total + float(H.sum()), n + int(mask.sum())
+        seen.append((out["entropy"], total / n))
+        return out
+
+    monkeypatch.setattr(train_ppo.PhaseB, "reference_pass", reference_pass)
+    for branch in ("b1", "b4"):  # b1's reference pass computes it too
+        seen.clear()
+        run, _ = train(world, branch)
+        rows = read_rows(run / "metrics.jsonl")
+        assert len(seen) == 2 and [r["entropy"] for r in rows] == [got for got, _ in seen]
+        for got, reference in seen:
+            assert got == pytest.approx(reference, rel=1e-6)
+        assert rows[0]["entropy"] != rows[1]["entropy"]  # the updated policy's
 
 
 def test_fresh_critics_start_from_the_critic_pipelines_initialization(world):
@@ -640,6 +878,159 @@ def test_the_vllm_adapter_holds_exactly_the_policy_tensors(world):
         assert config["r"] == 4
 
 
+# --------------------------------------------------------------------------------------- the anchors
+
+
+def test_anchor_1_refuses_a_policy_that_is_the_base_model_before_any_generation(world, monkeypatch):
+    real = checkpoint.load_adapter_weights
+
+    def load(model, adapter_dir, adapter_name="default"):
+        if adapter_name != train_ppo.POLICY:  # the policy keeps its fresh adapter (B = 0): the base model
+            real(model, adapter_dir, adapter_name)
+
+    monkeypatch.setattr(checkpoint, "load_adapter_weights", load)
+    with pytest.raises(train_ppo.TrunkError, match="anchor 1") as refused:
+        train(world, "b4")
+    assert "anchor 2" in str(refused.value)  # its tensors are not the fork's either
+    assert no_generation(world)
+    a1 = phase_b_meta(run_path(world, "b4"))["phaseB"]["anchors"]["probe_D"]
+    assert not a1["ok"] and a1["rel_diff"] > world.cfg["phaseB"]["anchors"]["probe_rel_tol"]
+    assert a1["measured"] == read_rows(world.trunk / "metrics.jsonl")[0]["probe_D"]  # the base's, as at step 0
+    assert phase_b_meta(run_path(world, "b4"))["status"] == "failed"  # TrunkError: train_ppo.main exits with 2
+
+
+def test_anchor_1_refuses_a_trunk_record_5_percent_off_and_a_refused_pilot_reports_it(world):
+    path = world.trunk / "metrics.jsonl"
+    rows = read_rows(path)
+    for r in rows:
+        if r["rollout_step"] == K:
+            r["probe_D"] *= 1.05
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    with pytest.raises(train_ppo.TrunkError, match=r"anchor 1 .*failed") as refused:
+        train(world, "b2")
+    assert "anchor 2" not in str(refused.value) and "anchor 3" not in str(refused.value) and no_generation(world)
+    meta = phase_b_meta(run_path(world, "b2"))
+    assert meta["status"] == "failed" and not meta["phaseB"]["anchors"]["probe_D"]["ok"]
+    assert meta["phaseB"]["anchors"]["sideways_critic"]["ok"]  # all three ran
+    cfg = configure(world, "b2")
+    with pytest.raises(train_ppo.TrunkError):
+        train_ppo.train(cfg, pilot=True)
+    report = json.loads((run_path(world, "b2", pilot=True) / "pilot_report.json").read_text(encoding="utf-8"))
+    assert report["stopped"]["reason"] == "refused" and not report["anchors"]["probe_D"]["ok"]
+    assert report["anchors"]["probe_D"]["rel_diff"] == pytest.approx(0.05 / 1.05)
+    assert not report["projection"]["available"]
+
+
+def test_anchor_2_refuses_a_vllm_adapter_with_a_tensor_that_differs(world, monkeypatch):
+    real = checkpoint.save_adapter
+
+    def perturb(tensors):
+        key = sorted(tensors)[0]
+        tensors[key] = tensors[key] + 1e-3
+
+    def save(model, path, atomic=True, selected_adapters=None):
+        out = real(model, path, atomic=atomic, selected_adapters=selected_adapters)
+        if Path(path).name == train_opsd.ADAPTER_CURRENT:
+            edit_safetensors(Path(path) / "adapter_model.safetensors", perturb)
+        return out
+
+    monkeypatch.setattr(checkpoint, "save_adapter", save)
+    with pytest.raises(train_ppo.TrunkError, match="anchor 2") as refused:
+        train(world, "b4")
+    assert "anchor 1" not in str(refused.value) and no_generation(world)
+    a2 = phase_b_meta(run_path(world, "b4"))["phaseB"]["anchors"]["vllm_adapter"]
+    assert not a2["ok"] and a2["n_differences"] == 1
+
+
+def test_anchor_3_refuses_a_perturbed_sideways_critic(world):
+    edit_safetensors(world.ckpt / "value_head.safetensors", lambda t: t.update(bias=t["bias"] + 0.1))
+    with pytest.raises(train_ppo.TrunkError, match="anchor 3") as refused:
+        train(world, "b2")
+    assert "anchor 1" not in str(refused.value) and no_generation(world)
+    a3 = phase_b_meta(run_path(world, "b2"))["phaseB"]["anchors"]["sideways_critic"]
+    assert not a3["ok"] and a3["max_abs_diff"] == pytest.approx(0.1, abs=1e-5) and a3["n_prompts"] == 6
+
+
+# ------------------------------------------------------------------------------------------------- H2
+
+
+def test_h2_is_measured_once_before_the_first_update_b3_after_its_warm_up(world, monkeypatch):
+    events, seen = [], {}
+    real_warmup, real_h2, real_backward = (train_ppo.PhaseB.warmup, train_ppo.PhaseB.measure_heldout_K,
+                                           train_ppo.PhaseB.policy_backward)
+
+    def warmup(self):
+        events.append("warmup")
+        return real_warmup(self)
+
+    def measure(self):
+        events.append("h2")
+        out = real_h2(self)
+        h = self.heldout()
+        seen["v0"] = train_critic.predict_states(self.vm, h["prompt_ids"], train_critic.TokenBudget(10**6, 1))
+        seen["ids"] = list(h["ids"])
+        return out
+
+    def policy_backward(self, mb, **kwargs):
+        if "update" not in events:
+            events.append("update")
+        return real_backward(self, mb, **kwargs)
+
+    monkeypatch.setattr(train_ppo.PhaseB, "warmup", warmup)
+    monkeypatch.setattr(train_ppo.PhaseB, "measure_heldout_K", measure)
+    monkeypatch.setattr(train_ppo.PhaseB, "policy_backward", policy_backward)
+    run, _ = train(world, "b3")
+    assert events == ["warmup", "h2", "update"]  # once, after the warm-up, before C_b and any update
+    rows = pq.read_table(run / "critic_heldout_K.parquet").to_pylist()
+    assert [r["prompt_id"] for r in rows] == [h["id"] for h in HELDOUT] == seen["ids"]
+    assert [(r["source"], r["level"]) for r in rows] == [(h["source"], h["level"]) for h in HELDOUT]
+    p = np.array([r["p_hat_k"] for r in rows])
+    v0 = np.array([r["v0"] for r in rows])
+    assert p.tolist() == [float(np.mean(rw)) for rw in HELDOUT_REWARDS]
+    np.testing.assert_allclose(v0, seen["v0"], rtol=0, atol=1e-6)  # the warmed-up critic's V(s_0)
+    h2 = json.loads((run / "critic_heldout_K.json").read_text(encoding="utf-8"))
+    assert h2["ev"] == pytest.approx(stats.explained_variance(p, v0))
+    assert h2["bias"] == pytest.approx(float(v0.mean() - p.mean()))
+    assert h2["noise_ceiling"] == pytest.approx(stats.binomial_noise_ceiling(p, 2))
+    ci = stats.bootstrap_ci(stats.explained_variance_rows, (p, v0), 10000, 0)  # critic.yaml's
+    assert (h2["ev_ci"]["low"], h2["ev_ci"]["high"]) == pytest.approx((ci["low"], ci["high"]))
+    assert (h2["n_prompts"], h2["n_samples"], h2["critic"], h2["after_warmup"]) == (6, 2, "fresh", True)
+    assert h2["targets"]["adapter_id"] == rollout.adapter_sha256(world.trunk / "adapters" / f"step_{K:04d}")
+    metrics = read_rows(run / "metrics.jsonl")
+    assert metrics[0]["critic_heldout_K"] == h2 == phase_b_meta(run)["phaseB"]["critic_heldout_K"]
+    assert "critic_heldout_K" not in metrics[1]
+    assert h2["ev"] != 0.0  # the warm-up moved the critic off its constant start
+
+
+def test_h2_refuses_held_out_targets_that_are_not_pi_K_s(world):
+    path = heldout_path(world.runs / "critic")
+    rows = pq.read_table(path).to_pylist()
+    sha = rows[0]["adapter_id"]
+
+    def write(adapter_ids):
+        train_opsd._write_parquet([{**r, "adapter_id": a} for r, a in zip(rows, adapter_ids)],
+                                  train_critic.heldout_schema(), path)
+
+    write(["0" * 64] * len(rows))  # another adapter's samples: refused before b3's warm-up generates
+    with pytest.raises(train_ppo.TrunkError, match="not pi_K's held-out targets"):
+        train(world, "b3")
+    assert no_generation(world)
+    write([sha] + ["0" * 64] * (len(rows) - 1))  # two adapters
+    with pytest.raises(train_ppo.TrunkError, match="2 adapter_id values"):
+        train(world, "b4")
+    adapter = world.trunk / "adapters" / f"step_{K:04d}"  # the trunk's adapter at K is not the fork's
+    weights = adapter / "adapter_model.safetensors"
+    original = weights.read_bytes()
+    edit_safetensors(weights, lambda t: t.update({sorted(t)[0]: t[sorted(t)[0]] * 2.0}))
+    write([rollout.adapter_sha256(adapter)] * len(rows))
+    with pytest.raises(train_ppo.TrunkError, match="does not hold the fork adapter's tensors"):
+        train(world, "b2")
+    weights.write_bytes(original)
+    write([sha] * len(rows))
+    run, _ = train(world, "b4", steps=1)  # pi_K's targets again
+    assert [r["step"] for r in read_rows(run / "metrics.jsonl")] == [K + 1]
+
+
 # ------------------------------------------------------------------------------------------------- stops
 
 
@@ -657,13 +1048,13 @@ def test_a_failed_rho_check_stops_before_any_update(world, monkeypatch):
     with pytest.raises(train_opsd.EarlyStopped, match="rho check failed") as stop:
         train(world, "b4")
     assert stop.value.info["reason"] == "rho_check" and stop.value.info["update_applied"] is False
-    run = world.runs / "phaseB" / "b4-s0"
+    run = run_path(world, "b4")
     assert checkpoint.read_state_meta(run / "resume")["step"] == K  # the state of the fork
     saved, fork = _tensors(run / "resume" / "policy"), _tensors(world.trunk / "fork_step0002" / "adapter")
     assert saved.keys() == fork.keys() and all(torch.equal(saved[k], fork[k]) for k in fork)
     rows = read_rows(run / "metrics.jsonl")
     assert rows[-1]["early_stop"]["reason"] == "rho_check" and rows[-1]["branch"] == "b4"
-    assert runmeta.read_run_meta(run)["stages"]["phaseB"]["status"] == "stopped"
+    assert phase_b_meta(run)["status"] == "stopped"
 
 
 def test_a_non_finite_loss_mid_step_saves_the_state_from_before_the_step(world, monkeypatch):
@@ -681,7 +1072,7 @@ def test_a_non_finite_loss_mid_step_saves_the_state_from_before_the_step(world, 
     with pytest.raises(train_opsd.EarlyStopped, match="the policy loss is nan") as stop:
         train(world, "b2")
     assert (stop.value.info["reason"], stop.value.info["epoch"]) == ("non_finite", 1)
-    run = world.runs / "phaseB" / "b2-s0"
+    run = run_path(world, "b2")
     state = checkpoint.read_state_meta(run / "resume")
     assert state["step"] == K and state["C_b"] is not None  # before the step's first update; C_b kept
     saved, fork = _tensors(run / "resume" / "policy"), _tensors(world.trunk / "fork_step0002" / "adapter")
@@ -690,13 +1081,41 @@ def test_a_non_finite_loss_mid_step_saves_the_state_from_before_the_step(world, 
     assert all(torch.equal(critic[k], v) for k, v in _tensors(world.ckpt).items())  # and the critic's
 
 
+def test_a_non_finite_value_stops_through_the_stop_path_with_the_state_from_before_the_step(world, monkeypatch):
+    real = train_ppo.PhaseB.value_pass
+    seen = {"steps": 0}
+
+    def value_pass(self, items):
+        real(self, items)
+        seen["steps"] += 1
+        if seen["steps"] == 2:  # the second step's batch: after one update
+            items[1]["value"][0] = np.nan
+
+    monkeypatch.setattr(train_ppo.PhaseB, "value_pass", value_pass)
+    with pytest.raises(train_opsd.EarlyStopped, match="not finite at 1") as stop:
+        train(world, "b2")
+    info = stop.value.info
+    assert (info["reason"], info["n_nonfinite_values"], info["update_applied"], info["state_step"]) == (
+        "non_finite_values", 1, False, K + 1)
+    assert info["n_nonfinite_advantages"] >= 1  # the NaN spreads back through GAE
+    run = run_path(world, "b2")
+    state = checkpoint.read_state_meta(run / "resume")
+    assert state["step"] == K + 1  # the state after the first step's updates: nothing of the second applied
+    saved, after_first = _tensors(run / "resume" / "policy"), _tensors(run / "adapter_current")
+    assert all(torch.equal(saved[k], after_first[k]) for k in saved)  # what vLLM sampled the second batch with
+    rows = read_rows(run / "metrics.jsonl")
+    assert [r["step"] for r in rows] == [K + 1, K + 2] and rows[-1]["early_stop"]["reason"] == "non_finite_values"
+    assert rows[-1]["alpha"] == 1.0 and phase_b_meta(run)["status"] == "stopped"
+
+
 def test_a_sampler_gap_above_the_threshold_stops_a_ppo_branch_before_any_update(world):
     world.cfg["train"]["sampler_gap_stop"] = 0.05  # the fake engine's log-probs are ~5 nats from the tiny model's
     with pytest.raises(train_opsd.EarlyStopped, match="sampler gap") as stop:
         train(world, "b4")
     assert stop.value.info["reason"] == "sampler_gap" and stop.value.info["state_step"] == K
-    row = read_rows(world.runs / "phaseB" / "b4-s0" / "metrics.jsonl")[-1]
-    assert (row["branch"], row["alpha"], row["early_stop"]["reason"]) == ("b4", 0.5, "sampler_gap")
+    row = read_rows(run_path(world, "b4") / "metrics.jsonl")[-1]
+    assert (row["branch"], row["ramp"], row["alpha"], row["early_stop"]["reason"]) == ("b4", "ramp2", 0.5,
+                                                                                       "sampler_gap")
 
 
 def test_an_interrupted_checkpoint_write_leaves_the_previous_state_loadable(world, monkeypatch):
@@ -714,7 +1133,7 @@ def test_an_interrupted_checkpoint_write_leaves_the_previous_state_loadable(worl
     monkeypatch.setattr(torch, "save", save)
     with pytest.raises(OSError, match="simulated"):
         train(world, "b3")
-    run = world.runs / "phaseB" / "b3-s0"
+    run = run_path(world, "b3")
     assert (run / "resume.tmp").is_dir()  # the half-written state
     assert checkpoint.read_state_meta(run / "resume")["step"] == K + 1  # the previous one, whole
     assert not (run / "resume.tmp").exists()  # cleared when the state was read
@@ -725,6 +1144,7 @@ def test_an_interrupted_checkpoint_write_leaves_the_previous_state_loadable(worl
     timing = runmeta.read_json(run / "timing.json")["phaseB"]
     assert (timing["start_step"], timing["rollouts"], timing["warmup_rollouts"], timing["total_rollouts"]) == (
         K + 1, 4, 8, 16)  # this session made one step; the run's counts include the first session's warm-up
+    assert phase_b_meta(run)["phaseB"]["warmup"]["rollouts"] == 8  # kept from the first session
     world.cfg["run_dir"] = str(world.tmp_path / "straight")
     train(world, "b3")
     straight = read_rows(world.tmp_path / "straight" / "metrics.jsonl")
@@ -740,13 +1160,14 @@ def test_an_interrupted_checkpoint_write_leaves_the_previous_state_loadable(worl
 
 def test_a_run_dir_never_holds_another_branch_seed_or_trunk(world):
     run, _ = train(world, "b2", steps=1)
-    for change in ({"phaseB": {"branch": "b4"}}, {"train": {"seed": 1}}, {"train": {"teacher_thinking": True}}):
+    for change in ({"phaseB": {"branch": "b4"}}, {"train": {"seed": 1}}, {"train": {"teacher_thinking": True}},
+                   {"phaseB": {"ramp_steps": 3}}):
         cfg = copy.deepcopy(world.cfg)
         cfg["phaseB"]["branch"] = "b2"
         cfg["run_dir"] = str(run)
         for section, values in change.items():
             cfg[section].update(values)
-        with pytest.raises(train_opsd.ResumeError, match="holds Phase B branch b2 of trunk van-s0"):
+        with pytest.raises(train_opsd.ResumeError, match=r"holds Phase B branch b2 \(ramp_steps 2\) of trunk van-s0"):
             train_ppo.train(cfg)
 
 
@@ -763,7 +1184,7 @@ def test_a_resume_state_of_another_identity_or_an_incomplete_one_is_refused(worl
     assert resume_point()["step"] == K + 1
     state_file = run / "resume" / "state.json"
     meta = json.loads(state_file.read_text(encoding="utf-8"))
-    for key, value in (("branch", "b4"), ("seed", 1), ("fork_step", 3), ("trunk", "van-s1"),
+    for key, value in (("branch", "b4"), ("ramp_steps", 1), ("seed", 1), ("fork_step", 3), ("trunk", "van-s1"),
                        ("fork_adapter_sha256", "0" * 64), ("fork_state_sha256", "0" * 64), ("critic_source", "fresh"),
                        ("critic_lr", 0.03), ("critic_sha256", "0" * 64), ("pool_fingerprint", "other"),
                        ("config_hash", "0" * 16)):
@@ -795,10 +1216,9 @@ def test_a_resume_in_another_environment_is_refused_unless_allowed(world, monkey
     with pytest.raises(runmeta.EnvChangeError, match=r"torch: 2.8.0\+rocm6.4 -> 2.9.0\+rocm6.4"):
         train(world, "b2", steps=2)
     assert [r["step"] for r in read_rows(run / "metrics.jsonl")] == [K + 1]  # refused before anything ran
-    cfg = copy.deepcopy(world.cfg)
-    cfg["phaseB"].update(branch="b2", steps=2)
+    cfg = configure(world, "b2", steps=2)
     train_ppo.train(cfg, allow_env_change=True)
-    history = runmeta.read_run_meta(run)["stages"]["phaseB"]["resume_history"]
+    history = phase_b_meta(run)["resume_history"]
     assert [h["start_step"] for h in history] == [K, K + 1] and history[0]["env"] == session("2.8.0+rocm6.4")
     assert history[1]["allow_env_change"] and history[1]["env_changes"] == ["torch: 2.8.0+rocm6.4 -> 2.9.0+rocm6.4"]
     assert train_ppo.build_parser().parse_args(["--branch", "b2", "--seed", "0", "--allow_env_change"]).allow_env_change
@@ -822,7 +1242,7 @@ def test_probe64_D_is_measured_on_the_shared_probe_file(world):
     metrics = read_rows(run / "metrics.jsonl")
     assert [r["probe64_D"] is not None for r in metrics] == [True, False]  # with probe_D, at policy step K
     assert metrics[0]["probe64_D"] > 0 and metrics[0]["probe64_D"] != metrics[0]["probe_D"]
-    info = runmeta.read_run_meta(run)["stages"]["phaseB"]["phaseB"]["probe_file"]
+    info = phase_b_meta(run)["phaseB"]["probe_file"]
     assert info["sha256"] == runmeta.file_sha256(path) and info["n_prompts"] == 3
 
 
@@ -848,8 +1268,7 @@ def test_missing_inputs_and_another_trunk_are_refused(world):
     with pytest.raises(train_ppo.TrunkError, match="selection"):
         train(world, "b4")
     train(world, "b1", steps=1)  # b1 needs no critic
-    cfg = copy.deepcopy(world.cfg)
-    cfg["phaseB"]["branch"] = "b1"
+    cfg = configure(world, "b1")
     cfg["train"]["lr"] = 2.0e-3  # not the trunk's settings
     with pytest.raises(train_ppo.TrunkError, match="other Phase A settings"):
         train_ppo.train(cfg)
@@ -857,52 +1276,181 @@ def test_missing_inputs_and_another_trunk_are_refused(world):
                            f"phaseB.trunk_root={world.cfg['phaseB']['trunk_root']}"]) == 2
 
 
+# ------------------------------------------------------------------------------------ the Hub's copy of a run
+
+
+class FakeHubRepo:
+    """An in-memory HF dataset repo behind scripts/hub_sync.py, whose real code runs in process (HfApi's
+    create_repo, repo_info, whoami, file_exists and upload_folder; huggingface_hub.snapshot_download)."""
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+        self.commits: list[dict] = []
+
+    def whoami(self):
+        return {"name": "tester"}
+
+    def create_repo(self, repo_id, **kwargs):
+        pass
+
+    def repo_info(self, repo_id, **kwargs):
+        return SimpleNamespace(private=True)
+
+    def file_exists(self, repo_id, filename, repo_type=None):
+        return filename in self.files
+
+    def upload_folder(self, *, repo_id, repo_type, folder_path, path_in_repo, commit_message, ignore_patterns,
+                      delete_patterns=None, allow_patterns=None):
+        local = {p.relative_to(folder_path).as_posix(): p for p in Path(folder_path).rglob("*") if p.is_file()}
+        added = {rel: p for rel, p in local.items() if not any(fnmatch.fnmatch(rel, pat) for pat in ignore_patterns)
+                 and (allow_patterns is None or any(fnmatch.fnmatch(rel, pat) for pat in allow_patterns))}
+        base, deleted = path_in_repo.strip("/"), []
+        for remote in list(self.files):
+            rel = remote[len(base) + 1:] if remote.startswith(base + "/") else None
+            if rel is not None and rel not in added and any(fnmatch.fnmatch(rel, p) for p in delete_patterns or ()):
+                deleted.append(remote)
+                del self.files[remote]
+        for rel, p in added.items():
+            self.files[f"{base}/{rel}"] = p.read_bytes()
+        self.commits.append({"message": commit_message, "delete_patterns": delete_patterns, "deleted": deleted,
+                             "added": sorted(added)})
+
+    def snapshot_download(self, *, repo_id, repo_type, local_dir, allow_patterns=None):
+        for path, content in self.files.items():
+            if allow_patterns is None or any(fnmatch.fnmatch(path, p) for p in allow_patterns):
+                target = Path(local_dir) / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+        return local_dir
+
+
+def install_fake_hub(monkeypatch) -> tuple[FakeHubRepo, object]:
+    """Every hub_sync.py call of the trainers (train_opsd.Hub and its subclasses) runs in process on a FakeHubRepo."""
+    import huggingface_hub
+
+    hub_sync, repo = load_script("hub_sync"), FakeHubRepo()
+    monkeypatch.setattr(hub_sync, "_api", lambda api=None: repo)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", repo.snapshot_download)
+    monkeypatch.setattr(train_opsd.Hub, "_call", lambda self, action, *extra: hub_sync.main(
+        [action, "--repo", self.repo, *extra]))
+
+    def output(self, action, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = hub_sync.main([action, "--repo", self.repo, *extra])
+        return code, out.getvalue(), err.getvalue()
+
+    monkeypatch.setattr(train_ppo.PhaseBHub, "_output", output)
+    return repo, hub_sync
+
+
+def test_a_fresh_start_over_a_run_the_hub_holds_is_refused_unless_restart_from_k(world, monkeypatch):
+    repo, hub_sync = install_fake_hub(monkeypatch)
+    cfg = configure(world, "b4", steps=1)
+    train_ppo.train(cfg, hf_repo="me/runs")
+    run, prefix = run_path(world, "b4"), "phaseB/b4-ramp2-van-s0"
+    assert {f"{prefix}/resume/state.json", f"{prefix}/metrics.jsonl"} <= set(repo.files)
+    assert phase_b_meta(run)["phaseB"]["hub_copy"] == {"remote_files": [], "restart_from_k": False}
+
+    shutil.rmtree(run)  # another machine: the run dir is not here
+    with pytest.raises(train_ppo.HubCopyError, match="already holds this run") as refused:
+        train_ppo.train(cfg, hf_repo="me/runs")
+    command = f"python scripts/hub_sync.py pull --repo me/runs --path {prefix} --dest {train_opsd._rel(world.runs)}"
+    assert command in str(refused.value) and "--restart_from_k" in str(refused.value)
+    assert not (run / runmeta.RUN_META).exists() and len(repo.commits) == 2  # nothing written, nothing pushed
+    assert issubclass(train_ppo.HubCopyError, train_opsd.ResumeError)  # exit 2
+
+    assert hub_sync.main(command.split()[2:]) == 0  # the command restores the run dir: a rerun resumes
+    train_ppo.train(configure(world, "b4", steps=2), hf_repo="me/runs")
+    assert [r["step"] for r in read_rows(run / "metrics.jsonl")] == [K + 1, K + 2]
+    assert phase_b_meta(run)["phaseB"]["start_step"] == K + 1
+
+    repo.files[f"{prefix}/rollouts/step_0099.parquet"] = b"a stale step"
+    with pytest.raises(train_opsd.ResumeError, match="--restart_from_k starts b4-ramp2-van-s0 over"):
+        train_ppo.train(cfg, hf_repo="me/runs", restart_from_k=True)  # a local resume state: refused
+    shutil.rmtree(run)
+    n = len(repo.commits)
+    train_ppo.train(cfg, hf_repo="me/runs", restart_from_k=True)
+    assert f"{prefix}/rollouts/step_0099.parquet" not in repo.files  # the first push deleted the old run's files
+    assert repo.commits[n]["delete_patterns"] == ["**"] and f"{prefix}/rollouts/step_0099.parquet" in \
+        repo.commits[n]["deleted"]
+    assert all(c["delete_patterns"] is None for c in repo.commits[n + 1:])  # the first push only
+    pbm = phase_b_meta(run)["phaseB"]
+    assert pbm["hub_copy"]["restart_from_k"] and pbm["start_step"] == K
+    assert sorted(pbm["hub_copy"]["remote_files"]) == ["metrics.jsonl", "resume/state.json"]
+    assert phase_b_meta(run)["resume_history"][-1]["restart_from_k"] is True
+
+    del repo.files[f"{prefix}/resume/state.json"]  # outputs, but nothing to resume from
+    shutil.rmtree(run)
+    with pytest.raises(train_ppo.HubCopyError, match="no resume state.*--restart_from_k"):
+        train_ppo.train(cfg, hf_repo="me/runs")
+    parser = train_ppo.build_parser()
+    assert parser.parse_args(["--branch", "b2", "--seed", "0", "--restart_from_k"]).restart_from_k
+
+
 # ----------------------------------------------------------------------------------------------- the pilot
 
 
-def test_the_pilot_runs_its_steps_without_pushing_or_evaluating_and_projects(world, capsys, monkeypatch):
+def test_the_pilot_checks_the_start_evaluates_and_projects_decision_5(world, capsys, monkeypatch):
     pushes = []
     monkeypatch.setattr(train_opsd.Hub, "push", lambda self, *a, **k: pushes.append(self.repo) or 0.0)
-    cfg = copy.deepcopy(world.cfg)
-    cfg["phaseB"].update(branch="b4", steps=40)
+    cfg = configure(world, "b2", steps=40, ramp_steps=10, warmup_rollout_steps=[60, 69])
     cfg["phaseB"]["pilot"]["steps"] = 2
-    cfg["phaseB"]["warmup_rollout_steps"] = [60, 69]
     train_ppo.train(cfg, pilot=True, hours=10.0, hf_repo="me/runs")
-    run = world.runs / "phaseB_pilot" / "b4-s0"
+    run = run_path(world, "b2", ramp=10, pilot=True)
     report = json.loads((run / "pilot_report.json").read_text(encoding="utf-8"))
     rows = read_rows(run / "metrics.jsonl")
-    assert report["steps"] == [K + 1, K + 2] and len(rows) == 2 and world.fakes.evals == []
-    t = sum(r["wall_seconds"] for r in rows) / 2
-    assert report["t_step_s"] == pytest.approx(t)
-    assert report["projected_hours"] == pytest.approx(8 * 40 * t * 1.15 / 3600)
-    fit = min(int(10.0 * 3600 // (8 * t * 1.15)), 60 - K)
-    assert report["largest_n_b"] == (fit if fit >= 30 else None)
+    assert report["steps"] == [K + 1, K + 2] and len(rows) == 2 and report["alpha"] == [0.1, 0.2]
+    assert report["t_step_s"] == pytest.approx(sum(r["wall_seconds"] for r in rows) / 2)
+    assert report["anchors"]["ok"] and report["anchors"]["sideways_critic"]["ok"]
+    assert report["critic_heldout_K"] == rows[0]["critic_heldout_K"] and report["critic_heldout_K"]["critic"] == \
+        "sideways"
+    # the evals: the production one (both sets, mean@4, the last step's adapter), then MATH-500 alone
+    production, math500 = world.fakes.evals
+    assert production["sets"] == ["math500", "gsm8k"] and math500["sets"] == ["math500"]
+    assert production["adapter_path"] == math500["adapter_path"] == run / "adapters" / f"step_{K + 2:04d}"
+    assert production["limit"] is None and math500["limit"] is None and production["samples_per_prompt"] == 4
+    evals = report["evals"]
+    assert evals["limit"] is None and evals["t_eval_s"] >= 0 and evals["math500"]["t_s"] >= 0
+    assert evals["math500"]["generation_s"] == 0.25 and evals["summary"]["gsm8k"]["metric"] == "mean@4"
+    # the projection, from the measured per-phase means
+    times = report["phase_times_s"]
+    assert times == pytest.approx(train_ppo.phase_times(cfg, rows))
+    assert times["t_cb"] == rows[0]["timings"]["ramp_constant"] and times["t_tn"] == rows[1]["timings"][
+        "ramp_constant"]
+    expected = train_ppo.projection(cfg, times, t_eval=evals["t_eval_s"], t_eval16=4 * evals["math500"]["t_s"],
+                                    hours=10.0, pilot_hours=report["pilot_hours"])
+    proj = report["projection"]
+    assert proj["available"] and proj["evals_included"]
+    assert [s["stage"] for s in proj["stages"]] == [s for s, _, _ in train_ppo.STAGE_PLAN]
+    assert [s.get("hours") for s in proj["stages"]] == pytest.approx([s.get("hours") for s in expected["stages"]])
+    assert report["largest_n_b"] == expected["largest_n_b"]
     assert report["C_b"] == rows[0]["C_b"] and report["rho_dev_mean"][0] == 0.0
-    assert report["alpha"] == [0.5, 1.0]  # ramp_steps 2
     gap = (rows[0]["sampler_gap"] + rows[1]["sampler_gap"]) / 2
     assert report["sampler_gap_mean"] == pytest.approx(gap)
     assert report["sampler_gap_stop"] == pytest.approx(max(0.05, 4.0 * gap))  # for configs/phaseB.yaml
     policy, critic = report["adapters"]["policy"], report["adapters"]["critic"]
     assert policy["sha256"] == rollout.adapter_sha256(world.trunk / "fork_step0002" / "adapter")
     assert policy["kl_to_pi_K_at_fork"] == 0.0 and policy["vllm_first_adapter_is_the_fork_file"] is True
-    assert (critic["source"], critic["adapter"], critic["lr"]) == ("fresh", "v", LR)
+    assert (critic["source"], critic["adapter"], critic["lr"]) == ("sideways", "v", LR)
     trip = report["checkpoint_round_trip"]
     assert trip["ok"] and trip["step"] == K + 2 and trip["identity"] == "accepted" and trip["differences"] == []
     assert set(pushes) <= {None}  # no push from a pilot
     out = capsys.readouterr().out
-    for text in ("Phase B pilot", "projected: 8 runs x 40 steps", "C_b", "alpha per step", "policy adapter 'default'",
-                 "critic adapter 'v'", "saved and loaded back through the resume path", ": identical",
-                 "train.sampler_gap_stop", "constraints/rocm-phaseB.txt"):
+    for text in ("Phase B pilot", "anchor 1, pi_K", "anchor 3, the sideways critic", "H2 at K", "evals at step",
+                 "projection (decision 5", "1. the pilot: done", "6. seed 2", "the largest N_B", "C_b",
+                 "alpha per step", "entropy per step", "policy adapter 'default'", "critic adapter 'v'",
+                 "saved and loaded back through the resume path", ": identical", "train.sampler_gap_stop",
+                 "constraints/rocm-phaseB.txt"):
         assert text in out, text
 
 
 def test_a_pilot_stopped_early_still_reports_what_it_measured(world, capsys):
     world.cfg["train"]["sampler_gap_stop"] = 0.05  # the fake engine's gap is ~5 nats: the first step stops
-    cfg = copy.deepcopy(world.cfg)
-    cfg["phaseB"].update(branch="b2", steps=40, warmup_rollout_steps=[60, 69])
+    cfg = configure(world, "b2", steps=40, warmup_rollout_steps=[60, 69])
     with pytest.raises(train_opsd.EarlyStopped):
-        train_ppo.train(cfg, pilot=True)
-    run = world.runs / "phaseB_pilot" / "b2-s0"
+        train_ppo.train(cfg, pilot=True, pilot_eval="none")
+    run = run_path(world, "b2", pilot=True)
     report = json.loads((run / "pilot_report.json").read_text(encoding="utf-8"))
     assert report["stopped"]["reason"] == "sampler_gap" and report["checkpoint_round_trip"] is None
     assert report["sampler_gap_mean"] == pytest.approx(report["stopped"]["value"])
@@ -910,8 +1458,100 @@ def test_a_pilot_stopped_early_still_reports_what_it_measured(world, capsys):
     assert report["alpha"] == [0.5] and report["adapters"]["policy"]["kl_to_pi_K_at_fork"] == 0.0
     assert report["adapters"]["policy"]["vllm_first_adapter_is_the_fork_file"] is True
     assert report["adapters"]["critic"]["source"] == "sideways" and report["C_b"] is None  # stopped before C_b
-    assert runmeta.read_run_meta(run)["stages"]["phaseB"]["pilot_report"]["stopped"]["reason"] == "sampler_gap"
+    assert report["anchors"]["ok"] and report["critic_heldout_K"]["n_prompts"] == 6  # the start's checks ran
+    assert report["evals"] is None and not report["projection"]["available"]
+    assert "did not measure" in report["projection"]["why"]
+    assert phase_b_meta(run)["pilot_report"]["stopped"]["reason"] == "sampler_gap"
     assert "STOPPED: sampler_gap" in capsys.readouterr().out
+
+
+def test_the_pilot_eval_argument():
+    parse = train_ppo.build_parser().parse_args
+    assert parse(["--branch", "b2", "--seed", "0"]).pilot_eval == "full"
+    assert [parse(["--branch", "b2", "--seed", "0", "--pilot_eval", v]).pilot_eval for v in ("none", "full", "50")] == [
+        "none", "full", 50]
+    for bad in ("0", "some"):
+        with pytest.raises(SystemExit):
+            parse(["--branch", "b2", "--seed", "0", "--pilot_eval", bad])
+
+
+# ------------------------------------------------------------------------------------------- the projection
+
+
+def synthetic_rows():
+    """Three pilot steps of the ramp (alpha 0.1, 0.2, 0.3): the first measures C_b and probes."""
+    base = {"generate": 100.0, "grade": 10.0, "save": 4.0, "probe": 0.0, "old_logprobs": 20.0, "values": 8.0,
+            "ramp_constant": 0.0, "teacher": 40.0, "policy_update": 80.0, "critic_update": 30.0}
+    timings = [{**base, "probe": 30.0, "ramp_constant": 60.0}, {**base, "ramp_constant": 12.0, "teacher": 44.0},
+               {**base, "ramp_constant": 14.0, "teacher": 42.0, "save": 7.0}]
+    rows = [{"step": 51 + i, "rollout_step": 50 + i, "alpha": 0.1 * (i + 1), "timings": t, "wall_seconds": 400.0,
+             "probe_D": 0.05 if i == 0 else None, **({"ramp_constant": {"C_b": 1.0}} if i == 0 else {})}
+            for i, t in enumerate(timings)]
+    return rows + [{"step": 54, "rollout_step": 53, "alpha": 0.4, "early_stop": {"reason": "sampler_gap"}}]
+
+
+def test_the_projection_formulas_on_synthetic_timings():
+    cfg = load_config("configs/phaseB.yaml")  # K 50, N_B 50, R 10, 2 epochs, the warm-up's 10 steps, margin 15%
+    times = train_ppo.phase_times(cfg, synthetic_rows())
+    t_gen = 100 + 10 + 5 + 30 / 10  # generate + grade + save (mean of 4, 4, 7) + the probe over probe_every
+    assert times == pytest.approx({"t_gen": t_gen, "t_probe": 30.0, "t_ref": 20.0, "t_val": 8.0, "t_pol": 80.0,
+                                   "t_crit": 30.0, "t_tea": 42.0, "t_cb": 60.0, "t_tn": 13.0, "n_steps": 3,
+                                   "n_ramp_steps": 3})
+    t_eval, t_eval16 = 600.0, 4 * 150.0
+    t_sw = t_gen + 20 + 8 + 80 + 30
+    ramp = 50 * t_sw + 9 * (42 + 13) + 60 + 5 * t_eval  # + its 5 evals (K+10 .. K+50)
+    switch = 50 * t_sw + 5 * t_eval
+    b1 = 50 * (t_gen + 20 + 42 / 2 + 80 / 2) + 6 * t_eval  # its fork eval too
+    b3 = ramp + 10 * (t_gen + 30 / 2)
+
+    def h(seconds):
+        return seconds * 1.15 / 3600
+
+    primary, sw, seed2 = h(2 * (b1 + 2 * ramp + b3)), h(4 * switch), h(2 * ramp + 2 * switch + b3 + b1)
+    finals, finals2 = h((2 * 12 + 2 + 1) * t_eval16), h((2 * 6 + 1) * t_eval16)
+    hours = h(t_eval) + primary + sw + finals + seed2 / 2  # room for the first stages and half of seed 2
+    proj = train_ppo.projection(cfg, times, t_eval=t_eval, t_eval16=t_eval16, hours=hours, pilot_hours=0.3)
+    stages = {s["stage"]: s for s in proj["stages"]}
+    assert proj["available"] and proj["t_switch_step_s"] == pytest.approx(t_sw)
+    assert [stages[k]["hours"] for k in ("pilot", "base_eval", "primary", "switch", "final_evals")] == pytest.approx(
+        [0.3, h(t_eval), primary, sw, finals])
+    assert stages["seed2"]["hours"] == pytest.approx(seed2) and stages["seed2"]["fits"] is False
+    assert stages["final_evals"]["targets"] == {"runs": 12, "seeds": 2, "base": 1}
+    assert stages["final_evals"]["running_total"] == pytest.approx(h(t_eval) + primary + sw + finals)
+    assert [stages[k]["fits"] for k in ("base_eval", "primary", "switch", "final_evals")] == [True] * 4
+    left = hours - stages["final_evals"]["running_total"]
+    fit, prefix = left, []  # seed 2's runs, in order, while they fit
+    for name, run_hours in stages["seed2"]["runs"].items():
+        if run_hours > fit:
+            break
+        fit, prefix = fit - run_hours, [*prefix, name]
+    assert stages["seed2"]["runs_that_fit"] == prefix and prefix[:2] == ["b2-ramp10-van-s2", "b4-ramp10-van-s2"]
+    assert stages["seed2_final_evals"]["hours"] == 0.0 and stages["seed2_final_evals"]["targets"]["runs"] == 0
+    assert proj["total_hours"] == pytest.approx(stages["final_evals"]["running_total"])
+    everything = train_ppo.projection(cfg, times, t_eval=t_eval, t_eval16=t_eval16, hours=None)
+    assert {k: s["hours"] for k, s in ((s["stage"], s) for s in everything["stages"]) if k != "pilot"} == \
+        pytest.approx({"base_eval": h(t_eval), "primary": primary, "switch": sw, "final_evals": finals,
+                       "seed2": seed2, "seed2_final_evals": finals2})
+
+    def primary_hours(n):
+        evals = len(train_ppo.eval_steps(cfg, n)) * t_eval
+        r = n * t_sw + 9 * (42 + 13) + 60 + evals
+        return h(2 * (n * (t_gen + 20 + 42 / 2 + 80 / 2) + evals + t_eval + 3 * r + 10 * (t_gen + 30 / 2)))
+
+    assert proj["hours_for_min_steps"] == pytest.approx(primary_hours(30))
+    assert proj["largest_n_b"] == max(n for n in range(30, 51) if primary_hours(n) <= hours)
+    tight = train_ppo.projection(cfg, times, t_eval=t_eval, t_eval16=t_eval16, hours=primary_hours(30) * 0.99)
+    assert tight["largest_n_b"] is None
+    without = train_ppo.projection(cfg, times, t_eval=None, t_eval16=None, hours=hours)
+    assert not without["evals_included"] and {s["stage"]: s for s in without["stages"]}["base_eval"]["hours"] == 0.0
+    switch_cfg = load_config("configs/phaseB_switch.yaml")
+    assert "switch pilot cannot estimate b1 or the ramp" in train_ppo.projection(
+        switch_cfg, times, t_eval=t_eval, t_eval16=t_eval16, hours=hours)["why"]
+    b1_cfg = load_config("configs/phaseB.yaml", ["phaseB.branch=b1"])
+    assert "b1 pilot" in train_ppo.projection(b1_cfg, times, t_eval=t_eval, t_eval16=t_eval16, hours=hours)["why"]
+    one_step = train_ppo.phase_times(cfg, synthetic_rows()[:1])
+    assert one_step["t_tn"] is None and "t_tn" in train_ppo.projection(cfg, one_step, t_eval=1.0, t_eval16=1.0,
+                                                                       hours=1.0)["why"]
 
 
 # ---------------------------------------------------------------------------------------- config and pins
@@ -921,29 +1561,40 @@ def test_a_pilot_stopped_early_still_reports_what_it_measured(world, capsys):
 PHASE_B = {("b1", 0): "bfbd79762031976a", ("b2", 0): "0556d6183a15eea6", ("b3", 0): "d38d14e6eb129044",
            ("b4", 0): "0d28a18958f1f87c", ("b1", 1): "50a3d5d6005a860a", ("b2", 1): "57346a9edb287446",
            ("b3", 1): "2bae7bcd3db98f9a", ("b4", 1): "7553d0d2d767e62a"}
+# v1.4: seed 2 (its trunk van-s2 runs with Phase B's Phase A settings), and the switch variant
+PHASE_B_SEED2 = {("b1", 2): "481919e6bf1a8d1c", ("b2", 2): "0b13e5f3d5146301", ("b3", 2): "5433f587763c0059",
+                 ("b4", 2): "1e806bede7877b05"}
+PHASE_B_SWITCH = {("b2", 0): "84c54c089ac377a2", ("b4", 0): "ec7f0282e7ccf9cb", ("b2", 1): "8b9977bbcc9c131b",
+                  ("b4", 1): "e2fb63e6f19dba53", ("b2", 2): "759e31e73dfeb908", ("b4", 2): "9cdc55e3f8e0e5c1"}
+VAN_S2 = "1013129f5a6bb655"  # train_opsd.config_hash of van-s2's Phase A settings (its trunk recorded it)
 
 
 def test_phase_b_continues_the_vanilla_trunks_settings_and_keeps_every_existing_pin():
     from test_config_pins import CRITIC, PHASE_A
 
-    for seed in (0, 1):
+    trunks = {"van-s0": PHASE_A["van-s0"][1], "van-s1": PHASE_A["van-s1"][1], "van-s2": VAN_S2}
+    for seed in (0, 1, 2):
         cfg = load_config("configs/phaseB.yaml", [f"train.seed={seed}"])
         train_ppo.validate_config(cfg)
         part = train_ppo.phase_a_part(cfg)
-        _, chash, chash_v1 = PHASE_A[f"van-s{seed}"]
-        assert (train_opsd.config_hash(part), train_opsd.config_hash_v1(part)) == (chash, chash_v1)
+        assert train_opsd.config_hash(part) == trunks[f"van-s{seed}"]
+        if seed < 2:
+            assert train_opsd.config_hash_v1(part) == PHASE_A[f"van-s{seed}"][2]
         assert train_ppo.trunk_name(cfg) == f"van-s{seed}"
     assert train_critic.config_hash(load_config("configs/critic.yaml")) == CRITIC
-    hashes = {(b, seed): train_ppo.config_hash(load_config("configs/phaseB.yaml", [f"phaseB.branch={b}",
-                                                                                  f"train.seed={seed}"]))
-              for b, seed in PHASE_B}
-    assert hashes == PHASE_B  # the branch and the seed are part of it
+    for config, pins in (("configs/phaseB.yaml", {**PHASE_B, **PHASE_B_SEED2}),
+                         ("configs/phaseB_switch.yaml", PHASE_B_SWITCH)):
+        hashes = {(b, seed): train_ppo.config_hash(load_config(config, [f"phaseB.branch={b}", f"train.seed={seed}"]))
+                  for b, seed in pins}
+        assert hashes == pins  # the branch, the seed and the variant are part of it
     base = load_config("configs/phaseB.yaml")
-    same = load_config("configs/phaseB.yaml", ["phaseB.steps=30", "phaseB.eval_every=5", "phaseB.pilot.runs=4",
-                                               "engine.gpu_memory_utilization=0.5", "train.micro_batch_tokens=4096"])
+    same = load_config("configs/phaseB.yaml", [
+        "phaseB.steps=30", "phaseB.eval_every=5", "phaseB.pilot.margin=0.3", "engine.gpu_memory_utilization=0.5",
+        "train.micro_batch_tokens=4096", "phaseB.anchors.probe_rel_tol=5.0e-2", "phaseB.anchors.v0_abs_tol=0.1",
+        "phaseB.critic_heldout.bootstrap_replicates=100", "phaseB.final_eval.samples_per_prompt=8"])
     assert train_ppo.config_hash(same) == train_ppo.config_hash(base)  # operational
-    other = load_config("configs/phaseB.yaml", ["phaseB.ppo.clip_eps=0.1"])
-    assert train_ppo.config_hash(other) != train_ppo.config_hash(base)
+    for override in ("phaseB.ppo.clip_eps=0.1", "phaseB.ramp_steps=1"):
+        assert train_ppo.config_hash(load_config("configs/phaseB.yaml", [override])) != train_ppo.config_hash(base)
 
 
 def test_phase_b_config_matches_the_brief_and_refuses_bad_values():
@@ -960,6 +1611,10 @@ def test_phase_b_config_matches_the_brief_and_refuses_bad_values():
                 "micro_batch_tokens", "min_micro_batch_tokens", "window"):
         assert pb["critic"][key] == critic[key], key
     assert pb["fork_step"] == critic["fork_step"]
+    assert pb["anchors"] == {"probe_rel_tol": 2.0e-2, "v0_abs_tol": 2.0e-2}
+    assert pb["critic_heldout"] == {key: critic[key] for key in ("bootstrap_replicates", "bootstrap_seed")}
+    assert pb["final_eval"] == {"samples_per_prompt": 16, "sets": ["math500"], "out_root": "runs/phaseB_final"}
+    assert load_config("configs/phaseB_switch.yaml")["phaseB"] == {**pb, "ramp_steps": 1}  # only the ramp differs
     tc = cfg["train"]
     assert (tc["lr"], tc["warmup_steps"], tc["grad_clip"], tc["prompts_per_step"], tc["rollouts_per_prompt"]) == (
         5.0e-6, 10, 1.0, 32, 4)
@@ -973,9 +1628,18 @@ def test_phase_b_config_matches_the_brief_and_refuses_bad_values():
     for override, match in [("phaseB.steps=51", "must be <= 100"), ("phaseB.branch=b5", "branch"),
                             ("phaseB.ppo.lambda_critic=0.9", "lambda_critic"), ("train.arm=sq", "vanilla"),
                             ("phaseB.critic.window=[0, 50]", "end before"), ("phaseB.ppo.rho_tol=0", "rho_tol"),
-                            ("phaseB.ppo.gamma=0.99", "gamma"), ("phaseB.pilot.gap_stop_factor=0", "gap_stop")]:
+                            ("phaseB.ppo.gamma=0.99", "gamma"), ("phaseB.pilot.gap_stop_factor=0", "gap_stop"),
+                            ("phaseB.anchors.probe_rel_tol=0", "probe_rel_tol"),
+                            ("phaseB.anchors.v0_abs_tol=-1.0", "v0_abs_tol"),
+                            ("phaseB.critic_heldout.bootstrap_replicates=0", "bootstrap_replicates"),
+                            ("phaseB.final_eval.sets=[]", "final_eval.sets"),
+                            ("phaseB.final_eval.samples_per_prompt=0", "samples_per_prompt")]:
         with pytest.raises(ConfigError, match=match):
             train_ppo.validate_config(load_config("configs/phaseB.yaml", [override]))
+    for ramp in (1, 3):
+        with pytest.raises(ConfigError, match="b1 has no ramp"):
+            train_ppo.validate_config(load_config("configs/phaseB.yaml", ["phaseB.branch=b1",
+                                                                          f"phaseB.ramp_steps={ramp}"]))
 
 
 def test_a_trunk_recorded_with_the_old_hash_formula_is_checked_with_it(tmp_path):

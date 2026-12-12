@@ -232,6 +232,16 @@ def ensure_code_sandbox(mode: str | None) -> str:
     return mode
 
 
+def per_problem(examples: Sequence[Mapping]) -> dict[str, tuple[int, int]]:
+    """example_id -> (samples graded correct, samples), under the eval's own grades: one eval's ``examples`` from a
+    quick_eval_*.json (scripts/eval_report.py, scripts/phaseB_report.py)."""
+    out = {}
+    for ex in examples:
+        samples = ex.get("samples") or []
+        out[ex["example_id"]] = (sum(float(s.get("score") or 0.0) >= 1.0 for s in samples), len(samples))
+    return out
+
+
 def summarize_eval(results: Mapping, examples: Mapping | None = None) -> dict:
     """Per eval: metric, score, n, standard error over prompts, truncation rate, throughput.
 

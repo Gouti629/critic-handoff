@@ -1,0 +1,13 @@
+# Phase B's switch variant (v1.4 decision 1, README "Phase B"): alpha = 1 from the first update after K, no ramp. The
+# 10-step ramp of configs/phaseB.yaml stays the primary design for H1-H3 (b1-b4); this variant runs b2 and b4 only.
+# It measures the ramp's effect on b2 (H6: b2-switch > b2-ramp on MATH-500 at K+20 and K+N_B) and whether the ramp
+# masks the critic effect (H7, report-only: b2 - b4 is larger with the switch than with the ramp). Reason: Phase A
+# showed that OPSD lowers MATH-500 here; during the ramp the PPO branches make 8 mostly-OPSD updates per batch (~36
+# OPSD-weighted updates over K..K+10 against b1's 10), and the ramp down-weights the critic term in exactly the steps
+# where the critics differ most. Every other setting is phaseB.yaml's; C_b is never measured and the teacher's logits
+# are never computed. Runs go to runs/phaseB/<branch>-switch-<trunk> (Hub phaseB/<branch>-switch-<trunk>).
+#   python scripts/train_ppo.py --config configs/phaseB_switch.yaml --branch b2 --seed 0 --hf_repo USER/REPO
+base: phaseB.yaml
+
+phaseB:
+  ramp_steps: 1               # hashed: a ramp run's folder or resume state is refused here, and the reverse

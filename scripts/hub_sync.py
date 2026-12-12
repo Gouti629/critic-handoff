@@ -7,10 +7,12 @@
   python scripts/hub_sync.py pull  --repo USER/critic-handoff-runs [--path phase0] [--dest runs]
                                    [--include PATTERN ...]
   python scripts/hub_sync.py check --repo USER/critic-handoff-runs
+  python scripts/hub_sync.py exists --repo USER/critic-handoff-runs --path phaseB/<run> --file metrics.jsonl ...
 
 A local run dir runs/<name> is stored at <name>/ in the repo, so `pull --path <name>` restores runs/<name>.
 Patterns are globs relative to the run dir: --exclude skips local files, --delete removes remote files in the
-same commit, --include pushes or pulls only the matching files.
+same commit, --include pushes or pulls only the matching files. `exists` prints a JSON object {file: true|false}
+for the files (relative to --path) that the repo holds.
 The repo is created private if missing (create_repo(exist_ok=True)); if it already exists and is public,
 uploads are refused. Auth: the HF_TOKEN environment variable or `huggingface-cli login`. `pull` first checks
 that the repo is reachable, so a missing login fails instead of "pulling" nothing.
@@ -19,6 +21,7 @@ that the repo is reachable, so a missing login fails instead of "pulling" nothin
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -109,6 +112,19 @@ def check(repo_id: str, api=None) -> str:
     return user
 
 
+def exists(repo_id: str, path: str, files: Sequence[str], api=None) -> dict[str, bool]:
+    """{file: whether the dataset repo holds <path>/<file>} for each of ``files``. A repo that cannot be read is an
+    error (HubError), never an empty answer: Phase B refuses to start over a run the Hub holds."""
+    api = _api(api)
+    try:
+        api.repo_info(repo_id, repo_type="dataset")
+    except Exception as exc:
+        raise HubError(f"cannot read dataset repo {repo_id} ({type(exc).__name__}: {exc})") from exc
+    base = path.strip("/")
+    return {f: bool(api.file_exists(repo_id, f"{base}/{f.lstrip('/')}" if base else f.lstrip("/"),
+                                    repo_type="dataset")) for f in files}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -131,6 +147,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="glob relative to --path: pull only matching files (repeatable)")
     p_check = sub.add_parser("check", help="verify auth and that the repo is private")
     p_check.add_argument("--repo", required=True)
+    p_exists = sub.add_parser("exists", help="print {file: true|false} for files under --path in the repo")
+    p_exists.add_argument("--repo", required=True)
+    p_exists.add_argument("--path", required=True, help="folder in the repo, e.g. phaseB/b2-ramp10-van-s0")
+    p_exists.add_argument("--file", action="append", required=True, metavar="FILE",
+                          help="file relative to --path (repeatable), e.g. resume/state.json")
     args = parser.parse_args(argv)
 
     try:
@@ -141,6 +162,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "pull":
             local = pull(args.repo, args.path, args.dest, include=args.include)
             print(f"pulled {args.repo}:{args.path or '/'} -> {local}")
+        elif args.action == "exists":
+            print(json.dumps(exists(args.repo, args.path, args.file)))
         else:
             user = check(args.repo)
             print(f"ok: logged in as {user}; {args.repo} is a private dataset repo")

@@ -1,12 +1,14 @@
 # Phase B: the PPO handoff from Phase A's OPSD fork at K (README, "Phase B"). Inherits phaseA.yaml, so the model,
 # LoRA, sampling (T 1.0, top_p 1.0, 2048 tokens, thinking off), pool, prompt order, rollout seeds, grading, the
-# policy's AdamW (lr, betas, eps, weight decay, warmup, clip) and the probes are Phase A's.
+# policy's AdamW (lr, betas, eps, weight decay, warmup, clip) and the probes are Phase A's. This file is the primary
+# design, the 10-step ramp (b1-b4); configs/phaseB_switch.yaml is the switch variant (b2, b4).
 #   python scripts/train_ppo.py --branch b2 --seed 0 [key=value ...] --hf_repo USER/REPO      (rerun to resume)
 #   python scripts/train_ppo.py --branch b2 --seed 0 --pilot --hours 60                       (3-step GPU pilot)
 # Floats need a dot (1.0e-3): YAML 1.1 reads 1e-3 as a string, and the config check rejects it.
 base: phaseA.yaml
 
-run_dir: null                 # null -> <phaseB.out_root>/<branch>-s<seed> (<phaseB.pilot_root>/... with --pilot)
+run_dir: null                 # null -> <phaseB.out_root>/<run name> (<phaseB.pilot_root>/... with --pilot): b1-<trunk>
+                              #   for b1, <branch>-ramp<R>-<trunk> or <branch>-switch-<trunk> for b2-b4 (README)
 
 engine:
   gpu_memory_utilization: 0.30  # AMD MI300X (192 GB): ~58 GB for vLLM, the rest for the base, three adapters, two
@@ -21,11 +23,12 @@ phaseB:
   branch: b2                  # b1 OPSD-continue | b2 PPO + sideways critic | b3 PPO + warm-up critic | b4 PPO + cold critic
   trunk_root: runs/phaseA     # <trunk_root>/<Phase A run name>/fork_step00K0/adapter, probe_set.parquet, run_meta.json
   critic_root: runs/critic    # <critic_root>/<trunk run>/w<lo>-<hi>/lr_<lr>/checkpoints/step_00K0 (b2)
-  out_root: runs/phaseB       # <out_root>/<branch>-s<seed>; Hub phaseB/<branch>-s<seed>
+  out_root: runs/phaseB       # <out_root>/<run name>; Hub phaseB/<run name>
   pilot_root: runs/phaseB_pilot
   fork_step: 50               # K: Phase B's policy step K is the trunk's fork state
   steps: 50                   # N_B: rollout steps K .. K+N_B-1, policy steps K+1 .. K+N_B; K + N_B <= 100
-  ramp_steps: 10              # alpha = min(1, (step - K) / ramp_steps) for the update producing policy step `step`
+  ramp_steps: 10              # alpha = min(1, (step - K) / ramp_steps) for the update producing policy step `step`;
+                              #   1 = the switch variant (configs/phaseB_switch.yaml). b1 runs only with 10
   eval_every: 10              # evaluation.eval_checkpoint every 10 policy steps, and always at K+20 and K+N_B
   eval_always: [20]           # steps after K always evaluated (K+20), besides K+N_B
   warmup_rollout_steps: [100, 109]  # B3's 10 critic-only warm-up steps: these rollout steps' prompts and seeds, which
@@ -52,10 +55,21 @@ phaseB:
     head_init_bias: 0.483     # fresh critics (b3, b4): V starts at the filtered pool's mean p_hat, as critic.yaml
     micro_batch_tokens: 16384 # padded tokens per critic micro-batch (no logits); halved on CUDA OOM, logged
     min_micro_batch_tokens: 1024
-  pilot:                      # --pilot: an end-to-end GPU check before the eight full runs (no Hub push)
+  anchors:                    # hard checks on a fresh start, before any generation (README, "Anchors"). Operational:
+                              #   a false refusal in the pilot can be investigated and the tolerance changed
+    probe_rel_tol: 2.0e-2     # |probe_D of the policy - the trunk's recorded probe_D at K| / recorded: van-s0
+                              #   0.054832, van-s1 0.052679, van-s2 0.043054 (the base model is ~60% off: 0.087)
+    v0_abs_tol: 2.0e-2        # b2: max |V(s_0) - the critic pipeline's A100 V(s_0)| over its 200 held-out prompts
+  critic_heldout:             # H2: the critic's EV at K on the critic pipeline's held-out targets (operational)
+    bootstrap_replicates: 10000  # percentile bootstrap over prompts, as configs/critic.yaml
+    bootstrap_seed: 0
+  final_eval:                 # scripts/eval_final.py (operational): MATH-500 at mean@16 (v1.4 decision 3)
+    samples_per_prompt: 16
+    sets: [math500]
+    out_root: runs/phaseB_final  # evals_final.jsonl and <target>/quick_eval_*.json; Hub phaseB_final/
+  pilot:                      # --pilot: an end-to-end GPU check before the full runs (no Hub push)
     steps: 3                  # rollout steps K .. K+2
-    runs: 8                   # 4 branches x 2 trunk seeds: the projection's run count
-    margin: 0.15              # the projection's safety margin on the measured step time
+    margin: 0.15              # the projection's safety margin on every stage's hours
     min_steps: 30             # the smallest N_B worth running: the largest N_B >= 30 that fits --hours is printed
     gap_stop_floor: 0.05      # the pilot prints train.sampler_gap_stop = max(0.05, 4.0 x its mean sampler_gap):
     gap_stop_factor: 4.0      #   never below Phase A's stop, and 4x above the baseline the MI300X shows
