@@ -12,7 +12,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("safetensors")
 
 from conftest import ROOT, FakeGradingPool, load_script  # noqa: E402
-from critic_handoff import data, evaluation, grading, rollout, runmeta, train_opsd  # noqa: E402
+from critic_handoff import data, evaluation, grading, rollout, runmeta, train_opsd, train_ppo  # noqa: E402
 from critic_handoff.config import load_config  # noqa: E402
 
 eval_final = load_script("eval_final")
@@ -30,18 +30,31 @@ def write_adapter(path: Path, value: float) -> str:
 
 
 def write_run(out_root: Path, name: str, *, branch: str, ramp: int, n_b: int, fork_sha: str,
-              status: str = "done") -> Path:
+              status: str = "done", stop: tuple[str, int] | None = None) -> Path:
     """A Phase B run as eval_final reads it: run_meta (status, K, N_B, the fork adapter's sha256), metrics rows with
-    the sha256 of each adapter saved, and the adapters at K+20 and K+N_B."""
+    the sha256 of each adapter saved, and the adapters at K+20 and K+N_B that it reached. ``stop`` (reason, state_step):
+    a stopped run, its stop recorded as train_ppo records it (a non-finite one with its saved policy)."""
     run = out_root / name
+    run.mkdir(parents=True, exist_ok=True)
     rows = [{"step": K + 1, "adapter_sha256": None}]
     for step in sorted({K + 20, K + n_b}):
-        rows.append({"step": step, "adapter_sha256": write_adapter(run / "adapters" / f"step_{step:04d}",
-                                                                   step + len(name))})
+        if stop is None or step <= stop[1]:
+            rows.append({"step": step, "adapter_sha256": write_adapter(run / "adapters" / f"step_{step:04d}",
+                                                                       step + len(name))})
     data.append_jsonl(run / "metrics.jsonl", rows)
-    runmeta.write_stage_meta(run, {"stage": "phaseB", "status": status, "phaseB": {
+    meta = {"stage": "phaseB", "status": status, "phaseB": {
         "branch": branch, "ramp_steps": ramp, "fork_step": K, "steps": n_b, "pilot": False,
-        "fork_adapter_sha256": fork_sha}})
+        "fork_adapter_sha256": fork_sha}}
+    if stop is not None:
+        reason, state_step = stop
+        meta.update(status="stopped", early_stop={"reason": reason, "step": state_step + 1, "state_step": state_step,
+                                                  "update_applied": False})
+        if reason in train_ppo.NON_FINITE_REASONS:
+            path = f"adapters/step_{state_step:04d}"
+            sha = (rollout.adapter_sha256(run / path) if (run / path / "adapter_model.safetensors").is_file()
+                   else write_adapter(run / path, 1000.0 + state_step))
+            meta["early_stop"]["policy"] = {"path": path, "step": state_step, "sha256": sha}
+    runmeta.write_stage_meta(run, meta)
     return run
 
 
@@ -87,11 +100,13 @@ def test_the_targets_are_the_base_pi_k_and_each_done_runs_adapters_at_k_plus_20_
     assert [t["target"] for t in plan["targets"]] == EXPECTED and world.calls == []
     targets = {t["target"]: t for t in plan["targets"]}
     b2 = targets["b2-ramp10-van-s0/step_0090"]  # N_B from the run's run_meta: 40, not phaseB.steps
-    assert (b2["point"], b2["n_b"], b2["variant"], b2["branch"], b2["seed"]) == ("K+N_B", 40, "ramp10", "b2", 0)
-    assert targets["b4-switch-van-s0/step_0070"]["point"] == "K+20"
+    assert (b2["points"], b2["n_b"], b2["variant"], b2["branch"], b2["seed"]) == ({"K+N_B": 90}, 40, "ramp10", "b2", 0)
+    assert targets["b4-switch-van-s0/step_0070"]["points"] == {"K+20": 70}
+    assert not any(t["carried_forward"] for t in targets.values())
     assert targets["b1-van-s0/step_0100"]["variant"] is None
     assert Path(targets["pi_K/van-s0"]["adapter"]).as_posix().endswith("van-s0/fork_step0050/adapter")
     assert targets["pi_K/van-s0"]["expected_sha256"] == world.fork_sha and targets["base"]["adapter"] is None
+    assert targets["pi_K/van-s0"]["points"] == {"K": 50}
     assert sorted(plan["left_out"]) == ["b2-switch-van-s0: not found", "b3-ramp10-van-s0: not done (status 'running')",
                                         "b3-switch-van-s0: not found", "b4-ramp10-van-s0: not found"]
     assert "b2-ramp10-van-s0/step_0090" in capsys.readouterr().out
@@ -169,3 +184,45 @@ def test_standard_evaluates_the_base_model_with_the_production_eval(world):
     eval_final.run(world.cfg, seeds=[0], standard=False, dry_run=True)  # base@standard does not stand for base
     eval_final.run(world.cfg, seeds=[0])
     assert world.calls[1]["output_dir"] == world.final / "base" and world.calls[1]["samples"] == 16
+
+
+def test_an_unstable_run_is_evaluated_with_its_stopped_policy_carried_forward(world, capsys):
+    """b3 stopped for a non-finite value at policy step 65 (before K+20): its stopped policy stands for both points.
+    b4 stopped for one at step 80: K+20 is its own adapter, K+N_B the stopped policy. b2-switch stopped for the sampler
+    gap: fixed and resumed, so it is noted and not evaluated."""
+    write_run(world.out, "b3-ramp10-van-s0", branch="b3", ramp=10, n_b=50, fork_sha=world.fork_sha,
+              stop=("non_finite_values", 65))
+    write_run(world.out, "b4-ramp10-van-s0", branch="b4", ramp=10, n_b=50, fork_sha=world.fork_sha,
+              stop=("non_finite", 80))
+    write_run(world.out, "b2-switch-van-s0", branch="b2", ramp=1, n_b=50, fork_sha=world.fork_sha,
+              stop=("sampler_gap", 57))
+    plan = eval_final.run(world.cfg, seeds=[0], dry_run=True)
+    targets = {t["target"]: t for t in plan["targets"]}
+    b3 = targets["b3-ramp10-van-s0/step_0065"]
+    assert (b3["points"], b3["carried_forward"], b3["stopped_at"], b3["stop_reason"]) == (
+        {"K+20": 70, "K+N_B": 100}, True, 65, "non_finite_values")
+    assert b3["adapter"].endswith("step_0065") and "early_stop.policy.sha256" in b3["recorded_in"]
+    b4_70, b4_80 = targets["b4-ramp10-van-s0/step_0070"], targets["b4-ramp10-van-s0/step_0080"]
+    assert (b4_70["points"], b4_70["carried_forward"]) == ({"K+20": 70}, False)  # it reached K+20
+    assert (b4_80["points"], b4_80["carried_forward"], b4_80["stopped_at"]) == ({"K+N_B": 100}, True, 80)
+    assert not any(t.startswith("b2-switch") for t in targets)
+    assert "b2-switch-van-s0: stopped for sampler_gap at policy step 58: fix and resume" in plan["left_out"]
+    out = capsys.readouterr().out  # --dry_run lists both
+    assert "b3-ramp10-van-s0/step_0065" in out and "carried forward: stopped at policy step 65" in out
+    assert "left out\tb2-switch-van-s0: stopped for sampler_gap" in out
+    eval_final.run(world.cfg, seeds=[0])
+    rows = {r["target"]: r for r in train_opsd.read_rows(world.final / "evals_final.jsonl")}
+    row = rows["b3-ramp10-van-s0/step_0065"]
+    assert (row["carried_forward"], row["stopped_at"], row["stop_reason"], row["points"]) == (
+        True, 65, "non_finite_values", {"K+20": 70, "K+N_B": 100})
+    assert row["adapter_sha256"] == rollout.adapter_sha256(world.out / "b3-ramp10-van-s0" / "adapters" / "step_0065")
+    assert rows["b4-ramp10-van-s0/step_0070"]["carried_forward"] is False
+
+
+def test_a_stopped_policy_that_is_not_the_one_its_stop_recorded_is_refused(world):
+    run = write_run(world.out, "b3-ramp10-van-s0", branch="b3", ramp=10, n_b=50, fork_sha=world.fork_sha,
+                    stop=("non_finite_values", 65))
+    write_adapter(run / "adapters" / "step_0065", -7.0)  # other weights than the stop saved
+    with pytest.raises(eval_final.FinalEvalError, match="b3-ramp10-van-s0/step_0065: .*early_stop.policy.sha256"):
+        eval_final.run(world.cfg, seeds=[0])
+    assert world.calls == []

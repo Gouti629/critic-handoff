@@ -1,34 +1,63 @@
 #!/usr/bin/env python
-"""Phase B's pre-registered analysis (v1.4), written before the data. Report only: it reads evals and writes a report.
+"""Phase B's pre-registered analysis (v1.4, v1.5), written before the data. Report only: it reads evals and writes.
 
   python scripts/phaseB_report.py [--seeds 0 1 2] [--config configs/phaseB.yaml] [--out DIR]
 
 Inputs (local; pull them first, README): <final_eval.out_root>/evals_final.jsonl and its per-problem results (MATH-500
-at mean@16, scripts/eval_final.py); else each run's own mean@4 evals (<run>/evals.jsonl, eval/step_XXXX/) and the
-base model's production eval (evals_final.jsonl's base@standard). Every seed that has a comparison's targets is pooled
-(the seeds that complete): the comparison uses mean@16 when all of them have every target at mean@16, else mean@4 when
-all of them have that, and records which ("metric"); a seed left out is noted.
+at mean@16, scripts/eval_final.py); else the runs' own mean@4 evals (<run>/evals.jsonl, eval/step_XXXX/) and the base
+model's production eval (evals_final.jsonl's base@standard). The targets:
+  base         the base model ("base"; at mean@4, "base@standard")
+  pi_K         per seed, the trunk's fork policy ("pi_K/<trunk>"; at mean@4, b1's own eval at step K): the same scores
+               at every point
+  b1 .. b4, b2switch, b4switch    each run at K+20 (K + phaseB.eval_always) and K+N_B (its own N_B). An unstable run
+               (stopped for a non-finite reason, train_ppo.NON_FINITE_REASONS) enters every comparison with its last
+               policy carried forward to the points it did not reach, and every entry that used one is marked
+Every seed that has a comparison's targets is pooled (the seeds that complete): the comparison uses mean@16 when all of
+them have every target at mean@16, else mean@4 when all of them have that, and records which ("metric"); a seed left
+out is noted. Within a seed, a comparison's runs must stand for the same policy step at its point (the same K+N_B):
+mixing N_B is a ValueError, never a silent comparison of step 100 with step 90.
 
-At K+20 (K + phaseB.eval_always) and K+N_B (each run's own N_B), on MATH-500:
-  accuracy    each run's mean@k accuracy, per seed and pooled (the per-problem mean over seeds, then over problems)
+On MATH-500, accuracies as fractions:
+  accuracy    each target's mean@k accuracy, per seed and pooled (the per-problem mean over seeds, then over problems)
   contrasts   the mean over problems of a per-problem difference, with a paired percentile bootstrap over problems
-              (--replicates 10000, --seed 0, 95%; problems in sorted id order), per seed and pooled (the
-              per-problem difference averaged over the seeds that have every target):
-                H1-H3 (primary, ramp)   b2 - b4, b2 - b3, b2 - b1, b2 - base
-                H6                      b2switch - b2ramp, b4switch - b4ramp
-                H7 (report-only)        (b2 - b4)switch - (b2 - b4)ramp
-  H2          EV(b2) - EV(b3) of the critics at K on the held-out prompts (each run's critic_heldout_K.parquet: the
+              (--replicates 10000, --seed 0, 95%; problems in sorted id order), per seed and pooled (the per-problem
+              difference averaged over the seeds), the SD of the per-seed estimates (seed_sd) and whether their signs
+              agree (signs_agree):
+                Q             b2 - pi_K
+                H1            b2 - b4
+                H2            b2 - b3
+                H3            b2 - b1, b1 - pi_K
+                H6            b2switch - b2ramp
+                report-only   (b2 - b4)switch - (b2 - b4)ramp (H7), pi_K - base, b3/b4/b2switch/b4switch - pi_K,
+                              b4switch - b4ramp, b2 - base
+  H2 (EV)     EV(b2) - EV(b3) of the critics at K on the held-out prompts (each run's critic_heldout_K.parquet: the
               same pi_K targets): a paired bootstrap over prompts (in sorted id order), per seed and pooled (the mean
               over seeds of the per-seed difference, every seed resampled with the same prompts)
-Writes <out>/report.json and <out>/report.md (default <final_eval.out_root>/report/).
+Claims (v1.5, phaseB.analysis), each part met (true), not met (false) or null (a target is missing); a hypothesis's
+verdict needs every part at every point:
+  superiority "A > B at P"           the pooled 95% CI's lower bound > 0, and (require_sign_agreement) every seed that
+                                     has the targets has an estimate > 0
+  non-inferiority "A >= B within m"  the pooled lower bound > -m, and (require_sign_agreement) every such seed's
+                                     estimate > -m
+  Q   b2 > pi_K at K+N_B
+  H1  b2 > b4 at K+20 and at K+N_B
+  H2  EV(b2) >= EV(b3) within ev_margin (the held-out prompts); b2 >= b3 within accuracy_margin at K+20 and at K+N_B
+  H3  b2 > b1 at K+N_B; b1 is not above pi_K at K+N_B (the pooled CI of b1 - pi_K does not lie entirely above 0)
+  H6  b2switch > b2ramp at K+20 and at K+N_B
+Also every stop, per branch (run, step, reason: a non-finite stop is carried forward, any other is fixed and resumed),
+and CRN at K: per seed, each run's and pilot's rollout_sha and prompt_ids_sha at rollout step K (scripts/crn_check.py's
+step_hashes), identical or the groups that differ.
+Writes <out>/report.json and <out>/report.md, the claims first (default <final_eval.out_root>/report/).
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -41,27 +70,53 @@ logger = logging.getLogger("phaseB_report")
 
 EVAL = "math500"
 METRICS = ("mean@16", "mean@4")  # in order of preference
-BASE = "base"
-# run labels: (branch, kind); "base" is the base model
+BASE, PI_K = "base", "pi_K"
+LAST = "K+N_B"
+# run labels: (branch, kind)
 RUNS = {"b1": ("b1", "ramp"), "b2": ("b2", "ramp"), "b3": ("b3", "ramp"), "b4": ("b4", "ramp"),
         "b2switch": ("b2", "switch"), "b4switch": ("b4", "switch")}
+REPORT_ONLY = "report-only"
 # contrast name -> (group, [(weight, label)]): the per-problem difference sum_j weight_j x score(label_j)
 CONTRASTS = {
-    "b2 - b4": ("H1-H3 (primary, ramp)", [(1, "b2"), (-1, "b4")]),
-    "b2 - b3": ("H1-H3 (primary, ramp)", [(1, "b2"), (-1, "b3")]),
-    "b2 - b1": ("H1-H3 (primary, ramp)", [(1, "b2"), (-1, "b1")]),
-    "b2 - base": ("H1-H3 (primary, ramp)", [(1, "b2"), (-1, BASE)]),
+    "b2 - pi_K": ("Q", [(1, "b2"), (-1, PI_K)]),
+    "b2 - b4": ("H1", [(1, "b2"), (-1, "b4")]),
+    "b2 - b3": ("H2", [(1, "b2"), (-1, "b3")]),
+    "b2 - b1": ("H3", [(1, "b2"), (-1, "b1")]),
+    "b1 - pi_K": ("H3", [(1, "b1"), (-1, PI_K)]),
     "b2switch - b2ramp": ("H6", [(1, "b2switch"), (-1, "b2")]),
-    "b4switch - b4ramp": ("H6", [(1, "b4switch"), (-1, "b4")]),
-    "(b2 - b4)switch - (b2 - b4)ramp": ("H7 (report-only)", [(1, "b2switch"), (-1, "b4switch"), (-1, "b2"),
-                                                             (1, "b4")]),
+    "(b2 - b4)switch - (b2 - b4)ramp": (f"{REPORT_ONLY} (H7)", [(1, "b2switch"), (-1, "b4switch"), (-1, "b2"),
+                                                               (1, "b4")]),
+    "pi_K - base": (REPORT_ONLY, [(1, PI_K), (-1, BASE)]),
+    "b3 - pi_K": (REPORT_ONLY, [(1, "b3"), (-1, PI_K)]),
+    "b4 - pi_K": (REPORT_ONLY, [(1, "b4"), (-1, PI_K)]),
+    "b2switch - pi_K": (REPORT_ONLY, [(1, "b2switch"), (-1, PI_K)]),
+    "b4switch - pi_K": (REPORT_ONLY, [(1, "b4switch"), (-1, PI_K)]),
+    "b4switch - b4ramp": (REPORT_ONLY, [(1, "b4switch"), (-1, "b4")]),
+    "b2 - base": (REPORT_ONLY, [(1, "b2"), (-1, BASE)]),
 }
-LAST = "K+N_B"
+H2_EV = "EV(b2) - EV(b3)"
+# hypothesis -> its parts (rule, comparison, point): the pre-registered claims (v1.5); margins from phaseB.analysis
+CLAIMS = {
+    "Q": [("superiority", "b2 - pi_K", LAST)],
+    "H1": [("superiority", "b2 - b4", "K+20"), ("superiority", "b2 - b4", LAST)],
+    "H2": [("non_inferiority_ev", H2_EV, None), ("non_inferiority", "b2 - b3", "K+20"),
+           ("non_inferiority", "b2 - b3", LAST)],
+    "H3": [("superiority", "b2 - b1", LAST), ("not_above", "b1 - pi_K", LAST)],
+    "H6": [("superiority", "b2switch - b2ramp", "K+20"), ("superiority", "b2switch - b2ramp", LAST)],
+}
 
 
 def points(cfg: Mapping) -> list[str]:
     """The analysis points: K + each of phaseB.eval_always (K+20), and K+N_B."""
     return [*(f"K+{a}" for a in cfg["phaseB"]["eval_always"]), LAST]
+
+
+def _script(name: str):
+    """Another script of scripts/ as a module (scripts/ is not a package)."""
+    spec = importlib.util.spec_from_file_location(f"_phaseB_report_{name}", Path(__file__).with_name(f"{name}.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 # ------------------------------------------------------------------------------------------------- inputs
@@ -85,6 +140,26 @@ def run_name(cfg: Mapping, label: str, seed: int) -> str:
     return train_ppo.plan_name(cfg, branch, kind, seed)
 
 
+def trunk_of(cfg: Mapping, seed: int) -> str:
+    return train_ppo.trunk_name({**cfg, "train": {**cfg["train"], "seed": seed}})
+
+
+def stage_meta(run_dir: Path) -> dict:
+    return (runmeta.read_run_meta(run_dir).get("stages") or {}).get(train_ppo.STAGE) or {}
+
+
+@dataclass
+class Scored:
+    """One target's per-problem scores, where they come from, and for a run which policy step stands for which."""
+
+    scores: dict[str, float]
+    source: str
+    run: str | None = None
+    step: int | None = None  # the policy step evaluated
+    stands_for: int | None = None  # the point's step for this run (its own K + 20, K + N_B)
+    carried_forward: bool = False  # an unstable run's stopped policy, standing for a later step
+
+
 class Scores:
     """Per-problem MATH-500 scores of every target, by (label, seed, point, metric): evals_final.jsonl (mean@16, and
     base@standard at mean@4) and the runs' own evals.jsonl (mean@4)."""
@@ -95,58 +170,75 @@ class Scores:
         self.out_root = resolve_path(cfg["phaseB"]["out_root"])
         self.final = train_opsd.read_rows(self.final_root / "evals_final.jsonl")
         self.cache: dict = {}
-        self.sources: dict = {}
 
-    def _final(self, target_id: str, metric: str) -> dict | None:
-        rows = [r for r in self.final if r.get("target") == target_id and metric_of(r) == metric
-                and EVAL in ((r.get("settings") or {}).get("sets") or [EVAL]) and r.get("results_file")]
-        if not rows:
+    def _final_rows(self, metric: str, **match) -> list[dict]:
+        return [r for r in self.final if r.get("results_file") and metric_of(r) == metric
+                and EVAL in ((r.get("settings") or {}).get("sets") or [EVAL])
+                and all(r.get(k) == v for k, v in match.items())]
+
+    def _scored(self, path: Path, **fields) -> Scored:
+        return Scored(problem_scores(path), train_opsd._rel(path), **fields)
+
+    def run_plan(self, name: str) -> dict[str, tuple[int, int]] | None:
+        """{point: (the step it stands for, the policy step evaluated)} of a done or unstable run, from its run_meta
+        (an unstable run's policy at a point it did not reach: the one its stop saved); None otherwise."""
+        stage = stage_meta(self.out_root / name)
+        pb, stop = stage.get(train_ppo.STAGE) or {}, stage.get("early_stop") or {}
+        if not stage or pb.get("pilot"):
             return None
-        path = self.final_root / rows[-1]["results_file"]
-        self.sources[(target_id, metric)] = train_opsd._rel(path)
-        return problem_scores(path)
+        if stage.get("status") == "done":
+            stopped_at = None
+        elif stage.get("status") == "stopped" and stop.get("reason") in train_ppo.NON_FINITE_REASONS:
+            stopped_at = int(stop["state_step"])
+        else:
+            return None
+        K, n_b = int(pb["fork_step"]), int(pb["steps"])
+        out = {f"K+{a}": K + a for a in self.cfg["phaseB"]["eval_always"] if a <= n_b}
+        out[LAST] = K + n_b
+        return {p: (s, s if stopped_at is None or stopped_at >= s else stopped_at) for p, s in out.items()}
 
-    def _own(self, name: str, step: int, metric: str) -> dict | None:
+    def own_eval(self, name: str, step: int, metric: str) -> Path | None:
+        """A run's own eval of policy step ``step`` at ``metric`` (its evals.jsonl): the results file."""
         run_dir = self.out_root / name
         rows = [r for r in train_opsd.read_rows(run_dir / train_opsd.EVALS) if r.get("step") == step
                 and r.get("results_file") and (r.get("evals") or {}).get(EVAL, {}).get("metric") == metric]
-        if not rows:
-            return None
-        path = run_dir / rows[-1]["results_file"]
-        self.sources[(f"{name}/{train_opsd.step_name(step)}", metric)] = train_opsd._rel(path)
-        return problem_scores(path)
+        return run_dir / rows[-1]["results_file"] if rows else None
 
-    def steps(self, label: str, seed: int) -> dict[str, int] | None:
-        """{point: policy step} of a done run (K + each of eval_always up to N_B, K+N_B), its K and N_B from what
-        eval_final recorded, else from the run's run_meta; None for a run that is not here or not done."""
-        name = run_name(self.cfg, label, seed)
-        rows = [r for r in self.final if r.get("run") == name and r.get("fork_step") is not None]
-        if rows:
-            K, n_b = int(rows[-1]["fork_step"]), int(rows[-1]["n_b"])
-        else:
-            stage = (runmeta.read_run_meta(self.out_root / name).get("stages") or {}).get(train_ppo.STAGE) or {}
-            pb = stage.get(train_ppo.STAGE) or {}
-            if stage.get("status") != "done" or pb.get("pilot"):
-                return None
-            K, n_b = int(pb["fork_step"]), int(pb["steps"])
-        out = {f"K+{a}": K + a for a in self.cfg["phaseB"]["eval_always"] if a <= n_b}
-        return {**out, LAST: K + n_b}
-
-    def get(self, label: str, seed: int | None, point: str | None, metric: str) -> dict | None:
+    def get(self, label: str, seed: int | None, point: str | None, metric: str) -> Scored | None:
         key = (label, seed, point, metric)
         if key not in self.cache:
             self.cache[key] = self._load(label, seed, point, metric)
         return self.cache[key]
 
-    def _load(self, label: str, seed: int | None, point: str | None, metric: str) -> dict | None:
+    def _load(self, label: str, seed: int | None, point: str | None, metric: str) -> Scored | None:
         if label == BASE:
-            return self._final("base", metric) if metric == METRICS[0] else self._final("base@standard", metric)
-        steps = self.steps(label, seed) or {}
-        if point not in steps:
-            return None
+            rows = self._final_rows(metric, target="base" if metric == METRICS[0] else "base@standard")
+            return self._scored(self.final_root / rows[-1]["results_file"]) if rows else None
+        if label == PI_K:  # the same at every point
+            if metric == METRICS[0]:
+                rows = self._final_rows(metric, target=f"pi_K/{trunk_of(self.cfg, seed)}")
+                return self._scored(self.final_root / rows[-1]["results_file"]) if rows else None
+            b1 = run_name(self.cfg, "b1", seed)
+            K = (stage_meta(self.out_root / b1).get(train_ppo.STAGE) or {}).get("fork_step",
+                                                                               self.cfg["phaseB"]["fork_step"])
+            path = self.own_eval(b1, int(K), metric)
+            return self._scored(path) if path else None
         name = run_name(self.cfg, label, seed)
-        found = self._final(f"{name}/{train_opsd.step_name(steps[point])}", metric)
-        return found if found is not None else self._own(name, steps[point], metric)
+        if metric == METRICS[0]:
+            rows = [r for r in self._final_rows(metric, run=name) if point in (r.get("points") or {})]
+            if not rows:
+                return None
+            r = rows[-1]
+            stands_for = int(r["points"][point])
+            return self._scored(self.final_root / r["results_file"], run=name, step=int(r["step"]),
+                                stands_for=stands_for, carried_forward=int(r["step"]) < stands_for)
+        plan = self.run_plan(name) or {}
+        if point not in plan:
+            return None
+        stands_for, policy = plan[point]
+        path = self.own_eval(name, policy, metric)
+        return self._scored(path, run=name, step=policy, stands_for=stands_for,
+                            carried_forward=policy < stands_for) if path else None
 
 
 # --------------------------------------------------------------------------------------------- statistics
@@ -176,42 +268,70 @@ def pick(seeds: Sequence[int], load: Callable[[int, str], object | None]) -> tup
     return m, found[m], f"seeds {sorted(complete - set(found[m]))} have every target only at another metric: left out"
 
 
+def seed_spread(estimates: Sequence[float]) -> dict:
+    """seed_sd (the sample SD of the per-seed estimates; null with one seed) and signs_agree (every estimate > 0, or
+    every one < 0; null with one seed)."""
+    if len(estimates) < 2:
+        return {"seed_sd": None, "signs_agree": None}
+    return {"seed_sd": float(np.std(estimates, ddof=1)),
+            "signs_agree": all(e > 0 for e in estimates) or all(e < 0 for e in estimates)}
+
+
+def check_same_step(terms: Sequence[tuple[int, str]], got: Sequence[Scored], seed: int, point: str) -> None:
+    """Within a seed, a comparison's runs must stand for the same policy step at the point (base and pi_K aside)."""
+    runs = [(g.run, g.stands_for) for (_, label), g in zip(terms, got) if label in RUNS]
+    if len({step for _, step in runs}) > 1:
+        raise ValueError(f"seed {seed}, {point}: the runs of a comparison stand for different policy steps: "
+                         f"{', '.join(f'{run} at step {step}' for run, step in runs)}. Every run of a seed must have "
+                         "the same N_B (phaseB.steps): step 100 is never compared with step 90")
+
+
 def contrast(terms: Sequence[tuple[int, str]], scores: Scores, seeds: Sequence[int], point: str,
              replicates: int, seed: int) -> dict:
-    """One contrast at one point (module docstring): per seed and pooled, with the metric pick chose."""
+    """One contrast at one point (module docstring): per seed and pooled, with the metric pick chose, the spread over
+    seeds, and the carried-forward targets it used."""
 
     def load(s: int, metric: str):
-        maps = [scores.get(label, s, point, metric) for _, label in terms]
-        return maps if all(m is not None for m in maps) else None
+        got = [scores.get(label, s, point, metric) for _, label in terms]
+        return got if all(g is not None for g in got) else None
 
     metric, found, note = pick(seeds, load)
-    out: dict = {"metric": metric, "per_seed": {}, "pooled": None, **({"note": note} if note else {})}
+    out: dict = {"metric": metric, "per_seed": {}, "pooled": None, "seed_sd": None, "signs_agree": None,
+                 "carried_forward": [], **({"note": note} if note else {})}
     if not found:
         return out
     weights = np.array([w for w, _ in terms], dtype=np.float64)
-    per_seed = {s: _aligned(maps, f"seed {s} {point}") for s, maps in found.items()}
 
     def summary(d: np.ndarray) -> dict:
         ci = stats.bootstrap_ci(stats.mean_rows, (d,), replicates, seed)
         return {"estimate": float(d.mean()), "ci": [ci["low"], ci["high"]], "n_problems": int(d.size)}
 
-    for s, (_, x) in per_seed.items():
-        out["per_seed"][str(s)] = summary(weights @ x)
-    _aligned([dict.fromkeys(ids, 0.0) for ids, _ in per_seed.values()], f"{point}, across seeds")
-    pooled = np.mean([weights @ x for _, x in per_seed.values()], axis=0)
-    out["pooled"] = {**summary(pooled), "seeds": sorted(per_seed)}
+    diffs, problem_sets = [], []
+    for s, got in found.items():
+        check_same_step(terms, got, s, point)
+        ids, x = _aligned([g.scores for g in got], f"seed {s} {point}")
+        d = weights @ x
+        carried = [f"{g.run}: step {g.step} for {g.stands_for}" for g in got if g.carried_forward]
+        out["per_seed"][str(s)] = {**summary(d), **({"carried_forward": carried} if carried else {})}
+        out["carried_forward"] += [f"seed {s}, {c}" for c in carried]
+        diffs.append(d)
+        problem_sets.append(dict.fromkeys(ids, 0.0))
+    _aligned(problem_sets, f"{point}, across seeds")
+    out["pooled"] = {**summary(np.mean(diffs, axis=0)), "seeds": sorted(found)}
+    out.update(seed_spread([e["estimate"] for e in out["per_seed"].values()]))
     return out
 
 
-def accuracy(scores: Scores, label: str, seeds: Sequence[int], point: str) -> dict:
-    """A run's MATH-500 accuracy per seed and pooled (the per-problem mean over seeds, then over problems)."""
+def accuracy(scores: Scores, label: str, seeds: Sequence[int], point: str | None) -> dict:
+    """A target's MATH-500 accuracy per seed and pooled (the per-problem mean over seeds, then over problems)."""
     metric, found, note = pick(seeds, lambda s, m: scores.get(label, s, point, m))
     if not found:
         return {"metric": None, "per_seed": {}, "pooled": None, "seeds": []}
-    ids, x = _aligned(list(found.values()), f"{label} {point}")
-    return {"metric": metric, "per_seed": {str(s): float(np.mean(list(m.values()))) for s, m in found.items()},
+    ids, x = _aligned([g.scores for g in found.values()], f"{label} {point}")
+    carried = [f"seed {s}, {g.run}: step {g.step} for {g.stands_for}" for s, g in found.items() if g.carried_forward]
+    return {"metric": metric, "per_seed": {str(s): float(np.mean(list(g.scores.values()))) for s, g in found.items()},
             "pooled": float(x.mean(axis=0).mean()), "seeds": sorted(found), "n_problems": len(ids),
-            **({"note": note} if note else {})}
+            **({"carried_forward": carried} if carried else {}), **({"note": note} if note else {})}
 
 
 def base_accuracy(scores: Scores) -> dict:
@@ -219,7 +339,8 @@ def base_accuracy(scores: Scores) -> dict:
     for metric in METRICS:
         found = scores.get(BASE, None, None, metric)
         if found is not None:
-            return {"metric": metric, "accuracy": float(np.mean(list(found.values()))), "n_problems": len(found)}
+            return {"metric": metric, "accuracy": float(np.mean(list(found.scores.values()))),
+                    "n_problems": len(found.scores)}
     return {"metric": None, "accuracy": None, "n_problems": 0}
 
 
@@ -255,8 +376,8 @@ def h2(cfg: Mapping, seeds: Sequence[int], replicates: int, seed: int) -> dict:
                    np.array([b3[i][1] for i in ids]))
         ci = stats.bootstrap_ci(ev_difference_rows, (p, a, b), replicates, seed)
         ev_a, ev_b = stats.explained_variance(p, a), stats.explained_variance(p, b)
-        per_seed[str(s)] = {"ev_b2": ev_a, "ev_b3": ev_b,
-                            "difference": ev_a - ev_b if ev_a is not None and ev_b is not None else None,
+        difference = ev_a - ev_b if ev_a is not None and ev_b is not None else None
+        per_seed[str(s)] = {"ev_b2": ev_a, "ev_b3": ev_b, "difference": difference, "estimate": difference,
                             "ci": [ci["low"], ci["high"]], "n_prompts": len(ids),
                             "files": {k: train_opsd._rel(v) for k, v in paths.items()}}
         if ids0 is None:
@@ -264,12 +385,137 @@ def h2(cfg: Mapping, seeds: Sequence[int], replicates: int, seed: int) -> dict:
         elif ids != ids0:
             raise ValueError(f"seed {s}: other held-out prompts than the other seeds'")
         arrays += [p, a, b]
-    out = {"per_seed": per_seed, "pooled": None}
+    out = {"per_seed": per_seed, "pooled": None, "seed_sd": None, "signs_agree": None}
     if arrays:
         ci = stats.bootstrap_ci(ev_difference_rows, arrays, replicates, seed)
         diffs = [v["difference"] for v in per_seed.values()]
-        out["pooled"] = {"difference": float(np.mean(diffs)) if None not in diffs else None,
-                         "ci": [ci["low"], ci["high"]], "seeds": [int(s) for s in per_seed]}
+        pooled = float(np.mean(diffs)) if None not in diffs else None
+        out["pooled"] = {"difference": pooled, "estimate": pooled, "ci": [ci["low"], ci["high"]],
+                         "seeds": [int(s) for s in per_seed]}
+        out.update(seed_spread([d for d in diffs if d is not None]))
+    return out
+
+
+# -------------------------------------------------------------------------------------------------- claims
+
+
+def met_superiority(low: float, estimates: Sequence[float], require_signs: bool) -> bool:
+    """"A > B": the pooled 95% CI's lower bound > 0, and every seed's estimate > 0 (with require_signs)."""
+    return low > 0 and (not require_signs or all(e > 0 for e in estimates))
+
+
+def met_non_inferiority(low: float, estimates: Sequence[float], margin: float, require_signs: bool) -> bool:
+    """"A >= B within m": the pooled lower bound > -m, and every seed's estimate > -m (with require_signs)."""
+    return low > -margin and (not require_signs or all(e > -margin for e in estimates))
+
+
+def met_not_above(low: float) -> bool:
+    """"A not above B": the pooled CI does not lie entirely above 0."""
+    return not low > 0
+
+
+def verdict(mets: Sequence[bool | None]) -> bool | None:
+    """A hypothesis needs every part: false if one is not met, null if one is null (a missing target), else true."""
+    if any(m is False for m in mets):
+        return False
+    return None if any(m is None for m in mets) else True
+
+
+def claims(report: Mapping, analysis: Mapping) -> dict:
+    """The pre-registered claims (CLAIMS, module docstring), each part with its rule, the numbers it used and met."""
+    signs, out = bool(analysis["require_sign_agreement"]), {}
+    sign_text = ", and every seed's estimate {} {}".format
+    for hypothesis, parts in CLAIMS.items():
+        entries = []
+        for rule, comparison, point in parts:
+            entry = report["h2"] if rule == "non_inferiority_ev" else (report["contrasts"][comparison] or {}).get(point)
+            margin = {"non_inferiority_ev": analysis["ev_margin"],
+                      "non_inferiority": analysis["accuracy_margin"]}.get(rule)
+            where = "on the held-out prompts" if point is None else f"at {point}"
+            if rule == "superiority":
+                text = f"{comparison} > 0 {where}: the pooled 95% CI's lower bound > 0" + (
+                    sign_text(">", 0) if signs else "")
+            elif rule == "not_above":
+                text = f"{comparison} not above 0 {where}: the pooled 95% CI does not lie entirely above 0"
+            else:
+                text = f"{comparison} > -{margin:g} {where}: the pooled 95% CI's lower bound > -{margin:g}" + (
+                    sign_text(">", f"-{margin:g}") if signs else "")
+            pooled = (entry or {}).get("pooled") or {}
+            low = (pooled.get("ci") or [None])[0]
+            estimates = [e["estimate"] for e in ((entry or {}).get("per_seed") or {}).values()]
+            met = None
+            if low is not None and None not in estimates:
+                met = (met_superiority(low, estimates, signs) if rule == "superiority" else met_not_above(low)
+                       if rule == "not_above" else met_non_inferiority(low, estimates, margin, signs))
+            entries.append({"rule": rule.replace("_ev", ""), "comparison": comparison, "point": point,
+                            "margin": margin, "text": text, "metric": (entry or {}).get("metric", "EV"),
+                            "pooled_estimate": pooled.get("estimate"), "pooled_ci": pooled.get("ci"),
+                            "per_seed": {s: e["estimate"] for s, e in ((entry or {}).get("per_seed") or {}).items()},
+                            "seeds": pooled.get("seeds"),
+                            "carried_forward": (entry or {}).get("carried_forward") or [], "met": met})
+        out[hypothesis] = {"parts": entries, "verdict": verdict([e["met"] for e in entries])}
+    return out
+
+
+# --------------------------------------------------------------------------------------------- stops, CRN
+
+
+def stops(cfg: Mapping, seeds: Sequence[int], final: Sequence[Mapping]) -> dict[str, list]:
+    """Every stopped run, per branch label: run, seed, the policy step it stopped at, the reason, and whether it is
+    carried forward (a non-finite stop) or to be fixed and resumed. From the runs' run_meta, and from evals_final.jsonl
+    for an unstable run whose folder is not here."""
+    out_root = resolve_path(cfg["phaseB"]["out_root"])
+    out: dict[str, list] = {}
+    for label in RUNS:
+        for s in seeds:
+            name = run_name(cfg, label, s)
+            stage = stage_meta(out_root / name)
+            stop = stage.get("early_stop") or {}
+            if stage.get("status") == "stopped":
+                entry = {"run": name, "seed": s, "step": stop.get("step"), "state_step": stop.get("state_step"),
+                         "reason": stop.get("reason")}
+            else:
+                rows = [r for r in final if r.get("run") == name and r.get("stopped_at") is not None]
+                if stage or not rows:
+                    continue
+                entry = {"run": name, "seed": s, "step": rows[-1]["stopped_at"] + 1,
+                         "state_step": rows[-1]["stopped_at"], "reason": rows[-1].get("stop_reason")}
+            terminal = entry["reason"] in train_ppo.NON_FINITE_REASONS
+            entry.update(carried_forward=terminal, action="carried forward" if terminal else "fix and resume")
+            out.setdefault(label, []).append(entry)
+    return out
+
+
+def crn_at_k(cfg: Mapping, seeds: Sequence[int]) -> dict:
+    """Per seed, each run's and pilot's (under phaseB.pilot_root) rollout_sha and prompt_ids_sha at rollout step K
+    (scripts/crn_check.py's step_hashes: the metrics rows', else the rollout parquet's), and whether they are
+    identical or which groups differ."""
+    step_hashes = _script("crn_check").step_hashes
+    K = cfg["phaseB"]["fork_step"]
+    out_root, pilot_root = resolve_path(cfg["phaseB"]["out_root"]), resolve_path(cfg["phaseB"]["pilot_root"])
+    out = {}
+    for s in seeds:
+        trunk = trunk_of(cfg, s)
+        dirs = [(name, out_root / name) for name in (run_name(cfg, label, s) for label in RUNS)]
+        if pilot_root.is_dir():
+            for d in sorted(p for p in pilot_root.iterdir() if p.is_dir()):
+                pb = stage_meta(d).get(train_ppo.STAGE) or {}
+                if pb.get("seed") == s and pb.get("trunk") == trunk:
+                    dirs.append((f"pilot:{d.name}", d))
+        entries = []
+        for name, d in dirs:
+            if not (d / train_opsd.METRICS).is_file():
+                continue
+            h = step_hashes(d).get(K)
+            entries.append({"run": name, **({"prompt_ids_sha": h["prompt_ids_sha"], "rollout_sha": h["rollout_sha"]}
+                                            if h else {"missing": f"no rollout step {K}"})})
+        groups: dict = {}
+        for e in entries:
+            if "missing" not in e:
+                groups.setdefault((e["prompt_ids_sha"], e["rollout_sha"]), []).append(e["run"])
+        out[str(s)] = {"rollout_step": K, "runs": entries,
+                       "identical": len(groups) == 1 if groups else None,
+                       "groups": [{"prompt_ids_sha": k[0], "rollout_sha": k[1], "runs": v} for k, v in groups.items()]}
     return out
 
 
@@ -277,7 +523,8 @@ def build_report(cfg: Mapping, seeds: Sequence[int], *, replicates: int = 10000,
     scores = Scores(cfg, seeds)
     pts = points(cfg)
     report: dict = {"seeds": list(seeds), "points": pts, "replicates": replicates, "seed": seed,
-                    "percentiles": [2.5, 97.5], "eval": EVAL, "base": base_accuracy(scores), "accuracy": {},
+                    "percentiles": [2.5, 97.5], "eval": EVAL, "analysis": dict(cfg["phaseB"]["analysis"]),
+                    "base": base_accuracy(scores), "accuracy": {PI_K: accuracy(scores, PI_K, seeds, None)},
                     "contrasts": {}}
     for label in RUNS:
         report["accuracy"][label] = {point: accuracy(scores, label, seeds, point) for point in pts}
@@ -285,7 +532,11 @@ def build_report(cfg: Mapping, seeds: Sequence[int], *, replicates: int = 10000,
         report["contrasts"][name] = {"group": group, **{point: contrast(terms, scores, seeds, point, replicates, seed)
                                                         for point in pts}}
     report["h2"] = h2(cfg, seeds, replicates, seed)
-    report["sources"] = {f"{k[0]} ({k[1]})": v for k, v in sorted(scores.sources.items())}
+    report["claims"] = claims(report, cfg["phaseB"]["analysis"])
+    report["stops"] = stops(cfg, seeds, scores.final)
+    report["crn_at_k"] = crn_at_k(cfg, seeds)
+    report["sources"] = {f"{k[0]} seed {k[1]} {k[2]} ({k[3]})": v.source for k, v in sorted(
+        scores.cache.items(), key=lambda kv: str(kv[0])) if v is not None}
     return report
 
 
@@ -300,38 +551,61 @@ def _ci(entry: Mapping | None, spec: str = "+.3f") -> str:
     if not entry:
         return "n/a"
     low, high = entry["ci"]
-    value = entry.get("estimate", entry.get("difference"))
-    return f"{_cell(value, spec)} [{_cell(low, spec)}, {_cell(high, spec)}]"
+    return f"{_cell(entry.get('estimate'), spec)} [{_cell(low, spec)}, {_cell(high, spec)}]"
+
+
+def _met(x: bool | None) -> str:
+    return {True: "met", False: "not met", None: "n/a"}[x]
 
 
 def markdown(report: Mapping) -> str:
     seeds = [str(s) for s in report["seeds"]]
-    lines = ["# Phase B report (pre-registered analysis, v1.4)", "",
-             f"MATH-500; paired percentile bootstrap over problems ({report['replicates']} replicates, seed "
-             f"{report['seed']}, 95%). Every seed that has a comparison's targets is pooled; mean@16 where all of "
-             "them have it, else mean@4.", "",
-             "## Accuracy", "", "| run | point | metric | " + " | ".join(f"seed {s}" for s in seeds) + " | pooled |",
-             "|---|---|---|" + "---|" * len(seeds) + "---|"]
-    base = report["base"]
-    lines.append(f"| base | - | {base['metric'] or 'n/a'} | " + " | ".join("" for _ in seeds)
+    lines = ["# Phase B report (pre-registered analysis, v1.4 and v1.5)", "",
+             f"MATH-500 accuracies as fractions; paired percentile bootstrap over problems ({report['replicates']} "
+             f"replicates, seed {report['seed']}, 95%). Every seed that has a comparison's targets is pooled; mean@16 "
+             "where all of them have it, else mean@4. * marks an entry that used a carried-forward policy (an "
+             "unstable run).", "", "## Claims", "",
+             "| claim | part | metric | pooled [95% CI] | per seed | met |", "|---|---|---|---|---|---|"]
+    for hypothesis, c in report["claims"].items():
+        for part in c["parts"]:
+            per_seed = ", ".join(f"{s}: {_cell(v)}" for s, v in part["per_seed"].items()) or "n/a"
+            pooled = (f"{_cell(part['pooled_estimate'])} [{_cell(part['pooled_ci'][0])}, "
+                      f"{_cell(part['pooled_ci'][1])}]" if part["pooled_ci"] else "n/a")
+            star = "*" if part["carried_forward"] else ""
+            lines.append(f"| {hypothesis} | {part['text']}{star} | {part['metric'] or 'n/a'} | {pooled} | {per_seed} "
+                         f"| {_met(part['met'])} |")
+    lines += ["", "Verdicts (every part at every point): "
+              + "; ".join(f"{h}: {_met(c['verdict'])}" for h, c in report["claims"].items()), "",
+              "## Accuracy", "", "| target | point | metric | " + " | ".join(f"seed {s}" for s in seeds)
+              + " | pooled |", "|---|---|---|" + "---|" * len(seeds) + "---|"]
+    base, pi_k = report["base"], report["accuracy"][PI_K]
+    lines.append(f"| base | every | {base['metric'] or 'n/a'} | " + " | ".join("" for _ in seeds)
                  + f" | {_cell(base['accuracy'], '.3f')} |")
+    lines.append(f"| pi_K | every | {pi_k['metric'] or 'n/a'} | "
+                 + " | ".join(_cell(pi_k["per_seed"].get(s), ".3f") for s in seeds)
+                 + f" | {_cell(pi_k['pooled'], '.3f')} |")
     for label in RUNS:
         for point in report["points"]:
             a = report["accuracy"][label][point]
-            lines.append(f"| {label} | {point} | {a['metric'] or 'n/a'} | "
+            star = "*" if a.get("carried_forward") else ""
+            lines.append(f"| {label}{star} | {point} | {a['metric'] or 'n/a'} | "
                          + " | ".join(_cell(a["per_seed"].get(s), ".3f") for s in seeds)
                          + f" | {_cell(a['pooled'], '.3f')} |")
     lines += ["", "## Paired contrasts", "",
-              "| group | contrast | point | metric | " + " | ".join(f"seed {s}" for s in seeds) + " | pooled |",
-              "|---|---|---|---|" + "---|" * len(seeds) + "---|"]
+              "| group | contrast | point | metric | " + " | ".join(f"seed {s}" for s in seeds)
+              + " | pooled | seed SD | signs agree |", "|---|---|---|---|" + "---|" * len(seeds) + "---|---|---|"]
     notes = []
     for name, c in report["contrasts"].items():
         for point in report["points"]:
             e = c[point]
-            lines.append(f"| {c['group']} | {name} | {point} | {e['metric'] or 'n/a'} | "
-                         + " | ".join(_ci(e["per_seed"].get(s)) for s in seeds) + f" | {_ci(e['pooled'])} |")
+            star = "*" if e["carried_forward"] else ""
+            agree = {True: "yes", False: "no", None: "n/a"}[e["signs_agree"]]
+            lines.append(f"| {c['group']} | {name}{star} | {point} | {e['metric'] or 'n/a'} | "
+                         + " | ".join(_ci(e["per_seed"].get(s)) for s in seeds)
+                         + f" | {_ci(e['pooled'])} | {_cell(e['seed_sd'], '.3f')} | {agree} |")
             if e.get("note"):
                 notes.append(f"- {name} at {point}: {e['note']}")
+            notes += [f"- {name} at {point}: carried forward: {x}" for x in e["carried_forward"]]
     lines += ["", *notes] if notes else []
     h = report["h2"]
     lines += ["", "## H2: EV(b2) - EV(b3) of the critics at K, held-out prompts", "",
@@ -341,6 +615,21 @@ def markdown(report: Mapping) -> str:
                      f"{e['n_prompts']} |")
     if h["pooled"]:
         lines.append(f"| pooled ({', '.join(map(str, h['pooled']['seeds']))}) | | | {_ci(h['pooled'])} | |")
+    lines += ["", "## Stops", ""]
+    listed = [(label, e) for label, entries in report["stops"].items() for e in entries]
+    lines += [f"- {label}: {e['run']} stopped at policy step {e['step']} for {e['reason']}: {e['action']}"
+              for label, e in listed] or ["None."]
+    lines += ["", "## CRN at K (rollout step K: the same prompts and rollouts in every run of a seed)", ""]
+    for s, c in report["crn_at_k"].items():
+        if c["identical"] is None:
+            lines.append(f"- seed {s}: no run here")
+        elif c["identical"]:
+            lines.append(f"- seed {s}: identical ({', '.join(c['groups'][0]['runs'])})")
+        else:
+            groups = "; ".join(f"{g['runs']} (prompts {g['prompt_ids_sha']}, rollouts {g['rollout_sha']})"
+                               for g in c["groups"])
+            lines.append(f"- seed {s}: DIFFER: {groups}")
+        lines += [f"  - {e['run']}: {e['missing']}" for e in c["runs"] if "missing" in e]
     return "\n".join(lines) + "\n"
 
 

@@ -10,7 +10,13 @@ Targets, in order:
   <run>/step_XXXX    each Phase B run's adapters at K+20 (K + phaseB.eval_always) and at its last step K+N_B, N_B
                      read from the run's run_meta (the budget gate may have lowered it). Runs: b1, b2-b4 of the ramp
                      (configs/phaseB.yaml's ramp_steps) and of the switch, for every seed; a run that is not under
-                     phaseB.out_root (nor on the Hub, with --hf_repo) or not done is skipped
+                     phaseB.out_root (nor on the Hub, with --hf_repo), or still running, or failed, is left out.
+                     An unstable run (v1.5: stopped for a non-finite reason, train_ppo.NON_FINITE_REASONS) is evaluated
+                     with its last policy carried forward: at each point it did not reach, its stopped policy
+                     (adapters/step_<state_step>, checked against the sha256 its stop recorded). A run stopped for any
+                     other reason (the sampler gap, the rho check) is noted, "fix and resume", and not evaluated
+A target's row records the points it stands for ("points": {"K+20": step, "K+N_B": step}: the steps of the run's
+own K and N_B; one target can stand for both), whether it is a carried-forward policy, and the run's stop.
 Each target is evaluated by evaluation.eval_checkpoint with this config's sampling and grader and
 phaseB.final_eval's samples_per_prompt and sets: one row per target in <final_eval.out_root>/evals_final.jsonl (the
 run, step, adapter path and sha256, settings, summary) and the per-problem results (quick_eval_*.json) under
@@ -50,7 +56,8 @@ class FinalEvalError(RuntimeError):
 
 @dataclass
 class Target:
-    """One eval: the base model, a seed's pi_K, or one Phase B run's adapter at one step."""
+    """One eval: the base model, a seed's pi_K, or one Phase B run's adapter at one policy step, standing for the
+    analysis points of ``points``."""
 
     id: str  # base | base@standard | pi_K/<trunk> | <run>/step_XXXX: also its folder under final_eval.out_root
     kind: str  # base | pi_K | run
@@ -62,15 +69,19 @@ class Target:
     run: str | None = None
     branch: str | None = None
     variant: str | None = None
-    step: int | None = None
-    point: str | None = None  # K, K+20, K+N_B
+    step: int | None = None  # the policy step evaluated (pi_K: K)
+    points: dict | None = None  # point (K, K+20, K+N_B) -> the step it stands for, from the run's own K and N_B
     fork_step: int | None = None
     n_b: int | None = None
+    carried_forward: bool = False  # an unstable run's stopped policy, standing for a later point
+    stopped_at: int | None = None  # an unstable run: its state_step (the policy its stop saved)
+    stop_reason: str | None = None
 
     def record(self) -> dict:
         return {"target": self.id, "kind": self.kind, "seed": self.seed, "trunk": self.trunk, "run": self.run,
-                "branch": self.branch, "variant": self.variant, "step": self.step, "point": self.point,
-                "fork_step": self.fork_step, "n_b": self.n_b,
+                "branch": self.branch, "variant": self.variant, "step": self.step, "points": self.points,
+                "fork_step": self.fork_step, "n_b": self.n_b, "carried_forward": self.carried_forward,
+                "stopped_at": self.stopped_at, "stop_reason": self.stop_reason,
                 "adapter": train_opsd._rel(self.adapter) if self.adapter is not None else None,
                 "expected_sha256": self.expected_sha256, "recorded_in": self.recorded_in}
 
@@ -116,9 +127,16 @@ def stage_meta(run_dir: Path) -> dict:
     return (runmeta.read_run_meta(run_dir).get("stages") or {}).get(train_ppo.STAGE) or {}
 
 
+def points_of(eval_always: Sequence[int], K: int, n_b: int) -> dict[str, int]:
+    """The analysis points of a run and the steps they stand for: K + each of phaseB.eval_always up to N_B (K+20),
+    and K+N_B."""
+    return {**{f"K+{a}": K + a for a in eval_always if a <= n_b}, "K+N_B": K + n_b}
+
+
 def run_targets(cfg: Mapping, seed: int, hub: train_critic.CriticHub | None) -> tuple[list[Target], list[str]]:
-    """One seed's Phase B runs at K+20 and K+N_B, pulled from the Hub if they are not here. Returns the targets and
-    notes on the runs left out (not found, not done)."""
+    """One seed's Phase B runs at K+20 and K+N_B, pulled from the Hub if they are not here: a done run's adapters at
+    those steps; an unstable run's adapters at the points it reached and, for the others, its stopped policy carried
+    forward. Returns the targets and notes on the runs left out (not found, not done, stopped to be fixed)."""
     out_root = resolve_path(cfg["phaseB"]["out_root"])
     targets, notes = [], []
     for rc in run_configs(cfg, seed):
@@ -128,26 +146,45 @@ def run_targets(cfg: Mapping, seed: int, hub: train_critic.CriticHub | None) -> 
             _pull(hub, run_dir, out_root, [runmeta.RUN_META, train_opsd.METRICS])
         stage = stage_meta(run_dir)
         pb = stage.get(train_ppo.STAGE) or {}
+        stop = stage.get("early_stop") or {}
         if not stage:
             notes.append(f"{name}: not found")
             continue
-        if stage.get("status") != "done" or pb.get("pilot"):
-            notes.append(f"{name}: not done (status {stage.get('status')!r}{', a pilot' if pb.get('pilot') else ''})")
+        if pb.get("pilot"):
+            notes.append(f"{name}: a pilot")
+            continue
+        if stage.get("status") == "stopped" and stop.get("reason") not in train_ppo.NON_FINITE_REASONS:
+            notes.append(f"{name}: stopped for {stop.get('reason')} at policy step {stop.get('step')}: fix and resume")
+            continue
+        if stage.get("status") not in ("done", "stopped"):
+            notes.append(f"{name}: not done (status {stage.get('status')!r})")
             continue
         K, n_b = int(pb["fork_step"]), int(pb["steps"])
-        steps = sorted({K + a for a in rc["phaseB"]["eval_always"] if a <= n_b} | {K + n_b})
+        stopped_at = int(stop["state_step"]) if stage.get("status") == "stopped" else None
+        by_policy: dict[int, dict[str, int]] = {}
+        for point, step in points_of(rc["phaseB"]["eval_always"], K, n_b).items():
+            policy = step if stopped_at is None or stopped_at >= step else stopped_at
+            by_policy.setdefault(policy, {})[point] = step
         rows = {r.get("step"): r for r in train_opsd.read_rows(run_dir / train_opsd.METRICS)}
-        for step in steps:
-            adapter = run_dir / train_opsd.ADAPTERS_DIR / train_opsd.step_name(step)
+        for policy, points in sorted(by_policy.items()):
+            carried = any(step > policy for step in points.values())
+            if carried:  # the policy the stop saved, checked against the sha256 the stop recorded
+                record = stop.get("policy") or {}
+                adapter = run_dir / record.get("path", f"{train_opsd.ADAPTERS_DIR}/{train_opsd.step_name(policy)}")
+                expected, recorded_in = record.get("sha256"), f"{train_opsd._rel(run_dir / runmeta.RUN_META)} " \
+                                                              "(early_stop.policy.sha256)"
+            else:
+                adapter = run_dir / train_opsd.ADAPTERS_DIR / train_opsd.step_name(policy)
+                expected = (rows.get(policy) or {}).get("adapter_sha256")
+                recorded_in = f"{train_opsd._rel(run_dir / train_opsd.METRICS)} (step {policy}, adapter_sha256)"
             if not (adapter / "adapter_model.safetensors").is_file():
-                _pull(hub, run_dir, out_root, [f"{train_opsd.ADAPTERS_DIR}/{train_opsd.step_name(step)}/**"])
+                _pull(hub, run_dir, out_root, [f"{adapter.relative_to(run_dir).as_posix()}/**"])
             targets.append(Target(
-                id=f"{name}/{train_opsd.step_name(step)}", kind="run", adapter=adapter,
-                expected_sha256=(rows.get(step) or {}).get("adapter_sha256"),
-                recorded_in=f"{train_opsd._rel(run_dir / train_opsd.METRICS)} (step {step}, adapter_sha256)",
-                seed=seed, trunk=train_ppo.trunk_name(rc), run=name, branch=rc["phaseB"]["branch"],
-                variant=train_ppo.variant(rc), step=step, point="K+N_B" if step == K + n_b else f"K+{step - K}",
-                fork_step=K, n_b=n_b))
+                id=f"{name}/{train_opsd.step_name(policy)}", kind="run", adapter=adapter, expected_sha256=expected,
+                recorded_in=recorded_in, seed=seed, trunk=train_ppo.trunk_name(rc), run=name,
+                branch=rc["phaseB"]["branch"], variant=train_ppo.variant(rc), step=policy, points=points,
+                fork_step=K, n_b=n_b, carried_forward=carried, stopped_at=stopped_at,
+                stop_reason=stop.get("reason") if stopped_at is not None else None))
     return targets, notes
 
 
@@ -178,7 +215,7 @@ def pi_k_target(cfg: Mapping, seed: int, runs: Sequence[Target], hub: train_crit
         raise FinalEvalError(f"pi_K of {trunk}: the seed's Phase B runs recorded {len(recorded)} different fork "
                              f"adapters {recorded}")
     return Target(id=f"pi_K/{trunk}", kind="pi_K", adapter=fork, expected_sha256=recorded[0] if recorded else None,
-                  recorded_in=where, seed=seed, trunk=trunk, step=K, point="K", fork_step=K)
+                  recorded_in=where, seed=seed, trunk=trunk, step=K, points={"K": K}, fork_step=K)
 
 
 def targets_for(cfg: Mapping, seeds: Sequence[int], *, standard: bool,
@@ -272,7 +309,11 @@ def run(cfg: Mapping, *, seeds: Sequence[int], standard: bool = False, hf_repo: 
     plan = {"targets": [t.record() for t in targets], "left_out": notes, "settings": setting}
     if dry_run:
         for t in targets:
-            print(f"{t.id}\t{train_opsd._rel(t.adapter) if t.adapter else '(no adapter)'}")
+            carried = (f"\tcarried forward: stopped at policy step {t.stopped_at} ({t.stop_reason}), stands for "
+                       f"{t.points}" if t.carried_forward else "")
+            print(f"{t.id}\t{train_opsd._rel(t.adapter) if t.adapter else '(no adapter)'}{carried}")
+        for note in notes:
+            print(f"left out\t{note}")
         return plan
     hub = train_opsd.Hub(hf_repo, out_root, HUB_PATH)
     hub.check()
