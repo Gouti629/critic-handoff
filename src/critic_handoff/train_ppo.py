@@ -6,6 +6,10 @@ for N_B = phaseB.steps policy steps: rollout steps K .. K+N_B-1 produce policy s
   b2  PPO + the sideways critic: its selected checkpoint at K (train_critic's output; weights only)
   b3  PPO + a fresh critic, first trained for 10 critic-only steps on frozen pi_K rollouts (rollout steps 100..109)
   b4  PPO + a fresh critic, no warm-up
+The PPO branches come in two variants (v1.4): the 10-step ramp (configs/phaseB.yaml, b1-b4: the primary design) and
+the switch at K (configs/phaseB_switch.yaml, phaseB.ramp_steps 1: alpha = 1 from the first update; b2 and b4). A run
+is b1-<trunk>, or <branch>-ramp<R>-<trunk> / <branch>-switch-<trunk> (run_name); its directory and Hub path carry
+the name and its state.json and run_meta the variant, so a run never resumes or writes into another variant's.
 Every branch starts from the fork's policy adapter with a fresh AdamW (Phase A's settings: warmup, then constant) and
 samples Phase A's prompts with Phase A's rollout seeds, so the four branches of a seed share their first batch, and
 probes as Phase A does (the trunk's probe set, the shared probe file).
@@ -16,19 +20,35 @@ set_adapter freezes every adapter but the active one: ValueModel.activated() and
 restore requires_grad, and every training forward runs its backward under the same adapter (gradient checkpointing
 recomputes the forward during backward).
 
+A fresh start (and the pilot) first checks the platform anchors, before any generation or update (check_anchors; a
+failure is a TrunkError, exit 2, with the measured and expected values; a resume skips them):
+  1. the policy is the trunk's pi_K: its probe_D on the trunk's probe set equals the probe_D the trunk recorded at
+     rollout step K (phaseB.anchors.probe_rel_tol, relative)
+  2. vLLM gets exactly the fork: the adapter saved for vLLM holds the fork adapter's tensors (torch.equal)
+  3. b2: the critic is the sideways critic: its V(s_0) on the critic pipeline's held-out prompts equals the values
+     that pipeline recorded for it (critic_eval_prompts.parquet, phaseB.anchors.v0_abs_tol)
+Then, before the first policy update (b3: after its warm-up), H2: the branch's critic on the critic pipeline's held-out
+targets (pi_K's samples of its 200 held-out prompts): EV of V(s_0) against p_hat_K, its bootstrap CI, bias and noise
+ceiling (critic_heldout_K.parquet and .json, run_meta phaseB.critic_heldout_K, the first metrics row).
+
 A PPO step (rollout step s, producing policy step s+1, alpha = ppo.ramp_alpha(s+1, K, ramp_steps)):
   1. vLLM samples P x G with the current policy, graded (Trainer.sample_batch); the probes on Phase A's schedule
-  2. no grad, before any update: the old log-probs from the training model (never vLLM's) and KL(pi_theta || pi_K),
-     computed in the micro-batches the first epoch will use, so rho = 1 exactly on its first minibatch; V(s_t)
+  2. no grad, before any update: the old log-probs from the training model (never vLLM's), KL(pi_theta || pi_K) and
+     the policy's entropy, computed in the micro-batches the first epoch will use, so rho = 1 exactly on its first
+     minibatch; V(s_t)
   3. ppo.gae twice: lambda_actor -> advantages, whitened over the batch's valid tokens; lambda_critic (1) -> the
-     value targets, which are R at every valid token (checked)
-  4. the first step only: the ramp constant C_b (ppo.ramp_constant over the first epoch's minibatches), stored
+     value targets, which are R at every valid token (checked, after checking that V and the advantages are finite)
+  4. the first step of a ramp only: the ramp constant C_b (ppo.ramp_constant over the first epoch's minibatches),
+     stored; never with the switch, which needs neither C_b nor the teacher
   5. epochs x prompt-grouped minibatches: the blended policy update (ppo.blended_backward with alpha and C_b; the
      teacher's logits only while alpha < 1), clip, AdamW; then a critic update on the same minibatch (value loss
      against R), clip, AdamW. ppo.check_rho on the first minibatch of the first epoch, before its update
-  6. a sampler gap above train.sampler_gap_stop, a failed rho check or a non-finite loss or gradient norm stops the
-     run with the state after s updates saved (taken before the step's first update): exit code 3
-Outputs, resume and Hub pushes follow Phase A (README).
+  6. a sampler gap above train.sampler_gap_stop, a non-finite V or advantage, a failed rho check or a non-finite loss
+     or gradient norm stops the run with the state after s updates saved (taken before the step's first update):
+     exit code 3
+Outputs, resume and Hub pushes follow Phase A (README). With --hf_repo, a fresh start is refused when the Hub already
+holds the run (check_hub_copy): the message gives the pull command that restores it; --restart_from_k starts over,
+and its first push deletes the run's remote files.
 """
 
 from __future__ import annotations
@@ -36,11 +56,14 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import dataclasses
 import hashlib
 import json
 import logging
 import math
 import shutil
+import subprocess
+import sys
 import time
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
@@ -53,6 +76,7 @@ import torch
 from critic_handoff import (
     checkpoint,
     data,
+    evaluation,
     grading,
     losses,
     ppo,
@@ -65,7 +89,7 @@ from critic_handoff import (
     train_opsd,
 )
 from critic_handoff import platform as chplatform
-from critic_handoff.config import ConfigError, derive_seed, load_config, resolve_path
+from critic_handoff.config import ConfigError, derive_seed, load_config, repo_root, resolve_path
 from critic_handoff.critic import HEAD_CONFIG, HEAD_WEIGHTS, ValueModel, _active_adapter, _lora_flags, _restore_flags
 from critic_handoff.train_opsd import EarlyStopped, ResumeError, _timer, _write_parquet, read_rows, step_name
 
@@ -76,11 +100,14 @@ STAGE = "phaseB"
 BRANCHES = ("b1", "b2", "b3", "b4")
 PPO_BRANCHES = ("b2", "b3", "b4")
 SIDEWAYS, WARMUP = "b2", "b3"  # the branch with the sideways critic; the branch whose fresh critic warms up first
+PRIMARY_RAMP_STEPS = 10  # the pre-registered ramp (configs/phaseB.yaml): b1 has no ramp and runs only with it
 POLICY = "default"  # PEFT's name: save_pretrained writes it at the directory root, where vLLM reads it
 REF = "pi_K"  # a frozen copy of the fork policy
 CRITICS_DIR = "critic"  # critic/step_XXXX/: ValueModel.save of the critic after XXXX policy steps
 WARMUP_DIR = "warmup"  # b3: warmup/step_XXXX.parquet and warmup/metrics.jsonl
+HELDOUT_K = "critic_heldout_K"  # H2: critic_heldout_K.parquet (per prompt) and critic_heldout_K.json (summary)
 PILOT_REPORT = "pilot_report.json"
+PILOT_EVAL_DIR = "pilot_eval"  # the pilot's MATH-500-alone eval
 STATE_FILE = checkpoint.STATE_FILE
 ADAPTER_CONFIG = "adapter_config.json"
 # the files of a resume state (state.json aside): a state missing one is incomplete and is refused
@@ -91,6 +118,10 @@ CRITIC_PARTS = (f"critic/{checkpoint.ADAPTER_WEIGHTS}", f"critic/{ADAPTER_CONFIG
 # what Phase B reads from the trunk's fork state (and pulls from the Hub): its sha256 is the fork state's identity
 FORK_FILES = (f"{checkpoint.ADAPTER_SUBDIR}/{checkpoint.ADAPTER_WEIGHTS}",
               f"{checkpoint.ADAPTER_SUBDIR}/{ADAPTER_CONFIG}", STATE_FILE)
+# a Hub copy of a run: a fresh start that found either file would push new steps over that run's
+REMOTE_MARKERS = (f"{train_opsd.RESUME_DIR}/{STATE_FILE}", train_opsd.METRICS)
+# what a resume keeps in run_meta from the session that started the run: the start's own measurements
+CARRIED_META = ("anchors", "critic_heldout_K", "warmup")
 TIMING_KEYS = ("generate", "grade", "probe", "old_logprobs", "values", "ramp_constant", "teacher", "policy_update",
                "critic_update", "save", "eval", "push")
 KL_REF_ATOL = 1e-6  # at the fork, before any update, KL(pi_theta || pi_K) must be 0: the policy is the fork's
@@ -104,11 +135,41 @@ OPERATIONAL_KEYS = (
     "phaseB.pilot",  # the pilot's projection settings: printing only
     "phaseB.critic.selection",  # where the selected LR is read: the LR itself is recorded and compared
     "phaseB.critic.micro_batch_tokens", "phaseB.critic.min_micro_batch_tokens",  # deferred normalization: exact
+    "phaseB.anchors",  # the start-up checks' tolerances: they decide whether a run starts, never what it computes
+    "phaseB.critic_heldout",  # H2's bootstrap: a measurement of the critic at K that no step reads
+    "phaseB.final_eval",  # scripts/eval_final.py's settings: evals never feed training
+)
+# decision 5 (v1.4): the run order on the MI300X, each stage only if it fits the hours left. A run is (branch, kind,
+# trunk seed), kind "ramp" (configs/phaseB.yaml) or "switch" (configs/phaseB_switch.yaml); b1 is "ramp" (no variant).
+PRIMARY_SEEDS, EXTRA_SEED = (0, 1), 2
+STAGE_PLAN = (
+    ("pilot", "the pilot", ()),
+    ("base_eval", "the base-model eval (scripts/eval_final.py --standard: both sets, mean@4)", ()),
+    ("primary", "primary b1-b4 (ramp) x seeds 0, 1", tuple((b, "ramp", s) for s in PRIMARY_SEEDS for b in BRANCHES)),
+    ("switch", "switch b2, b4 x seeds 0, 1", tuple((b, "switch", s) for s in PRIMARY_SEEDS for b in ("b2", "b4"))),
+    ("final_evals", "final evals (MATH-500 mean@16) of what is done", ()),
+    ("seed2", "seed 2: b2, b4, b2-switch, b4-switch, b3, b1",
+     tuple((b, k, EXTRA_SEED) for b, k in (("b2", "ramp"), ("b4", "ramp"), ("b2", "switch"), ("b4", "switch"),
+                                           ("b3", "ramp"), ("b1", "ramp")))),
+    ("seed2_final_evals", "seed 2's final evals", ()),
 )
 
 
 class TrunkError(ValueError):
-    """The trunk, its fork state or the critic's files are missing or do not match this Phase B config."""
+    """The trunk, its fork state or the critic's files are missing or do not match this Phase B config, or a start-up
+    anchor failed."""
+
+
+class HubCopyError(ResumeError):
+    """--hf_repo, a fresh start: the Hub already holds this run (its resume state or metrics)."""
+
+
+class NonFiniteValues(RuntimeError):
+    """V(s_t) or an advantage of the batch is not finite (PhaseB.advantages): the step stops before any update."""
+
+    def __init__(self, message: str, info: Mapping):
+        super().__init__(message)
+        self.info = dict(info)
 
 
 # ------------------------------------------------------------------------------------------------ config
@@ -139,8 +200,17 @@ def validate_config(cfg: Mapping) -> None:
                 and 0 <= value[0] <= value[1]):
             raise ConfigError(f"{what} must be [lo, hi] with 0 <= lo <= hi, got {value!r}")
 
+    def section(key):
+        value = pb.get(key)
+        if not isinstance(value, Mapping):
+            raise ConfigError(f"phaseB.{key} must be a mapping (see configs/phaseB.yaml)")
+        return value
+
     for key in ("fork_step", "steps", "ramp_steps", "eval_every"):
         integer(pb, key, 1, "phaseB")
+    if pb["branch"] == "b1" and pb["ramp_steps"] != PRIMARY_RAMP_STEPS:
+        raise ConfigError(f"phaseB.branch b1 has no ramp: it runs only with configs/phaseB.yaml (phaseB.ramp_steps "
+                          f"{PRIMARY_RAMP_STEPS}), got phaseB.ramp_steps={pb['ramp_steps']}")
     for key in ("trunk_root", "critic_root", "out_root", "pilot_root"):
         if not (isinstance(pb.get(key), str) and pb[key]):
             raise ConfigError(f"phaseB.{key} must be a path")
@@ -152,9 +222,7 @@ def validate_config(cfg: Mapping) -> None:
     if K + N > lo:
         raise ConfigError(f"phaseB.fork_step + phaseB.steps = {K} + {N} = {K + N} must be <= {lo}: rollout steps from "
                           f"{lo} on are B3's warm-up prompts (phaseB.warmup_rollout_steps)")
-    pp = pb.get("ppo")
-    if not isinstance(pp, Mapping):
-        raise ConfigError("phaseB.ppo must be a mapping (see configs/phaseB.yaml)")
+    pp = section("ppo")
     if not (_number(pp.get("clip_eps")) and 0 < pp["clip_eps"] < 1):
         raise ConfigError(f"phaseB.ppo.clip_eps must be in (0, 1), got {pp.get('clip_eps')!r}")
     integer(pp, "epochs", 1, "phaseB.ppo")
@@ -171,9 +239,7 @@ def validate_config(cfg: Mapping) -> None:
         raise ConfigError(f"phaseB.ppo.rho_tol must be a number > 0 (write 1.0e-3), got {pp.get('rho_tol')!r}")
     if not (_number(pp.get("whiten_eps")) and pp["whiten_eps"] >= 0):
         raise ConfigError(f"phaseB.ppo.whiten_eps must be a number >= 0 (write 1.0e-8), got {pp.get('whiten_eps')!r}")
-    cc = pb.get("critic")
-    if not isinstance(cc, Mapping):
-        raise ConfigError("phaseB.critic must be a mapping (see configs/phaseB.yaml)")
+    cc = section("critic")
     if not (isinstance(cc.get("selection"), str) and cc["selection"]):
         raise ConfigError("phaseB.critic.selection must be the path of the critic's selection.json")
     span(cc.get("window"), "phaseB.critic.window")
@@ -194,10 +260,23 @@ def validate_config(cfg: Mapping) -> None:
     integer(cc, "min_micro_batch_tokens", 1, "phaseB.critic")
     if cc["min_micro_batch_tokens"] > cc["micro_batch_tokens"]:
         raise ConfigError("phaseB.critic.min_micro_batch_tokens must be <= phaseB.critic.micro_batch_tokens")
-    pilot = pb.get("pilot")
-    if not isinstance(pilot, Mapping):
-        raise ConfigError("phaseB.pilot must be a mapping (see configs/phaseB.yaml)")
-    for key in ("steps", "runs", "min_steps"):
+    anchors = section("anchors")
+    for key in ("probe_rel_tol", "v0_abs_tol"):
+        if not (_number(anchors.get(key)) and anchors[key] > 0):
+            raise ConfigError(f"phaseB.anchors.{key} must be a number > 0 (write 2.0e-2), got {anchors.get(key)!r}")
+    heldout = section("critic_heldout")
+    integer(heldout, "bootstrap_replicates", 1, "phaseB.critic_heldout")
+    integer(heldout, "bootstrap_seed", 0, "phaseB.critic_heldout")
+    final = section("final_eval")
+    integer(final, "samples_per_prompt", 1, "phaseB.final_eval")
+    sets = final.get("sets")
+    if not (isinstance(sets, list) and sets and all(isinstance(s, str) and s for s in sets)
+            and len(set(sets)) == len(sets)):
+        raise ConfigError(f"phaseB.final_eval.sets must be a non-empty list of eval names, got {sets!r}")
+    if not (isinstance(final.get("out_root"), str) and final["out_root"]):
+        raise ConfigError("phaseB.final_eval.out_root must be a path")
+    pilot = section("pilot")
+    for key in ("steps", "min_steps"):
         integer(pilot, key, 1, "phaseB.pilot")
     if not (_number(pilot.get("margin")) and pilot["margin"] >= 0):
         raise ConfigError(f"phaseB.pilot.margin must be a number >= 0, got {pilot.get('margin')!r}")
@@ -217,13 +296,32 @@ def config_hash(cfg: Mapping) -> str:
     return train_opsd._hash_without(cfg, OPERATIONAL_KEYS)
 
 
-def run_name(cfg: Mapping) -> str:
-    return f"{cfg['phaseB']['branch']}-s{cfg['train']['seed']}"
-
-
 def trunk_name(cfg: Mapping) -> str:
     """The Phase A run this branch forks: van-s<seed> (van-tthink-s<seed> with train.teacher_thinking)."""
     return train_opsd.run_name(phase_a_part(cfg))
+
+
+def variant(cfg: Mapping) -> str | None:
+    """b2-b4's variant: "switch" for phaseB.ramp_steps 1 (alpha = 1 from the first update), "ramp<R>" for R > 1; None
+    for b1, which has no ramp."""
+    pb = cfg["phaseB"]
+    if pb["branch"] == "b1":
+        return None
+    return "switch" if pb["ramp_steps"] == 1 else f"ramp{pb['ramp_steps']}"
+
+
+def run_name(cfg: Mapping) -> str:
+    """b1-<trunk>, or <branch>-<variant>-<trunk>: e.g. b1-van-s0, b2-ramp10-van-s0, b2-switch-van-s0,
+    b4-ramp10-van-tthink-s0. The run's directory (<out_root>/<name>, a pilot's <pilot_root>/<name>) and Hub path
+    (phaseB/<name>)."""
+    return "-".join(part for part in (cfg["phaseB"]["branch"], variant(cfg), trunk_name(cfg)) if part)
+
+
+def plan_name(cfg: Mapping, branch: str, kind: str, seed: int) -> str:
+    """run_name of a run of decision 5's plan (STAGE_PLAN): ``kind`` "ramp" (this config's ramp_steps) or "switch"."""
+    ramp = 1 if kind == "switch" else cfg["phaseB"]["ramp_steps"]
+    return run_name({**cfg, "phaseB": {**cfg["phaseB"], "branch": branch, "ramp_steps": ramp},
+                     "train": {**cfg["train"], "seed": seed}})
 
 
 def run_dir_for(cfg: Mapping, pilot: bool = False) -> Path:
@@ -288,6 +386,9 @@ class Inputs:
     critic_seed: int | None = None  # b3, b4: derive_seed(trunk seed, "critic", lr), as train_critic's
     selection_file: Path | None = None
     selection: dict | None = None
+    # b2-b4: where the critic pipeline put this trunk's files at K (its held-out targets, the window's per-prompt
+    # V(s_0), the sideways checkpoint), as train_critic names them
+    critic_plan: train_critic.Plan | None = None
 
     @property
     def fork_adapter(self) -> Path:
@@ -374,13 +475,13 @@ def gather_inputs(cfg: Mapping, hub: train_critic.CriticHub | None = None) -> In
                          "critic pipeline writes it; pass --hf_repo to pull it)")
     selection = json.loads(selection_file.read_text(encoding="utf-8"))
     lr = float(selection["selected_lr"])
+    plan = train_critic.Plan(run=trunk, window=tuple(cc["window"]), k=K, lrs=[lr], smoke=False, heldout_prompts=None,
+                             heldout_samples=0, trunk_dir=trunk_dir, out_dir=critic_root / trunk)
     inputs.critic_lr, inputs.selection_file, inputs.selection = lr, selection_file, dict(selection)
+    inputs.critic_plan = plan
     if branch == SIDEWAYS:
-        lo, hi = cc["window"]
-        ckpt = (critic_root / trunk / f"w{lo}-{hi}" / train_critic.lr_name(lr) / train_critic.CHECKPOINTS /
-                step_name(K))
-        files = [ckpt / checkpoint.ADAPTER_WEIGHTS, ckpt / "adapter_config.json", ckpt / "value_head.safetensors",
-                 ckpt / "value_head.json"]
+        ckpt = plan.lr_dir(lr) / train_critic.CHECKPOINTS / step_name(K)
+        files = [ckpt / checkpoint.ADAPTER_WEIGHTS, ckpt / ADAPTER_CONFIG, ckpt / HEAD_WEIGHTS, ckpt / HEAD_CONFIG]
         if not all(f.is_file() for f in files):
             _pull(hub, ckpt, critic_root, ["**"])
         if not all(f.is_file() for f in files):
@@ -390,6 +491,181 @@ def gather_inputs(cfg: Mapping, hub: train_critic.CriticHub | None = None) -> In
     else:
         inputs.critic_source, inputs.critic_seed = "fresh", train_critic.lr_seed(tc["seed"], lr)
     return inputs
+
+
+def adapter_differences(a: Path, b: Path) -> list[str]:
+    """The tensors in which two adapter directories' weights files differ (names, dtype, shape or values): empty when
+    they hold the same tensors, whatever else (metadata) the files hold."""
+    from safetensors.torch import load_file
+
+    return _differences(load_file(str(a / checkpoint.ADAPTER_WEIGHTS)), load_file(str(b / checkpoint.ADAPTER_WEIGHTS)))
+
+
+def trunk_probe_D(inputs: Inputs, K: int, hub: train_critic.CriticHub | None = None) -> tuple[float, Path]:
+    """The probe_D the trunk recorded for pi_K: its metrics.jsonl row with rollout_step == K (pulled if missing)."""
+    path = inputs.trunk_dir / train_opsd.METRICS
+    if not path.is_file():
+        _pull(hub, inputs.trunk_dir, inputs.trunk_dir.parent, [train_opsd.METRICS])
+    if not path.is_file():
+        raise TrunkError(f"anchor 1 needs the trunk's {path}, which is missing (pass --hf_repo to pull it)")
+    rows = [r for r in read_rows(path) if r.get("rollout_step") == K]
+    value = rows[-1].get("probe_D") if rows else None
+    if value is None:
+        raise TrunkError(f"{path} has no probe_D in its row with rollout_step {K} (the trunk's pi_K): anchor 1 cannot "
+                         "check the policy")
+    return float(value), path
+
+
+def heldout_targets(cfg: Mapping, inputs: Inputs, hub: train_critic.CriticHub | None = None) -> dict:
+    """The critic pipeline's held-out targets at K (<critic_root>/<trunk>/heldout_p<K>.parquet: n samples of each
+    critic_heldout prompt of train.heldout_file), as train_critic.load_heldout gives them (ids, prompt_ids, p_hat_k,
+    sources, levels, n_samples), plus the file's path and sha256 and the adapter that sampled it. Refuses (TrunkError)
+    targets that are not pi_K's: every row's adapter_id must be one sha256, that of the trunk's adapters/step_00K0
+    weights file (the adapter the pipeline sampled with), whose tensors must equal the fork adapter's; and every
+    prompt must have exactly sample_idx 0..n-1, n >= 2."""
+    import pyarrow.parquet as pq
+
+    plan = inputs.critic_plan
+    path, critic_root = plan.heldout_path, plan.out_dir.parent
+    if not path.is_file():
+        _pull(hub, plan.out_dir, critic_root, [path.name])
+    if not path.is_file():
+        raise TrunkError(f"the critic's held-out targets {path} are missing (the critic pipeline writes them; pass "
+                         "--hf_repo to pull them)")
+    rows = pq.read_table(path, columns=["prompt_id", "sample_idx", "adapter_id"]).to_pylist()
+    shas = sorted({str(r.get("adapter_id")) for r in rows})
+    if len(shas) != 1:
+        raise TrunkError(f"{path}: its rows carry {len(shas)} adapter_id values {shas[:3]}; the held-out targets are "
+                         "pi_K's samples, all from one adapter")
+    adapter = plan.adapter_dir
+    if not (adapter / checkpoint.ADAPTER_WEIGHTS).is_file():
+        _pull(hub, inputs.trunk_dir, inputs.trunk_dir.parent,
+              [f"{adapter.relative_to(inputs.trunk_dir).as_posix()}/**"])
+    if not (adapter / checkpoint.ADAPTER_WEIGHTS).is_file():
+        raise TrunkError(f"the trunk's {adapter}, which sampled {path.name}, is missing (pass --hf_repo to pull it)")
+    sha = rollout.adapter_sha256(adapter)
+    if shas[0] != sha:
+        raise TrunkError(f"{path} was sampled by the adapter with sha256 {shas[0]}, not by the trunk's {adapter} "
+                         f"(sha256 {sha}): these are not pi_K's held-out targets")
+    diffs = adapter_differences(adapter, inputs.fork_adapter)
+    if diffs:
+        raise TrunkError(f"the trunk's {adapter}, which sampled {path.name}, does not hold the fork adapter's tensors "
+                         f"({inputs.fork_adapter}; {len(diffs)} differ: {diffs[:3]}): not pi_K's held-out targets")
+    records = train_critic.heldout_records({**cfg, "critic": {"heldout_file": cfg["train"]["heldout_file"]}})
+    sizes = sorted(set(Counter(r["prompt_id"] for r in rows).values()))
+    n = sizes[0] if len(sizes) == 1 else 0
+    if n < 2:
+        problems = [f"{sizes} samples per prompt: one number >= 2 expected (p_hat_K and the noise ceiling need it)"]
+    else:
+        problems = train_critic.heldout_row_problems(rows, [r["id"] for r in records], n, {r["id"] for r in records},
+                                                     sha)
+    if problems:
+        raise TrunkError(f"{path} is not the critic pipeline's held-out targets for the critic_heldout prompts of "
+                         f"{cfg['train']['heldout_file']}: {'; '.join(problems)}")
+    h = train_critic.load_heldout(dataclasses.replace(plan, heldout_samples=n), records)
+    h.update(path=path, sha256=runmeta.file_sha256(path), adapter_id=sha)
+    return h
+
+
+def recorded_v0(inputs: Inputs, hub: train_critic.CriticHub | None = None) -> tuple[dict[str, float], Path]:
+    """The sideways critic's V(s_0) per held-out prompt as the critic pipeline recorded it on the A100 for its
+    selected critic (<window dir>/critic_eval_prompts.parquet, v0), pulled if missing."""
+    import pyarrow.parquet as pq
+
+    plan = inputs.critic_plan
+    path = plan.window_dir / train_critic.CRITIC_EVAL_PROMPTS
+    if not path.is_file():
+        _pull(hub, plan.window_dir, plan.out_dir.parent, [path.name])
+    if not path.is_file():
+        raise TrunkError(f"anchor 3 needs the critic pipeline's {path}, which is missing (pass --hf_repo to pull it)")
+    rows = pq.read_table(path, columns=["prompt_id", "v0"]).to_pylist()
+    return {r["prompt_id"]: float(r["v0"]) for r in rows}, path
+
+
+def heldout_k_schema():
+    import pyarrow as pa
+
+    return pa.schema([("prompt_id", pa.string()), ("source", pa.string()), ("level", pa.int64()),
+                      ("p_hat_k", pa.float64()), ("v0", pa.float64())])
+
+
+# ---------------------------------------------------------------------------------------------------- Hub
+
+
+class PhaseBHub(train_opsd.Hub):
+    """train_opsd.Hub (pushes through scripts/hub_sync.py) plus what Phase B adds: which of the run's files the Hub
+    holds (hub_sync.py exists), and after --restart_from_k a first push that deletes the run's remote files ("--delete
+    '**'" in the same commit as the upload), so stale steps never mix with new ones."""
+
+    def __init__(self, repo: str | None, run_dir: Path, path_in_repo: str):
+        super().__init__(repo, run_dir, path_in_repo)
+        self.wipe = False  # the next push deletes every remote file of the run that it does not upload
+
+    def _call(self, action: str, *extra: str) -> int:
+        wipe = action == "push" and self.wipe
+        code = super()._call(action, *extra, *(("--delete", "**") if wipe else ()))
+        if wipe and code == 0:
+            self.wipe = False
+        return code
+
+    def _output(self, action: str, *extra: str) -> tuple[int, str, str]:
+        """hub_sync.py ``action`` with its output: (exit code, stdout, stderr)."""
+        cmd = [sys.executable, str(repo_root() / "scripts" / "hub_sync.py"), action, "--repo", self.repo, *extra]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def remote_files(self, files: Sequence[str]) -> dict[str, bool]:
+        """{file: whether the Hub holds <path_in_repo>/<file>}; HubCopyError when the Hub cannot be read."""
+        args = ["--path", self.path_in_repo]
+        for f in files:
+            args += ["--file", f]
+        code, out, err = self._output("exists", *args)
+        lines = out.strip().splitlines()
+        if code != 0 or not lines:
+            raise HubCopyError(f"--hf_repo {self.repo}: cannot check whether the Hub holds {self.path_in_repo} "
+                               f"({err.strip()[-500:] or 'no answer'}); refusing a fresh start that could push over "
+                               "a run there")
+        return {f: bool(v) for f, v in json.loads(lines[-1]).items()}
+
+
+def pull_command(repo: str, run_dir: Path, path_in_repo: str) -> str:
+    """The scripts/hub_sync.py pull command that restores ``run_dir`` from <repo>:<path_in_repo>."""
+    parts = Path(path_in_repo).parts
+    if tuple(run_dir.parts[-len(parts):]) == parts:
+        dest = train_opsd._rel(run_dir.parents[len(parts) - 1])
+        return f"python scripts/hub_sync.py pull --repo {repo} --path {path_in_repo} --dest {dest}"
+    return (f"python scripts/hub_sync.py pull --repo {repo} --path {path_in_repo} --dest DIR  (then move "
+            f"DIR/{path_in_repo} to {train_opsd._rel(run_dir)})")
+
+
+def check_hub_copy(hub: PhaseBHub, run_dir: Path, name: str, restart: bool) -> dict | None:
+    """--hf_repo, a fresh start (no local resume state): the Hub must not hold this run already (REMOTE_MARKERS: its
+    resume state or metrics), or the new steps would be pushed over (and mixed with) the old ones. Refused
+    (HubCopyError, exit 2) with the pull command that restores the run dir, so a rerun resumes; ``restart``
+    (--restart_from_k) starts over anyway, and the first push deletes the run's remote files. Returns what was found."""
+    if not hub.repo:
+        return None
+    held = hub.remote_files(REMOTE_MARKERS)
+    found = [f for f in REMOTE_MARKERS if held.get(f)]
+    out = {"remote_files": found, "restart_from_k": restart}
+    if not found:
+        return out
+    if restart:
+        hub.wipe = True
+        logger.warning("--restart_from_k: the Hub holds %s of %s; starting over from K, and the first push deletes "
+                       "the run's remote files", found, hub.path_in_repo)
+        return out
+    where = f"{hub.repo}:{hub.path_in_repo}"
+    cmd = pull_command(hub.repo, run_dir, hub.path_in_repo)
+    if held.get(REMOTE_MARKERS[0]):
+        raise HubCopyError(f"refusing a fresh start of {name}: the Hub already holds this run ({where}: {found}), and "
+                           f"a fresh start would push new steps over it. To continue it, restore the run directory and "
+                           f"rerun this command, which then resumes:\n  {cmd}\nTo start over from K instead, rerun "
+                           "with --restart_from_k: its first push deletes the run's remote files.")
+    raise HubCopyError(f"refusing a fresh start of {name}: the Hub already holds outputs of this run ({where}: "
+                       f"{found}) but no resume state, so there is nothing to resume from. Rerun with --restart_from_k "
+                       f"to start over from K (its first push deletes the run's remote files). To look at them "
+                       f"first:\n  {cmd}")
 
 
 # ------------------------------------------------------------------------------------------------- model
@@ -524,25 +800,28 @@ def reset_after(run_dir: Path, step: int, fresh: bool) -> None:
 
 
 def check_run_dir(run_dir: Path, cfg: Mapping) -> None:
-    """A Phase B run directory holds one branch of one trunk seed: refuse one whose run_meta names another."""
+    """A Phase B run directory holds one branch and variant (ramp_steps) of one trunk seed: refuse one whose run_meta
+    names another."""
     stage = (runmeta.read_run_meta(run_dir).get("stages") or {}).get(STAGE)
     if not stage:
         return
     prev = stage.get(STAGE) or {}
-    now = {"branch": cfg["phaseB"]["branch"], "seed": cfg["train"]["seed"], "trunk": trunk_name(cfg)}
+    now = {"branch": cfg["phaseB"]["branch"], "seed": cfg["train"]["seed"], "trunk": trunk_name(cfg),
+           "ramp_steps": cfg["phaseB"]["ramp_steps"]}
     then = {key: prev.get(key) for key in now}
     if then != now:
-        raise ResumeError(f"{run_dir} holds Phase B branch {then['branch']} of trunk {then['trunk']} (seed "
-                          f"{then['seed']}); refusing to write branch {now['branch']} of {now['trunk']} (seed "
-                          f"{now['seed']}) into it. Use another run_dir.")
+        raise ResumeError(f"{run_dir} holds Phase B branch {then['branch']} (ramp_steps {then['ramp_steps']}) of trunk "
+                          f"{then['trunk']} (seed {then['seed']}); refusing to write branch {now['branch']} "
+                          f"(ramp_steps {now['ramp_steps']}) of {now['trunk']} (seed {now['seed']}) into it. Use "
+                          "another run_dir.")
 
 
 def resume_point(run_dir: Path, cfg: Mapping, *, chash: str, inputs: Inputs, pool_stats: Mapping,
                  git: Mapping | None) -> dict | None:
-    """The resume state's meta, or None without one. Raises ResumeError if it is not this run's: branch, seed, trunk,
-    fork state, critic LR, source and weights, pool and config hash must match; the checkout rules are Phase A's. A
-    resume/ that holds files but no state.json (written last) is incomplete: refused, never taken for a fresh start.
-    PhaseB.restore refuses a state missing one of its parts."""
+    """The resume state's meta, or None without one. Raises ResumeError if it is not this run's: branch, variant
+    (ramp_steps), seed, trunk, fork state, critic LR, source and weights, pool and config hash must match; the
+    checkout rules are Phase A's. A resume/ that holds files but no state.json (written last) is incomplete: refused,
+    never taken for a fresh start. PhaseB.restore refuses a state missing one of its parts."""
     path = run_dir / train_opsd.RESUME_DIR
     meta = checkpoint.read_state_meta(path)
     if meta is None:
@@ -551,7 +830,8 @@ def resume_point(run_dir: Path, cfg: Mapping, *, chash: str, inputs: Inputs, poo
                               f"last. Delete {path.name}/ to start the branch over from K.")
         return None
     critic = inputs.critic_record() or {}
-    expected = {"branch": cfg["phaseB"]["branch"], "seed": cfg["train"]["seed"], "trunk": inputs.trunk,
+    expected = {"branch": cfg["phaseB"]["branch"], "ramp_steps": cfg["phaseB"]["ramp_steps"],
+                "seed": cfg["train"]["seed"], "trunk": inputs.trunk,
                 "fork_step": cfg["phaseB"]["fork_step"], "fork_adapter_sha256": inputs.fork_adapter_sha256,
                 "fork_state_sha256": inputs.fork_state_sha256,
                 "critic_lr": critic.get("lr"), "critic_source": critic.get("source"),
@@ -561,8 +841,9 @@ def resume_point(run_dir: Path, cfg: Mapping, *, chash: str, inputs: Inputs, poo
              if meta.get(key) != value]
     if diffs:
         raise ResumeError(f"refusing to resume from {run_dir / train_opsd.RESUME_DIR}: {'; '.join(diffs)}. A resume "
-                          "continues the same branch of the same trunk with the same critic and every setting outside "
-                          "train_ppo.OPERATIONAL_KEYS. Use a new run_dir, or delete resume/ to start over.")
+                          "continues the same branch and variant of the same trunk with the same critic and every "
+                          "setting outside train_ppo.OPERATIONAL_KEYS. Use a new run_dir, or delete resume/ to start "
+                          "over.")
     train_opsd.check_state_checkout(meta, git, run_dir / train_opsd.RESUME_DIR)
     return meta
 
@@ -620,15 +901,17 @@ class PhaseB(train_opsd.Trainer):
     def __init__(self, cfg: Mapping, run_dir: Path, *, llm, tokenizer, grader, model, vm: ValueModel | None,
                  inputs: Inputs, pool: Sequence[Mapping], pool_stats: Mapping, chash: str, hub: train_opsd.Hub,
                  git: Mapping | None, probe_rows: Sequence[Mapping] | None, n_steps: int, meta: dict,
-                 pilot: bool = False):
+                 pilot: bool = False, pull_hub: train_critic.CriticHub | None = None):
         import pyarrow.parquet as pq
 
         super().__init__(cfg, run_dir, llm=llm, tokenizer=tokenizer, grader=grader, model=model, pool=pool,
                          pool_stats=pool_stats, chash=chash, hub=hub, git=git, probe_rows=probe_rows)
         self.pb, self.pp, self.cc = cfg["phaseB"], cfg["phaseB"]["ppo"], cfg["phaseB"]["critic"]
         self.branch, self.K, self.n_steps = self.pb["branch"], self.pb["fork_step"], n_steps
+        self.ramp_steps, self.variant = self.pb["ramp_steps"], variant(cfg)
         self.last = self.K + n_steps
         self.inputs, self.vm, self.meta, self.pilot = inputs, vm, meta, pilot
+        self.pull_hub = pull_hub  # pulls the trunk's and the critic's files that the anchors and H2 read
         self.save_adapters = [POLICY]  # vLLM, adapters/ and resume/ get the policy alone
         self.params = adapter_parameters(model, POLICY)
         self.optimizer, self.scheduler = train_opsd.make_optimizer(cfg, self.params)
@@ -637,7 +920,7 @@ class PhaseB(train_opsd.Trainer):
         if vm is not None:
             self.critic_optimizer, self.critic_scheduler = train_critic.make_optimizer({"critic": self.cc}, vm,
                                                                                          inputs.critic_lr)
-        self.C: float | None = None  # the ramp constant C_b, measured on the first batch
+        self.C: float | None = None  # the ramp constant C_b, measured on the first batch (never with the switch)
         self.C_info: dict | None = None
         self.warmup_done = self.branch != WARMUP
         # the run's rollouts so far (resume states carry them): B3's warm-up, and every completed step's, warm-up
@@ -645,13 +928,17 @@ class PhaseB(train_opsd.Trainer):
         self.warmup_rollouts = self.rollouts_total = 0
         self.probe_set = pq.read_table(inputs.trunk_dir / train_opsd.PROBE_SET).to_pylist()  # the trunk's
         self.eval_at = set() if pilot else set(eval_steps(cfg, n_steps))
+        self.anchors: dict | None = None  # this session's check_anchors results (a fresh start)
+        self.heldout_K: dict | None = None  # H2's summary, when this session measured it
+        self._heldout: dict | None = None  # heldout_targets, loaded once
         self.totals.update(rollouts=0, warmup_rollouts=0)  # this session's
 
     # -- state
 
     def state_meta(self, step: int) -> dict:
         critic = self.inputs.critic_record() or {}
-        return {"step": step, "branch": self.branch, "seed": self.seed, "trunk": self.inputs.trunk,
+        return {"step": step, "branch": self.branch, "ramp_steps": self.ramp_steps, "ramp": self.variant,
+                "seed": self.seed, "trunk": self.inputs.trunk,
                 "fork_step": self.K, "fork_adapter_sha256": self.inputs.fork_adapter_sha256,
                 "fork_state_sha256": self.inputs.fork_state_sha256,
                 "critic_lr": critic.get("lr"), "critic_source": critic.get("source"),
@@ -744,7 +1031,7 @@ class PhaseB(train_opsd.Trainer):
         checkpoint.set_rng_state(snap["rng"])
 
     def record_meta(self, **fields) -> None:
-        """Add fields to this run's phaseB block in run_meta.json now (C_b, warm-up)."""
+        """Add fields to this run's phaseB block in run_meta.json now (C_b, warm-up, anchors, H2)."""
         self.meta.setdefault(STAGE, {}).update(fields)
         runmeta.write_stage_meta(self.run_dir, self.meta)
 
@@ -761,8 +1048,144 @@ class PhaseB(train_opsd.Trainer):
 
     def stop_before_update(self, s: int, items: Sequence[Mapping], probe: Mapping, n_batches: int, info: Mapping,
                            why: str, **fields) -> None:
-        """Phase A's stop (b1's guards call it directly), with the branch in the metrics row."""
-        super().stop_before_update(s, items, probe, n_batches, info, why, **{"branch": self.branch, **fields})
+        """Phase A's stop (b1's guards call it directly), with the branch and variant in the metrics row."""
+        super().stop_before_update(s, items, probe, n_batches, info, why,
+                                   **{"branch": self.branch, "ramp": self.variant, **fields})
+
+    # -- the start: anchors and H2
+
+    def heldout(self) -> dict:
+        """The critic pipeline's held-out targets at K (heldout_targets: checked to be pi_K's), loaded once."""
+        if self._heldout is None:
+            self._heldout = heldout_targets(self.cfg, self.inputs, self.pull_hub)
+        return self._heldout
+
+    def anchor_probe_D(self, tol: float) -> dict:
+        """Anchor 1, the policy is the trunk's pi_K: its probe_D on the trunk's probe set (train_opsd.mean_kl with this
+        run's micro-batch and chunk settings) against the probe_D the trunk recorded at rollout step K."""
+        recorded, source = trunk_probe_D(self.inputs, self.K, self.pull_hub)
+        measured = self.mean_kl(self.probe_set, "probe_D")
+        rel = abs(measured - recorded) / recorded if measured is not None and recorded > 0 else None
+        ok = rel is not None and math.isfinite(rel) and rel <= tol
+        out = {"ok": ok, "measured": measured, "recorded": recorded, "rel_diff": rel, "tol": tol,
+               "rollout_step": self.K, "n_rollouts": len(self.probe_set), "recorded_in": train_opsd._rel(source)}
+        if not ok:
+            out["error"] = (f"anchor 1 (the policy is the trunk's pi_K) failed: the policy's probe_D on the trunk's "
+                            f"probe set is {measured}, the trunk recorded {recorded} at rollout step {self.K} "
+                            f"({source}): a relative gap of {rel} > phaseB.anchors.probe_rel_tol = {tol}. Loading the "
+                            "base model "
+                            "instead shows up as a gap of ~60%; if the platform's numerics alone explain it, raise "
+                            "phaseB.anchors.probe_rel_tol")
+        return out
+
+    def anchor_vllm_adapter(self) -> dict:
+        """Anchor 2, vLLM gets exactly the fork: the policy saved for vLLM (adapter_current/, the policy alone, as every
+        step saves it) holds the fork adapter's tensors: the same names, torch.equal on each (tensors, not the file's
+        sha256: PEFT versions may write other metadata)."""
+        path = checkpoint.save_adapter(self.model, self.run_dir / train_opsd.ADAPTER_CURRENT, atomic=False,
+                                       selected_adapters=self.save_adapters)
+        diffs = adapter_differences(path, self.inputs.fork_adapter)
+        out = {"ok": not diffs, "path": train_opsd.ADAPTER_CURRENT, "sha256": rollout.adapter_sha256(path),
+               "fork_adapter": train_opsd._rel(self.inputs.fork_adapter), "n_tensors": len(self.params),
+               "n_differences": len(diffs), "differences": diffs[:10]}
+        if diffs:
+            out["error"] = (f"anchor 2 (vLLM gets exactly the fork) failed: the adapter saved for vLLM ({path}) and "
+                            f"the fork adapter ({self.inputs.fork_adapter}) differ in {len(diffs)} tensors: "
+                            f"{diffs[:5]}")
+        return out
+
+    def anchor_sideways_critic(self, tol: float) -> dict:
+        """Anchor 3 (b2), the critic is the sideways critic: V(s_0) on the critic pipeline's held-out prompts
+        (train_critic.predict_states) against the values that pipeline recorded on the A100 for its selected critic
+        (critic_eval_prompts.parquet's v0), prompt by prompt."""
+        h = self.heldout()
+        reference, source = recorded_v0(self.inputs, self.pull_hub)
+        out = {"ok": False, "tol": tol, "n_prompts": len(h["ids"]), "reference": train_opsd._rel(source),
+               "checkpoint": train_opsd._rel(self.inputs.critic_dir)}
+        if set(reference) != set(h["ids"]):
+            out["error"] = (f"anchor 3 (b2's critic is the sideways critic): {source} holds V(s_0) of "
+                            f"{len(reference)} prompts, the held-out targets have {len(h['ids'])} others")
+            return out
+        v0 = train_critic.predict_states(self.vm, h["prompt_ids"], self.budget)
+        diffs = np.abs(v0 - np.array([reference[i] for i in h["ids"]], dtype=np.float64))
+        worst = int(np.argmax(np.nan_to_num(diffs, nan=np.inf)))
+        out.update(ok=bool(diffs.max() <= tol), max_abs_diff=float(diffs.max()), mean_abs_diff=float(diffs.mean()),
+                   worst_prompt=h["ids"][worst], worst_v0=float(v0[worst]), worst_reference=reference[h["ids"][worst]])
+        if not out["ok"]:
+            out["error"] = (f"anchor 3 (b2's critic is the sideways critic) failed: V(s_0) of {self.inputs.critic_dir} "
+                            f"on the {len(v0)} held-out prompts is up to {out['max_abs_diff']:.4g} from the values the "
+                            f"critic pipeline recorded ({source}; {h['ids'][worst]}: {v0[worst]:.4g} vs "
+                            f"{reference[h['ids'][worst]]:.4g}) > phaseB.anchors.v0_abs_tol = {tol}")
+        return out
+
+    def check_anchors(self) -> dict:
+        """The platform anchors (module docstring), on a fresh start and in the pilot, before any generation or update.
+        All three run; then any failure raises TrunkError (exit 2) with the measured and expected values. The results
+        go into run_meta (phaseB.anchors) either way. b2-b4 also load and check the held-out targets H2 reads, so a b3
+        whose targets are not pi_K's stops here, before its warm-up generates."""
+        started = time.perf_counter()
+        ac = self.pb["anchors"]
+        out = {"probe_D": self.anchor_probe_D(ac["probe_rel_tol"]), "vllm_adapter": self.anchor_vllm_adapter(),
+               "sideways_critic": None}
+        failed = [a["error"] for a in (out["probe_D"], out["vllm_adapter"]) if not a["ok"]]
+        if self.vm is not None:
+            try:
+                self.heldout()  # the held-out targets must be pi_K's
+            except TrunkError as exc:
+                failed.append(str(exc))
+            else:
+                if self.inputs.critic_source == "sideways":
+                    a3 = out["sideways_critic"] = self.anchor_sideways_critic(ac["v0_abs_tol"])
+                    failed += [] if a3["ok"] else [a3["error"]]
+        out.update(ok=not failed, seconds=round(time.perf_counter() - started, 2), checked_at=runmeta.now_iso())
+        self.anchors = out
+        self.record_meta(anchors=out)
+        if failed:
+            raise TrunkError("refusing to start: the start-up checks failed before any generation:\n  - "
+                             + "\n  - ".join(failed))
+        critic = out["sideways_critic"]
+        logger.info("anchors passed: probe_D %.6g vs the trunk's %.6g (relative gap %.2e); the vLLM adapter holds the "
+                    "fork's %d tensors%s", out["probe_D"]["measured"], out["probe_D"]["recorded"],
+                    out["probe_D"]["rel_diff"], out["vllm_adapter"]["n_tensors"],
+                    f"; the sideways critic's V(s_0) is within {critic['max_abs_diff']:.2e} of the A100's on "
+                    f"{critic['n_prompts']} prompts" if critic else "")
+        return out
+
+    def measure_heldout_K(self) -> dict:
+        """H2: the branch's critic before the first policy update (b3: after its warm-up) on the critic pipeline's
+        held-out targets (pi_K's samples, checked): V(s_0) per prompt against p_hat_K, the mean reward of its samples.
+        EV (stats.explained_variance), its percentile bootstrap CI over prompts (phaseB.critic_heldout), bias
+        (mean V(s_0) - mean p_hat_K) and the binomial noise ceiling. Writes critic_heldout_K.parquet (per prompt) and
+        .json, and the summary into run_meta (phaseB.critic_heldout_K); the first metrics row carries it too."""
+        h = self.heldout()
+        ch = self.pb["critic_heldout"]
+        started = time.perf_counter()
+        v0 = train_critic.predict_states(self.vm, h["prompt_ids"], self.budget)
+        p = np.asarray(h["p_hat_k"], dtype=np.float64)
+        ev = stats.explained_variance(p, v0)
+        ceiling = stats.binomial_noise_ceiling(p, h["n_samples"])
+        summary = {
+            "ev": ev, "ev_ci": stats.bootstrap_ci(stats.explained_variance_rows, (p, v0), ch["bootstrap_replicates"],
+                                                  ch["bootstrap_seed"]),
+            "bias": float(v0.mean() - p.mean()), "noise_ceiling": ceiling,
+            "ev_over_ceiling": ev / ceiling if ev is not None and ceiling else None,
+            "v0_mean": float(v0.mean()), "p_hat_k_mean": float(p.mean()), "n_prompts": int(p.size),
+            "n_samples": h["n_samples"], "critic": self.inputs.critic_source, "after_warmup": self.branch == WARMUP,
+            "rollout_step": self.K,
+            "targets": {"file": train_opsd._rel(h["path"]), "sha256": h["sha256"], "adapter_id": h["adapter_id"]},
+            "seconds": round(time.perf_counter() - started, 2), "measured_at": runmeta.now_iso()}
+        rows = [{"prompt_id": pid, "source": src, "level": lv, "p_hat_k": float(pk), "v0": float(v)}
+                for pid, src, lv, pk, v in zip(h["ids"], h["sources"], h["levels"], p, v0)]
+        _write_parquet(rows, heldout_k_schema(), self.run_dir / f"{HELDOUT_K}.parquet")
+        runmeta.atomic_write_json(self.run_dir / f"{HELDOUT_K}.json", summary)
+        self.heldout_K = summary
+        self.record_meta(critic_heldout_K=summary)
+        ci = summary["ev_ci"]
+        logger.info("H2: the %s critic%s at K=%d on %d held-out prompts x %d samples: EV %s (95%% CI %s..%s), bias %s, "
+                    "noise ceiling %s", summary["critic"], " (after its warm-up)" if summary["after_warmup"] else "",
+                    self.K, summary["n_prompts"], summary["n_samples"], ev, ci["low"], ci["high"], summary["bias"],
+                    ceiling)
+        return summary
 
     # -- passes
 
@@ -777,8 +1200,9 @@ class PhaseB(train_opsd.Trainer):
         as policy_backward forms them, so the first minibatch's rho is exactly 1): per item ``kl_ref`` =
         KL(pi_theta || pi_K) per position and, with ``old_logprobs``, ``old_logprob`` = log pi_theta(y_t) of the
         sampled tokens (ppo.token_logprobs, as blended_backward computes it), also stored as logp_s (the sampler
-        gap). Returns the token-mean KL."""
-        total, count = 0.0, 0
+        gap). Returns the token-mean KL and the token-mean entropy of pi_theta (ppo.token_entropy: fp32, chunked, from
+        the same logits)."""
+        total, total_H, count = 0.0, 0.0, 0
         chunk = self.tc["chunk_size"]
         for g in groups:
             mb = [items[i] for i in g]
@@ -792,6 +1216,7 @@ class PhaseB(train_opsd.Trainer):
                     targets = scoring.completion_targets(completions, device=mask.device)
                     with torch.no_grad():
                         lp = ppo.token_logprobs(cur, targets, chunk).float().cpu().numpy()
+                total_H += float(ppo.token_entropy(cur, mask, chunk).sum())
                 with with_adapter(self.model, REF):
                     ref, _ = train_opsd.policy_logits(self.model, s_prompts, completions, adapter=True, grad=False)
                 D, _ = scoring.per_token_fkl(ref, cur, mask, chunk_size=chunk)  # KL(cur || ref)
@@ -806,7 +1231,7 @@ class PhaseB(train_opsd.Trainer):
                 count += int(mask.sum())
                 del cur, ref, D, mask
         self.model.eval()
-        return {"kl_to_pi_K": total / count if count else None}
+        return {"kl_to_pi_K": total / count if count else None, "entropy": total_H / count if count else None}
 
     def check_fork(self, kl: float | None) -> None:
         """At the fork, before any update, the policy adapter must be the fork's: KL to the frozen copy is 0."""
@@ -824,7 +1249,8 @@ class PhaseB(train_opsd.Trainer):
         """ppo.gae twice over each rollout (R at its last valid token only, V = 0 after it, EOS-ended or truncated):
         lambda_actor -> the advantages, whitened over the batch's valid tokens (once per batch); lambda_critic -> the
         value targets, which with lambda 1 and gamma 1 are R at every valid token: checked, because the critic's update
-        (train_critic.minibatch_backward) trains on R. The actor's advantages are never the critic's targets."""
+        (train_critic.minibatch_backward) trains on R. The actor's advantages are never the critic's targets. A
+        non-finite V or advantage at a valid token raises NonFiniteValues first (ppo_step stops the run on it)."""
         lengths = [len(it["completion_token_ids"]) for it in items]
         T = max(lengths, default=0)
         V = torch.zeros((len(items), T), dtype=torch.float64)
@@ -835,6 +1261,12 @@ class PhaseB(train_opsd.Trainer):
         R = torch.tensor([float(it["reward"]) for it in items], dtype=torch.float64)
         A, _ = ppo.gae(V, R, mask, lam=self.pp["lambda_actor"], gamma=self.pp["gamma"])
         _, returns = ppo.gae(V, R, mask, lam=self.pp["lambda_critic"], gamma=self.pp["gamma"])
+        bad_v, bad_a = int((~torch.isfinite(V[mask])).sum()), int((~torch.isfinite(A[mask])).sum())
+        if bad_v or bad_a:
+            raise NonFiniteValues(f"the critic's V(s_t) is not finite at {bad_v} and the advantages at {bad_a} of the "
+                                  f"batch's {int(mask.sum())} valid tokens",
+                                  {"n_nonfinite_values": bad_v, "n_nonfinite_advantages": bad_a,
+                                   "n_tokens": int(mask.sum())})
         if not torch.equal(returns[mask], R.unsqueeze(1).expand_as(returns)[mask]):
             raise RuntimeError("the lambda_critic returns are not the reward R at every valid token, which is what the "
                                "critic trains on: phaseB.ppo.lambda_critic and gamma must be 1.0")
@@ -967,7 +1399,7 @@ class PhaseB(train_opsd.Trainer):
 
     def b1_step(self, s: int) -> dict:
         """B1: Phase A's vanilla OPSD step (Trainer.opsd_pass and opsd_update: the sampler-gap stop, deferred
-        normalization, clip, the non-finite guards, AdamW), plus the KL to pi_K before the update."""
+        normalization, clip, the non-finite guards, AdamW), plus the KL to pi_K and the entropy before the update."""
         timings, started = self.begin()
         items, sampled = self.sample_batch(s, timings)
         probe = self.probe_now(items, s, timings)
@@ -983,10 +1415,10 @@ class PhaseB(train_opsd.Trainer):
         summary = train_opsd.summarize_step(items, self.arm)
         if self.teacher_thinking:
             summary.update(train_opsd.thinking_stats(items))
-        row = {"step": s + 1, "rollout_step": s, "branch": self.branch, "seed": self.seed, "alpha": None,
-               "lr": lr, **summary, "grad_norm_preclip": norm, "clipped": norm > self.tc["grad_clip"],
-               "kl_to_pi_K": ref["kl_to_pi_K"], **probe, "n_micro_batches": opsd["n_micro_batches"],
-               "micro_batch_tokens": self.tc["micro_batch_tokens"]}
+        row = {"step": s + 1, "rollout_step": s, "branch": self.branch, "seed": self.seed, "ramp": self.variant,
+               "alpha": None, "lr": lr, **summary, "grad_norm_preclip": norm, "clipped": norm > self.tc["grad_clip"],
+               "kl_to_pi_K": ref["kl_to_pi_K"], "entropy": ref["entropy"], **probe,
+               "n_micro_batches": opsd["n_micro_batches"], "micro_batch_tokens": self.tc["micro_batch_tokens"]}
         data.append_jsonl(self.run_dir / train_opsd.TOP_TOKENS, [{
             "step": s + 1, "rollout_step": s,
             "tokens": train_opsd.top_tokens(items, self.tok, self.tc["top_tokens"], self.tc["top_tokens_context"])}])
@@ -996,7 +1428,7 @@ class PhaseB(train_opsd.Trainer):
         """B2-B4: one PPO step (module docstring)."""
         tc, pp, cc = self.tc, self.pp, self.cc
         step = s + 1
-        alpha = ppo.ramp_alpha(step, self.K, self.pb["ramp_steps"])
+        alpha = ppo.ramp_alpha(step, self.K, self.ramp_steps)
         timings, started = self.begin()
         items, sampled = self.sample_batch(s, timings)
         probe = self.probe_now(items, s, timings)
@@ -1020,9 +1452,12 @@ class PhaseB(train_opsd.Trainer):
         pre = {"ev_v0": train_critic.ev_v0(items, [it["value"] for it in items]),
                "ev_v0_reward": stats.explained_variance(r0, v0), "v0_mean": float(np.mean(v0)) if v0 else None,
                "critic_bias": float(np.mean(v0) - np.mean(r0)) if v0 else None}
-        adv = self.advantages(items)
+        try:
+            adv = self.advantages(items)
+        except NonFiniteValues as exc:  # before any update: the state after s updates is saved
+            self.stop(s, items, probe, {"reason": "non_finite_values", "step": step, **exc.info}, str(exc), **at_stop)
         measured = None
-        if self.C is None:  # the first Phase B batch: C_b, before any policy update
+        if self.C is None and self.ramp_steps > 1:  # the first batch of a ramp: C_b, before any policy update
             with _timer(timings, "ramp_constant", sync=self.cuda):
                 measured = self.measure_ramp_constant(items, groups0)
             self.C, self.C_info = measured["C_b"], measured
@@ -1111,10 +1546,10 @@ class PhaseB(train_opsd.Trainer):
         total = ppo.PPOStats()
         for es in ppo_by_epoch:
             total = total + es
-        row = {"step": step, "rollout_step": s, "branch": self.branch, "seed": self.seed, "alpha": alpha,
-               "C_b": self.C, **({"ramp_constant": measured} if measured else {}),
+        row = {"step": step, "rollout_step": s, "branch": self.branch, "seed": self.seed, "ramp": self.variant,
+               "alpha": alpha, "C_b": self.C, **({"ramp_constant": measured} if measured else {}),
                "lr": lrs[0] if lrs else None, "lrs": lrs, "lr_critic": lrs_critic[0] if lrs_critic else None,
-               **batch_stats(items), **probe, "kl_to_pi_K": ref["kl_to_pi_K"],
+               **batch_stats(items), **probe, "kl_to_pi_K": ref["kl_to_pi_K"], "entropy": ref["entropy"],
                "loss_ppo": ppo_by_epoch[0].loss, "loss_ppo_by_epoch": [es.loss for es in ppo_by_epoch],
                "loss_opsd": sum_D0 / n0 if alpha < 1 and n0 else None,
                "token_mean_D": sum_D0 / n0 if alpha < 1 and n0 else None,
@@ -1132,21 +1567,25 @@ class PhaseB(train_opsd.Trainer):
                # token budgets: the policy's (fixed, as Phase A's); the critic's, halved and retried on an OOM
                "micro_batch_tokens": tc["micro_batch_tokens"], "critic_micro_batch_tokens": self.budget.tokens,
                "critic_oom_halvings": self.budget.halvings}
+        if s == self.K and self.heldout_K is not None:
+            row["critic_heldout_K"] = self.heldout_K  # H2, measured before this first update
         return self.finish(s, items, sampled, row, timings, started, alpha=alpha)
 
     def finish(self, s: int, items: Sequence[Mapping], sampled: Mapping, row: dict, timings: Counter,
                started: float, alpha: float | None) -> dict:
-        """Rollouts parquet, checkpoints (policy adapter in vLLM's format, critic), evals, the metrics row, resume
-        states and Hub pushes of policy step s+1."""
+        """Rollouts parquet, checkpoints (policy adapter in vLLM's format, its sha256 in the row; the critic), evals,
+        the metrics row, resume states and Hub pushes of policy step s+1."""
         step, run_dir = s + 1, self.run_dir
         memory = train_opsd.gpu_memory() if self.cuda else {"peak_gpu_mem_gb": None, "gpu_mem_used_gb": None}
         _write_parquet(rollout_rows(items, arm=self.arm, seed=self.seed, s=s, branch=self.branch, alpha=alpha,
                                     adapter_id=sampled["adapter_id"], temperature=self.cfg["sampling"]["temperature"]),
                        rollout_schema(), run_dir / train_opsd.ROLLOUTS_DIR / f"{step_name(s)}.parquet")
+        saved = None  # adapters/step_XXXX's sha256: scripts/eval_final.py checks the adapter it evaluates against it
         if step % self.tc["checkpoint_every"] == 0 or step in self.eval_at or step == self.last:
             with _timer(timings, "save"):
-                checkpoint.save_adapter(self.model, run_dir / train_opsd.ADAPTERS_DIR / step_name(step),
-                                        selected_adapters=[POLICY])
+                path = checkpoint.save_adapter(self.model, run_dir / train_opsd.ADAPTERS_DIR / step_name(step),
+                                               selected_adapters=[POLICY])
+                saved = rollout.adapter_sha256(path)
                 if self.vm is not None:
                     checkpoint.write_dir_atomic(run_dir / CRITICS_DIR / step_name(step), self.vm.save)
         if step in self.eval_at:
@@ -1157,7 +1596,7 @@ class PhaseB(train_opsd.Trainer):
                    rollouts_total=self.rollouts_total,
                    new_tokens=sampled["generation"]["new_tokens"],
                    new_tokens_per_s=sampled["generation"]["new_tokens_per_s"], grading=sampled["grading"], **memory,
-                   adapter_id=sampled["adapter_id"], rollout_sha=rollout.rollout_sha(items),
+                   adapter_id=sampled["adapter_id"], adapter_sha256=saved, rollout_sha=rollout.rollout_sha(items),
                    prompt_ids_sha=rollout.prompt_ids_sha(self.schedule.step_ids(s)),
                    by_group=train_opsd.group_metrics(items))
         row.update(timings={k: round(v, 3) for k, v in timings.items()},
@@ -1185,12 +1624,12 @@ class PhaseB(train_opsd.Trainer):
         def fmt(x):
             return "n/a" if x is None else f"{x:.4g}"
 
-        logger.info("step %d/%d [%s s%d] alpha %s reward %s gap %s KL(pi_K) %s loss_ppo %s loss_opsd %s grad %s value "
-                    "loss %s (%.1fs, peak %s GB)", row["step"], self.last, self.branch, self.seed,
+        logger.info("step %d/%d [%s s%d] alpha %s reward %s gap %s KL(pi_K) %s entropy %s loss_ppo %s loss_opsd %s "
+                    "grad %s value loss %s (%.1fs, peak %s GB)", row["step"], self.last, self.branch, self.seed,
                     fmt(row.get("alpha")), fmt(row.get("reward_mean")), fmt(row.get("sampler_gap")),
-                    fmt(row.get("kl_to_pi_K")), fmt(row.get("loss_ppo")), fmt(row.get("loss_opsd", row.get("loss"))),
-                    fmt(row.get("grad_norm_preclip")), fmt(row.get("value_loss")), row["wall_seconds"],
-                    row.get("peak_gpu_mem_gb"))
+                    fmt(row.get("kl_to_pi_K")), fmt(row.get("entropy")), fmt(row.get("loss_ppo")),
+                    fmt(row.get("loss_opsd", row.get("loss"))), fmt(row.get("grad_norm_preclip")),
+                    fmt(row.get("value_loss")), row["wall_seconds"], row.get("peak_gpu_mem_gb"))
         gap = row.get("sampler_gap")
         if gap is not None and gap > self.tc["sampler_gap_warn"]:
             logger.warning("step %d: sampler_gap %.3f > %.3f nats: vLLM may be sampling with a stale adapter",
@@ -1207,6 +1646,8 @@ class PhaseB(train_opsd.Trainer):
     def run(self, start: int) -> dict:
         if not self.warmup_done:
             self.warmup()
+        if self.vm is not None and start == self.K:  # H2, before the first policy update (b3: after its warm-up)
+            self.measure_heldout_K()
         if self.branch == "b1" and start == self.K and not self.pilot:
             self.eval_fork()
         for s in range(start, self.last):
@@ -1266,48 +1707,227 @@ class PhaseB(train_opsd.Trainer):
                       "n_tensors": len(self.vm.adapter_parameters()), "head_in_features": self.vm.head.in_features}
         return {"policy": policy, "critic": critic}
 
+    def pilot_evals(self) -> dict:
+        """The pilot's evals after its steps, on the last step's adapter: the production eval (Trainer.evaluate:
+        evaluation.eval_checkpoint, both sets, mean@k, limit train.eval_limit = --pilot_eval), timed; then MATH-500
+        alone, timed, from which the projection estimates a MATH-500 mean@16 eval. They exercise the eval path on the
+        platform before the real runs."""
+        limit = self.tc["eval_limit"]
+        started = time.perf_counter()
+        row = self.evaluate(self.last)
+        t_eval = time.perf_counter() - started
+        configs = [c for c in evaluation.load_eval_configs(self.cfg) if c["name"] == "math500"]
+        if not configs:
+            raise ValueError(f"{self.cfg['eval']['config']} defines no math500 eval")
+        started = time.perf_counter()
+        out = evaluation.eval_checkpoint(self.cfg, adapter_path=self.run_dir / train_opsd.ADAPTERS_DIR /
+                                         step_name(self.last), llm=self.llm, grader=self.grader, eval_configs=configs,
+                                         output_dir=self.run_dir / PILOT_EVAL_DIR / "math500", limit=limit)
+        t_math = time.perf_counter() - started
+        math500 = out["summary"].get("math500") or {}
+        result = {"limit": limit, "samples_per_prompt": self.cfg["eval"]["samples_per_prompt"], "step": self.last,
+                  "t_eval_s": round(t_eval, 3), "summary": row["evals"],
+                  "math500": {"t_s": round(t_math, 3), "generation_s": math500.get("generation_seconds"),
+                              "score": math500.get("score"), "n": math500.get("n")}}
+        logger.info("pilot evals: the production eval (both sets) %.1f s, MATH-500 alone %.1f s (generation %s s)",
+                    t_eval, t_math, result["math500"]["generation_s"])
+        return result
+
 
 # ----------------------------------------------------------------------------------------------- the pilot
 
 
+def phase_times(cfg: Mapping, rows: Sequence[Mapping]) -> dict:
+    """The pilot's per-phase mean seconds over its completed steps (``rows``; a stop's row has no timings), in the
+    projection's notation:
+      t_gen  = generate + grade + save + probe / probe_every (probe: its mean over the steps that probed)
+      t_ref  = old_logprobs, t_val = values, t_pol = policy_update, t_crit = critic_update
+      t_tea  = teacher, over the ramp steps (alpha < 1)
+      t_cb   = ramp_constant at the first step (measuring C_b)
+      t_tn   = ramp_constant on a later ramp step (the two terms' norms on the first minibatch)
+    Each is None when the pilot did not measure it."""
+    done = [r for r in rows if "early_stop" not in r and r.get("timings")]
+
+    def mean(key: str, sel: Sequence[Mapping]) -> float | None:
+        return float(np.mean([float(r["timings"].get(key) or 0.0) for r in sel])) if sel else None
+
+    ramp = [r for r in done if r.get("alpha") is not None and r["alpha"] < 1]
+    first = [r for r in ramp if r.get("ramp_constant")]
+    probed = [r for r in done if r.get("probe_D") is not None]
+    t_probe = mean("probe", probed)
+    t_gen = None
+    if done:
+        t_gen = (mean("generate", done) + mean("grade", done) + mean("save", done)
+                 + (t_probe or 0.0) / cfg["train"]["probe_every"])
+    return {"t_gen": t_gen, "t_probe": t_probe, "t_ref": mean("old_logprobs", done), "t_val": mean("values", done),
+            "t_pol": mean("policy_update", done), "t_crit": mean("critic_update", done),
+            "t_tea": mean("teacher", ramp), "t_cb": mean("ramp_constant", first),
+            "t_tn": mean("ramp_constant", [r for r in ramp if not r.get("ramp_constant")]),
+            "n_steps": len(done), "n_ramp_steps": len(ramp)}
+
+
+PROJECTION_FORMULAS = {
+    "switch_step": "t_sw = t_gen + t_ref + t_val + t_pol + t_crit",
+    "ramp_run": "N_B t_sw + (R - 1)(t_tea + t_tn) + t_cb",
+    "b1_step": "t_gen + t_ref + t_tea / E + t_pol / E (an estimate: one pass where PPO makes E = ppo.epochs)",
+    "b3_extra": "W (t_gen + t_crit / E), W = the warm-up's rollout steps (one epoch per batch)",
+    "evals_per_run": "len(eval_steps) t_eval, plus b1's fork eval",
+    "final_evals": "(2 per run + 1 per seed + 1 base) t_eval16",
+    "t_eval16": "(final_eval.samples_per_prompt / eval.samples_per_prompt) x the MATH-500-alone eval: generating and "
+                "grading both scale with the samples",
+    "stage": "hours = seconds x (1 + margin) / 3600; a stage runs only if it fits the hours left",
+}
+
+
+def projection(cfg: Mapping, times: Mapping, *, t_eval: float | None, t_eval16: float | None, hours: float | None,
+               pilot_hours: float | None = None) -> dict:
+    """Decision 5's stages, in order (STAGE_PLAN), projected from the pilot's per-phase mean seconds (phase_times),
+    with N_B = phaseB.steps, R = phaseB.ramp_steps and E = phaseB.ppo.epochs:
+      switch step    t_sw = t_gen + t_ref + t_val + t_pol + t_crit
+      ramp run       N_B t_sw + (R - 1)(t_tea + t_tn) + t_cb
+      switch run     N_B t_sw
+      b1 step        t_gen + t_ref + t_tea / E + t_pol / E      (an estimate: one pass instead of E)
+      b3 extra       W (t_gen + t_crit / E), W = the warm-up's rollout steps (one epoch per batch)
+      evals per run  len(eval_steps(N_B)) t_eval, plus b1's fork eval
+      final evals    (2 per run + 1 per seed + 1 base) t_eval16
+    t_eval: the pilot's production eval (both sets, mean@4); t_eval16: MATH-500 at mean@16, the MATH-500-alone eval x
+    (16 / 4). Each stage's hours carry phaseB.pilot.margin. With ``hours`` (the GPU hours left after the pilot), a
+    stage is planned only if it fits the hours left; the final-evals stages cover the runs of the stages planned before
+    them. Also the largest N_B in [phaseB.pilot.min_steps, the warm-up's first rollout step - K] for which the primary
+    stage alone fits ``hours``. Without t_eval / t_eval16 (--pilot_eval none or N), evals count as 0 and are flagged."""
+    pb, pc = cfg["phaseB"], cfg["phaseB"]["pilot"]
+    R, E, K = pb["ramp_steps"], pb["ppo"]["epochs"], pb["fork_step"]
+    lo, hi = pb["warmup_rollout_steps"]
+    margin, n_b = pc["margin"], pb["steps"]
+    out = {"available": False, "formulas": PROJECTION_FORMULAS, "margin": margin, "n_b": n_b, "ramp_steps": R,
+           "hours": hours, "t_eval_s": t_eval, "t_eval16_s": t_eval16,
+           "evals_included": t_eval is not None and t_eval16 is not None, "stages": [], "largest_n_b": None,
+           "hours_for_min_steps": None}
+    if pb["branch"] == "b1":
+        out["why"] = ("a b1 pilot measures no PPO phase (values, critic updates, C_b, the term norms): run the pilot "
+                      "on b2 of the ramp variant (README)")
+        return out
+    if R == 1:
+        out["why"] = ("a switch pilot cannot estimate b1 or the ramp: it never computes the teacher's logits, C_b or "
+                      "the term norms. Run the pilot on b2 of the ramp variant (configs/phaseB.yaml, README)")
+        return out
+    needed = ("t_gen", "t_ref", "t_val", "t_pol", "t_crit", "t_tea", "t_cb", "t_tn")
+    missing = [k for k in needed if times.get(k) is None]
+    if missing:
+        out["why"] = f"the pilot did not measure {missing} (it needs two steps with alpha < 1)"
+        return out
+    t = times
+    ev, ev16 = t_eval or 0.0, t_eval16 or 0.0
+    t_sw = t["t_gen"] + t["t_ref"] + t["t_val"] + t["t_pol"] + t["t_crit"]
+    t_b1 = t["t_gen"] + t["t_ref"] + t["t_tea"] / E + t["t_pol"] / E
+    ramp_extra = (R - 1) * (t["t_tea"] + t["t_tn"]) + t["t_cb"]
+    b3_extra = (hi - lo + 1) * (t["t_gen"] + t["t_crit"] / E)
+
+    def run_seconds(branch: str, kind: str, n: int) -> float:
+        evals = len(eval_steps(cfg, n)) * ev
+        if branch == "b1":
+            return n * t_b1 + evals + ev  # + b1's fork eval
+        return (n * t_sw + (ramp_extra if kind == "ramp" else 0.0) + (b3_extra if branch == WARMUP else 0.0)
+                + evals)
+
+    def h(seconds: float) -> float:
+        return seconds * (1.0 + margin) / 3600.0
+
+    out.update(available=True, t_switch_step_s=t_sw, t_b1_step_s=t_b1, ramp_extra_s=ramp_extra, b3_extra_s=b3_extra)
+    planned: list[tuple] = []  # runs of the stages planned so far
+    used = 0.0
+    for key, label, runs in STAGE_PLAN:
+        entry: dict = {"stage": key, "label": label}
+        if key == "pilot":
+            entry.update(hours=pilot_hours, done=True)
+            out["stages"].append(entry)
+            continue
+        if key == "base_eval":
+            seconds = ev
+        elif key in ("final_evals", "seed2_final_evals"):
+            seeds = PRIMARY_SEEDS if key == "final_evals" else (EXTRA_SEED,)
+            done = [r for r in planned if r[2] in seeds]
+            seconds = (2 * len(done) + len({r[2] for r in done}) + (key == "final_evals")) * ev16
+            entry["targets"] = {"runs": len(done), "seeds": len({r[2] for r in done}),
+                                "base": int(key == "final_evals")}
+        else:
+            per_run = {plan_name(cfg, *r): h(run_seconds(*r[:2], n_b)) for r in runs}
+            entry["runs"] = per_run
+            seconds = sum(run_seconds(*r[:2], n_b) for r in runs)
+        entry["hours"] = h(seconds)
+        fits = hours is None or used + entry["hours"] <= hours
+        entry["fits"] = None if hours is None else fits
+        if fits:
+            used += entry["hours"]
+            planned += list(runs)
+            entry["running_total"] = used
+        elif runs:  # in order, how many of its runs would fit the hours left
+            left, prefix = hours - used, []
+            for name, run_hours in entry["runs"].items():
+                if run_hours > left:
+                    break
+                left -= run_hours
+                prefix.append(name)
+            entry["runs_that_fit"] = prefix
+        out["stages"].append(entry)
+    out["total_hours"] = used
+
+    def primary_hours(n: int) -> float:
+        return h(sum(run_seconds(b, k, n) for b, k, _ in STAGE_PLAN[2][2]))
+
+    cap = lo - K
+    out["hours_for_min_steps"] = primary_hours(pc["min_steps"])
+    if hours is not None:
+        fitting = [n for n in range(pc["min_steps"], cap + 1) if primary_hours(n) <= hours]
+        out["largest_n_b"] = max(fitting) if fitting else None
+    return out
+
+
 def pilot_report(cfg: Mapping, rows: Sequence[Mapping], hours: float | None, *, adapters: Mapping | None = None,
-                 round_trip: Mapping | None = None, stopped: Mapping | None = None) -> dict:
+                 round_trip: Mapping | None = None, stopped: Mapping | None = None, anchors: Mapping | None = None,
+                 heldout_k: Mapping | None = None, evals: Mapping | None = None,
+                 pilot_seconds: float | None = None) -> dict:
     """What the pilot measured (``rows``: its metrics rows, a stop's row included), and what comes out of it:
-    - the projection: hours for phaseB.pilot.runs runs x phaseB.steps steps at the mean step time of the completed
-      steps plus phaseB.pilot.margin, and the largest N_B >= phaseB.pilot.min_steps that fits ``hours`` (capped
-      where B3's warm-up prompts begin);
+    - the anchors and H2 (as a real start measures them), the adapters, the checkpoint round trip, the evals;
+    - the projection (projection: decision 5's stages and the largest N_B >= phaseB.pilot.min_steps for the primary
+      stage), from the per-phase mean timings of the completed steps;
     - Phase B's train.sampler_gap_stop = max(gap_stop_floor, gap_stop_factor x the mean sampler gap of its steps),
       to commit to configs/phaseB.yaml before the full runs."""
-    pb, pc = cfg["phaseB"], cfg["phaseB"]["pilot"]
+    pc = cfg["phaseB"]["pilot"]
     done = [r for r in rows if "early_stop" not in r]
-    t_step = float(np.mean([r["wall_seconds"] for r in done])) if done else None
-    per_step = t_step * (1.0 + pc["margin"]) if t_step else None
     gaps = [r["sampler_gap"] for r in rows if r.get("sampler_gap") is not None]
     gap_mean = float(np.mean(gaps)) if gaps else None
-    out = {"steps": [r["step"] for r in rows], "alpha": [r.get("alpha") for r in rows], "t_step_s": t_step,
-           "timings_mean_s": ({k: float(np.mean([r["timings"].get(k, 0.0) for r in done])) for k in TIMING_KEYS}
-                              if done else {}),
-           "sampler_gap": [r.get("sampler_gap") for r in rows], "sampler_gap_mean": gap_mean,
-           "sampler_gap_stop": (max(pc["gap_stop_floor"], pc["gap_stop_factor"] * gap_mean)
-                                if gap_mean is not None else None),
-           "gap_stop_floor": pc["gap_stop_floor"], "gap_stop_factor": pc["gap_stop_factor"],
-           "rho_dev_mean": [r.get("rho_dev_mean") for r in rows], "rho_dev_max": [r.get("rho_dev_max") for r in rows],
-           "C_b": next((r["C_b"] for r in rows if r.get("C_b") is not None), None),
-           "peak_gpu_mem_gb": max((r.get("peak_gpu_mem_gb") or 0.0 for r in done), default=None),
-           "gpu_mem_used_gb": max((r.get("gpu_mem_used_gb") or 0.0 for r in done), default=None),
-           "adapters": dict(adapters) if adapters is not None else None,
-           "checkpoint_round_trip": dict(round_trip) if round_trip is not None else None,
-           "stopped": dict(stopped) if stopped is not None else None,
-           "runs": pc["runs"], "n_b": pb["steps"], "margin": pc["margin"],
-           "projected_hours": pc["runs"] * pb["steps"] * per_step / 3600 if per_step else None,
-           "hours": hours, "largest_n_b": None, "hours_for_min_steps": None}
-    if per_step:
-        out["hours_for_min_steps"] = pc["runs"] * pc["min_steps"] * per_step / 3600
-        if hours is not None:
-            cap = pb["warmup_rollout_steps"][0] - pb["fork_step"]
-            fit = min(int(hours * 3600 // (pc["runs"] * per_step)), cap)
-            out["largest_n_b"] = fit if fit >= pc["min_steps"] else None
-    return out
+    times = phase_times(cfg, rows)
+    full = evals is not None and evals.get("limit") is None
+    t_eval = evals["t_eval_s"] if full else None
+    factor = cfg["phaseB"]["final_eval"]["samples_per_prompt"] / cfg["eval"]["samples_per_prompt"]
+    t_eval16 = factor * evals["math500"]["t_s"] if full else None
+    proj = projection(cfg, times, t_eval=t_eval, t_eval16=t_eval16, hours=hours,
+                      pilot_hours=pilot_seconds / 3600 if pilot_seconds is not None else None)
+    return {"steps": [r["step"] for r in rows], "alpha": [r.get("alpha") for r in rows],
+            "ramp": [r.get("ramp") for r in rows],
+            "t_step_s": float(np.mean([r["wall_seconds"] for r in done])) if done else None,
+            "timings_mean_s": ({k: float(np.mean([r["timings"].get(k, 0.0) for r in done])) for k in TIMING_KEYS}
+                               if done else {}),
+            "phase_times_s": times,
+            "sampler_gap": [r.get("sampler_gap") for r in rows], "sampler_gap_mean": gap_mean,
+            "sampler_gap_stop": (max(pc["gap_stop_floor"], pc["gap_stop_factor"] * gap_mean)
+                                 if gap_mean is not None else None),
+            "gap_stop_floor": pc["gap_stop_floor"], "gap_stop_factor": pc["gap_stop_factor"],
+            "rho_dev_mean": [r.get("rho_dev_mean") for r in rows], "rho_dev_max": [r.get("rho_dev_max") for r in rows],
+            "entropy": [r.get("entropy") for r in rows],
+            "C_b": next((r["C_b"] for r in rows if r.get("C_b") is not None), None),
+            "peak_gpu_mem_gb": max((r.get("peak_gpu_mem_gb") or 0.0 for r in done), default=None),
+            "gpu_mem_used_gb": max((r.get("gpu_mem_used_gb") or 0.0 for r in done), default=None),
+            "adapters": dict(adapters) if adapters is not None else None,
+            "anchors": dict(anchors) if anchors is not None else None,
+            "critic_heldout_K": dict(heldout_k) if heldout_k is not None else None,
+            "evals": dict(evals) if evals is not None else None,
+            "checkpoint_round_trip": dict(round_trip) if round_trip is not None else None,
+            "stopped": dict(stopped) if stopped is not None else None,
+            "pilot_hours": pilot_seconds / 3600 if pilot_seconds is not None else None,
+            "projection": proj, "hours": hours, "largest_n_b": proj["largest_n_b"],
+            "hours_for_min_steps": proj["hours_for_min_steps"]}
 
 
 def print_pilot(report: Mapping) -> None:
@@ -1330,12 +1950,31 @@ def print_pilot(report: Mapping) -> None:
                      f"{critic['source']} ({where}{sha}), LR {fmt(critic['lr'])}")
     elif adapters:
         lines.append("  no critic (b1)")
+    anchors = report.get("anchors")
+    if anchors:
+        a1, a2, a3 = anchors["probe_D"], anchors["vllm_adapter"], anchors.get("sideways_critic")
+        lines.append(f"  anchor 1, pi_K: probe_D {fmt(a1['measured'], '.6g')} vs the trunk's "
+                     f"{fmt(a1['recorded'], '.6g')} (relative gap {fmt(a1['rel_diff'], '.2e')}, tolerance "
+                     f"{a1['tol']}): {'ok' if a1['ok'] else 'FAILED'}")
+        lines.append(f"  anchor 2, vLLM's adapter: {a2['n_tensors']} tensors, {a2['n_differences']} differ from the "
+                     f"fork's: {'ok' if a2['ok'] else 'FAILED'}")
+        if a3:
+            lines.append(f"  anchor 3, the sideways critic: max |V(s_0) - A100's| {fmt(a3.get('max_abs_diff'), '.2e')} "
+                         f"over {a3['n_prompts']} prompts (tolerance {a3['tol']}): {'ok' if a3['ok'] else 'FAILED'}")
+    h2 = report.get("critic_heldout_K")
+    if h2:
+        ci = h2["ev_ci"]
+        lines.append(f"  H2 at K: the {h2['critic']} critic{' after its warm-up' if h2['after_warmup'] else ''} on "
+                     f"{h2['n_prompts']} held-out prompts x {h2['n_samples']}: EV {fmt(h2['ev'])} (95% CI "
+                     f"{fmt(ci['low'])}..{fmt(ci['high'])}), bias {fmt(h2['bias'])}, noise ceiling "
+                     f"{fmt(h2['noise_ceiling'])}")
     gap_stop = report["sampler_gap_stop"]
     lines += [f"  alpha per step: {[fmt(x) for x in report['alpha']]}",
               f"  sampler_gap per step (vLLM's LoRA serving): {[fmt(x) for x in report['sampler_gap']]}, mean "
               f"{fmt(report['sampler_gap_mean'])}",
               f"  |rho - 1| on the first minibatch: mean {[fmt(x) for x in report['rho_dev_mean']]}, max "
               f"{[fmt(x) for x in report['rho_dev_max']]}",
+              f"  entropy per step: {[fmt(x) for x in report['entropy']]}",
               f"  C_b = {fmt(report['C_b'])}"]
     trip = report.get("checkpoint_round_trip")
     if trip:
@@ -1343,15 +1982,41 @@ def print_pilot(report: Mapping) -> None:
                                                   f"differences {trip['differences'][:5]}")
         lines.append(f"  checkpoint: resume/ at policy step {trip['step']} ({fmt(trip['size_gb'], '.2f')} GB) saved "
                      f"and loaded back through the resume path in {trip['seconds']:.1f} s: {verdict}")
+    evals = report.get("evals")
+    if evals:
+        scores = {name: e.get("score") for name, e in (evals.get("summary") or {}).items()}
+        lines.append(f"  evals at step {evals['step']} (limit {evals['limit']}, mean@{evals['samples_per_prompt']}): "
+                     f"{scores} in {evals['t_eval_s']:.1f} s; MATH-500 alone {evals['math500']['t_s']:.1f} s "
+                     f"(generation {fmt(evals['math500']['generation_s'], '.1f')} s)")
+    t = report["phase_times_s"]
     lines += [f"  per step (mean): {timings}",
+              "  phases (s): " + ", ".join(f"{k} {fmt(t[k], '.1f')}" for k in ("t_gen", "t_ref", "t_val", "t_pol",
+                                                                                 "t_crit", "t_tea", "t_cb", "t_tn")),
               f"  peak memory: {fmt(report['peak_gpu_mem_gb'], '.1f')} GB training, "
               f"{fmt(report['gpu_mem_used_gb'], '.1f')} GB on the GPU",
-              f"  t_step = {fmt(report['t_step_s'], '.1f')} s",
-              f"  projected: {report['runs']} runs x {report['n_b']} steps x t_step x {1 + report['margin']:.2f} = "
-              f"{fmt(report['projected_hours'], '.1f')} h"]
-    if report["hours"] is not None:
+              f"  t_step = {fmt(report['t_step_s'], '.1f')} s"]
+    proj = report["projection"]
+    if not proj["available"]:
+        lines.append(f"  no projection: {proj['why']}")
+    else:
+        lines.append(f"  projection (decision 5, N_B {proj['n_b']}, ramp {proj['ramp_steps']}, margin "
+                     f"{proj['margin']:.0%}; --hours {fmt(proj['hours'])} after the pilot): switch step "
+                     f"{proj['t_switch_step_s']:.0f} s, b1 step ~{proj['t_b1_step_s']:.0f} s, ramp extra "
+                     f"{proj['ramp_extra_s']:.0f} s, b3 extra {proj['b3_extra_s']:.0f} s, t_eval "
+                     f"{fmt(proj['t_eval_s'], '.0f')} s, t_eval16 {fmt(proj['t_eval16_s'], '.0f')} s")
+        if not proj["evals_included"]:
+            lines.append("  (evals not measured at full size: they count as 0 h below; rerun with --pilot_eval full)")
+        for i, st in enumerate(proj["stages"], 1):
+            if st["stage"] == "pilot":
+                lines.append(f"    {i}. {st['label']}: done ({fmt(st['hours'], '.2f')} h)")
+                continue
+            verdict = {None: "", True: "fits", False: "DOES NOT FIT"}[st["fits"]]
+            total = f", running total {st['running_total']:.1f} h" if st.get("running_total") is not None else ""
+            extra = f"; in order, these of its runs fit: {st['runs_that_fit']}" if st.get("runs_that_fit") else ""
+            lines.append(f"    {i}. {st['label']}: {st['hours']:.1f} h{total}  {verdict}{extra}")
+    if report["hours"] is not None and proj["available"]:
         largest = report["largest_n_b"]
-        lines.append(f"  within {report['hours']} h: the largest N_B >= the minimum is "
+        lines.append(f"  the primary stage alone within {report['hours']} h: the largest N_B >= the minimum is "
                      f"{largest if largest is not None else 'none'} (the minimum needs "
                      f"{fmt(report['hours_for_min_steps'], '.1f')} h)")
     if report.get("stopped"):
@@ -1366,11 +2031,16 @@ def print_pilot(report: Mapping) -> None:
 
 
 def finish_pilot(cfg: Mapping, run_dir: Path, trainer: PhaseB, hours: float | None, *,
-                 round_trip: Mapping | None = None, stopped: Mapping | None = None) -> dict:
-    """pilot_report over the pilot's metrics rows: written to pilot_report.json and printed."""
+                 round_trip: Mapping | None = None, stopped: Mapping | None = None, evals: Mapping | None = None,
+                 pilot_seconds: float | None = None) -> dict:
+    """pilot_report over the pilot's metrics rows: written to pilot_report.json and printed. A resumed pilot reports
+    the anchors and H2 of the session that started it (run_meta keeps them)."""
     rows = [r for r in read_rows(run_dir / train_opsd.METRICS) if r.get("step", 0) > cfg["phaseB"]["fork_step"]]
+    started = trainer.meta.get(STAGE) or {}
     report = pilot_report(cfg, rows, hours, adapters=trainer.adapters_info(rows), round_trip=round_trip,
-                          stopped=stopped)
+                          stopped=stopped, anchors=trainer.anchors or started.get("anchors"),
+                          heldout_k=trainer.heldout_K or started.get("critic_heldout_K"), evals=evals,
+                          pilot_seconds=pilot_seconds)
     runmeta.atomic_write_json(run_dir / PILOT_REPORT, report)
     print_pilot(report)
     return report
@@ -1380,74 +2050,91 @@ def finish_pilot(cfg: Mapping, run_dir: Path, trainer: PhaseB, hours: float | No
 
 
 def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequence[str] = (),
-          hf_repo: str | None = None, pilot: bool = False, pilot_eval_limit: int | None = None,
-          hours: float | None = None, allow_env_change: bool = False) -> dict:
-    """Run one Phase B branch, or resume it from run_dir/resume/. Returns totals (timing.json)."""
+          hf_repo: str | None = None, pilot: bool = False, pilot_eval: str | int = "full",
+          hours: float | None = None, allow_env_change: bool = False, restart_from_k: bool = False) -> dict:
+    """Run one Phase B branch, or resume it from run_dir/resume/. Returns totals (timing.json). ``pilot_eval``: the
+    pilot's evals, "none", "full" or a number of examples per set (a smoke eval)."""
     validate_config(cfg)
     cfg = copy.deepcopy(dict(cfg))
     pb, tc = cfg["phaseB"], cfg["train"]
     if pilot:
-        tc["eval_limit"] = pilot_eval_limit
+        tc["eval_limit"] = None if pilot_eval in ("none", "full") else int(pilot_eval)
     n_steps = pb["pilot"]["steps"] if pilot else pb["steps"]
     branch, seed, K = pb["branch"], tc["seed"], pb["fork_step"]
     name = run_name(cfg)
     run_dir = run_dir_for(cfg, pilot)
     run_dir.mkdir(parents=True, exist_ok=True)
     check_run_dir(run_dir, cfg)
-    hub = train_opsd.Hub(None if pilot else hf_repo, run_dir, f"{STAGE}/{name}")
+    hub = PhaseBHub(None if pilot else hf_repo, run_dir, f"{STAGE}/{name}")
     hub.check()
-    inputs = gather_inputs(cfg, train_critic.CriticHub(hf_repo))
+    pull_hub = train_critic.CriticHub(hf_repo)
+    inputs = gather_inputs(cfg, pull_hub)
     pool, pool_stats = train_opsd.load_pool(cfg)
     probe_rows, probe_info = train_opsd.load_probe_file(cfg)
     chash = config_hash(cfg)
     git = runmeta.git_info()
     state = resume_point(run_dir, cfg, chash=chash, inputs=inputs, pool_stats=pool_stats, git=git)
+    if restart_from_k and state is not None:
+        raise ResumeError(f"--restart_from_k starts {name} over from K, but {run_dir / train_opsd.RESUME_DIR} holds a "
+                          f"resume state (policy step {state['step']}): delete it to start over, or drop "
+                          "--restart_from_k to resume")
+    hub_copy = check_hub_copy(hub, run_dir, name, restart_from_k) if state is None else None
     start = int(state["step"]) if state else K
     history = train_opsd.start_history(run_dir, STAGE)
     env = runmeta.session_env()
     env_changes = (runmeta.check_session_env(history, env, allow=allow_env_change, where=str(run_dir))
                    if state is not None else [])
+    previous = (((runmeta.read_run_meta(run_dir).get("stages") or {}).get(STAGE) or {}).get(STAGE) or {})
+    carried = {key: previous[key] for key in CARRIED_META if state is not None and previous.get(key) is not None}
     if state is None and (run_dir / train_opsd.METRICS).exists():
         logger.warning("%s has outputs but no resume state: starting again from K=%d and replacing them", run_dir, K)
     reset_after(run_dir, start, fresh=state is None)
 
     meta = runmeta.collect(cfg, stage=STAGE, config_path=config_path, overrides=overrides, with_platform=False)
     meta.update(status="running", phaseB={
-        "run_dir": train_opsd._rel(run_dir), "branch": branch, "seed": seed, "fork_step": K, "steps": n_steps,
-        "pilot": pilot, "config_hash": chash, "hash_version": HASH_VERSION, "start_step": start, **inputs.record(),
-        "pool": pool_stats, "probe_file": probe_info, "hf_path": hub.path_in_repo if hub.repo else None,
-        "ramp_constant": state.get("ramp_constant") if state else None},
+        "run_dir": train_opsd._rel(run_dir), "name": name, "branch": branch, "ramp_steps": pb["ramp_steps"],
+        "ramp": variant(cfg), "seed": seed, "fork_step": K, "steps": n_steps, "pilot": pilot, "config_hash": chash,
+        "hash_version": HASH_VERSION, "start_step": start, **inputs.record(), "pool": pool_stats,
+        "probe_file": probe_info, "hf_path": hub.path_in_repo if hub.repo else None, "hub_copy": hub_copy,
+        "ramp_constant": state.get("ramp_constant") if state else None, **carried},
                 resume_history=[*history, {"start_step": start, "commit": git.get("commit"), "dirty": git.get("dirty"),
                                            "started_at": meta["started_at"], "env": env,
-                                           "allow_env_change": allow_env_change, "env_changes": env_changes}])
+                                           "allow_env_change": allow_env_change, "env_changes": env_changes,
+                                           "restart_from_k": restart_from_k}])
     runmeta.write_stage_meta(run_dir, meta)
     wall = time.time()
-    trainer, round_trip = None, None
+    trainer, round_trip, evals = None, None, None
     try:
         with grading.GradingPool(cfg) as grader:
             llm = rollout.make_llm(cfg, enable_lora=True)
             model, vm = build_model(cfg, inputs, chplatform.device())
             trainer = PhaseB(cfg, run_dir, llm=llm, tokenizer=llm.get_tokenizer(), grader=grader, model=model, vm=vm,
                              inputs=inputs, pool=pool, pool_stats=pool_stats, chash=chash, hub=hub, git=git,
-                             probe_rows=probe_rows, n_steps=n_steps, meta=meta, pilot=pilot)
+                             probe_rows=probe_rows, n_steps=n_steps, meta=meta, pilot=pilot, pull_hub=pull_hub)
             if state is not None:
-                trainer.restore(run_dir / train_opsd.RESUME_DIR)
+                trainer.restore(run_dir / train_opsd.RESUME_DIR)  # a resume skips the anchors: run_meta has them
+            else:
+                trainer.check_anchors()  # before any generation or update
             totals = trainer.run(start)
             if pilot:
                 round_trip = trainer.round_trip()  # before anything else touches the RNG
-                if pilot_eval_limit:
-                    trainer.evaluate(trainer.last)
+                if pilot_eval != "none":
+                    evals = trainer.pilot_evals()
     except EarlyStopped as stop:
         meta.update(status="stopped", early_stop=stop.info, finished_at=runmeta.now_iso(),
                     platform=chplatform.platform_info())
         if pilot and trainer is not None:  # what the pilot measured up to the stop (the gap, |rho - 1|, ...)
-            meta["pilot_report"] = finish_pilot(cfg, run_dir, trainer, hours, stopped=stop.info)
+            meta["pilot_report"] = finish_pilot(cfg, run_dir, trainer, hours, stopped=stop.info,
+                                                pilot_seconds=time.time() - wall)
         runmeta.write_stage_meta(run_dir, meta)
         hub.push(f"phaseB {name} stopped at step {stop.info['step']}", include_resume=True)
         raise
     except BaseException as exc:
         meta.update(status="failed", error=f"{type(exc).__name__}: {exc}"[:2000], finished_at=runmeta.now_iso(),
                     platform=chplatform.platform_info())
+        if pilot and trainer is not None and isinstance(exc, TrunkError):  # e.g. an anchor: what it measured
+            meta["pilot_report"] = finish_pilot(cfg, run_dir, trainer, hours, pilot_seconds=time.time() - wall,
+                                                stopped={"reason": "refused", "error": str(exc)[:2000]})
         runmeta.write_stage_meta(run_dir, meta)
         hub.push(f"phaseB {name} failed", include_resume=False)
         raise
@@ -1463,7 +2150,8 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
     meta.update(status="done", finished_at=entry["finished_at"], wall_seconds=entry["wall_seconds"],
                 platform=chplatform.platform_info(), totals=entry)
     if pilot:
-        meta["pilot_report"] = finish_pilot(cfg, run_dir, trainer, hours, round_trip=round_trip)
+        meta["pilot_report"] = finish_pilot(cfg, run_dir, trainer, hours, round_trip=round_trip, evals=evals,
+                                            pilot_seconds=time.time() - wall)
     runmeta.write_stage_meta(run_dir, meta)
     hub.push_meta(f"phaseB {name} done")  # the last step's push went out before the final status
     logger.info("Phase B %s: policy steps %d..%d done in %.1f min; outputs in %s", name, start + 1, K + n_steps,
@@ -1471,19 +2159,39 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
     return totals
 
 
+def pilot_eval_arg(text: str) -> str | int:
+    """--pilot_eval: none, full, or a number of examples per eval set (a smoke eval)."""
+    if text in ("none", "full"):
+        return text
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected none, full or a number of examples, got {text!r}") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"a number of examples must be >= 1, got {n}")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="scripts/train_ppo.py", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("overrides", nargs="*", metavar="key=value", help="config overrides, e.g. phaseB.steps=40")
-    parser.add_argument("--config", default=DEFAULT_CONFIG, help=f"config file (default {DEFAULT_CONFIG})")
+    parser.add_argument("--config", default=DEFAULT_CONFIG, help=f"config file (default {DEFAULT_CONFIG}; the switch "
+                        "variant: configs/phaseB_switch.yaml)")
     parser.add_argument("--branch", choices=BRANCHES, required=True, help="b1 | b2 | b3 | b4 (phaseB.branch)")
     parser.add_argument("--seed", type=int, required=True, help="the trunk seed (train.seed): forks van-s<seed>")
     parser.add_argument("--hf_repo", default=None, help="private HF dataset repo: pull the trunk's and the critic's "
-                        "files, push run_dir to phaseB/<branch>-s<seed>")
+                        "files, push run_dir to phaseB/<run name>")
+    parser.add_argument("--restart_from_k", action="store_true",
+                        help="start over from K although the Hub holds this run (a fresh start is refused then); the "
+                             "first push deletes the run's remote files")
     parser.add_argument("--pilot", action="store_true", help="phaseB.pilot.steps steps into phaseB.pilot_root, no "
-                        "push, no evals; prints the timings and the projection")
-    parser.add_argument("--hours", type=float, default=None, help="pilot: the GPU hours for the full runs")
-    parser.add_argument("--pilot_eval_limit", type=int, default=None, help="pilot: a smoke eval of this many examples")
+                        "push; the anchors, H2, the evals and the projection of decision 5's stages")
+    parser.add_argument("--hours", type=float, default=None,
+                        help="pilot: the GPU hours left after the pilot, for decision 5's stages")
+    parser.add_argument("--pilot_eval", type=pilot_eval_arg, default="full", metavar="{none,full,N}",
+                        help="pilot: after its steps, the production eval (both sets, mean@4) and MATH-500 alone, "
+                             "timed (full, the default); N examples per set (a smoke eval); or none")
     parser.add_argument("--allow_dirty", action="store_true",
                         help="start even if the git tree has uncommitted changes (run_meta records git diff --stat)")
     parser.add_argument("--allow_env_change", action="store_true",
@@ -1512,7 +2220,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         train(cfg, config_path=args.config, overrides=overrides, hf_repo=args.hf_repo, pilot=args.pilot,
-              pilot_eval_limit=args.pilot_eval_limit, hours=args.hours, allow_env_change=args.allow_env_change)
+              pilot_eval=args.pilot_eval, hours=args.hours, allow_env_change=args.allow_env_change,
+              restart_from_k=args.restart_from_k)
     except (ResumeError, TrunkError, runmeta.EnvChangeError, train_opsd.ProbeFileError,
             data.PoolFingerprintError) as exc:
         logger.error("%s", exc)

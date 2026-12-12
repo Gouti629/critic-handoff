@@ -566,3 +566,41 @@ def test_check_rho_on_the_real_path():
                                   logp_old=old, advantages=adv)
     with pytest.raises(ppo.RhoCheckError, match="mean"):
         ppo.check_rho(failed.ppo, 1e-3)
+
+
+# ------------------------------------------------------------------------------------------------ entropy
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1, 4, 64])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_token_entropy_matches_a_float64_reference_and_ignores_padding(dtype, chunk_size):
+    s64, _, _, _, _ = _batch(23)
+    logits = s64.to(dtype)
+    poisoned = torch.where(MASK.unsqueeze(-1), logits, torch.full((), NAN, dtype=dtype))  # padding: NaN logits
+    H = ppo.token_entropy(poisoned, MASK, chunk_size)
+    logp = logits.double().log_softmax(-1)  # the same (rounded) logits, float64
+    reference = torch.where(MASK, -(logp.exp() * logp).sum(-1), torch.zeros((), dtype=torch.float64))
+    assert H.dtype == torch.float32 and not H.requires_grad
+    torch.testing.assert_close(H.double(), reference, rtol=1e-5, atol=1e-6)
+    assert bool((H[~MASK] == 0).all()) and bool((H[MASK] > 0).all())
+    # a -inf logit (probability 0) adds nothing; a uniform distribution over V tokens has entropy log V
+    banned = logits.clone()
+    banned[..., 0] = -INF
+    logp_b = logits[..., 1:].double().log_softmax(-1)
+    expected = torch.where(MASK, -(logp_b.exp() * logp_b).sum(-1), torch.zeros((), dtype=torch.float64))
+    torch.testing.assert_close(ppo.token_entropy(banned, MASK, chunk_size).double(), expected, rtol=1e-5, atol=1e-6)
+    flat = ppo.token_entropy(torch.zeros(B, T, V, dtype=dtype), MASK, chunk_size)
+    torch.testing.assert_close(flat[MASK], torch.full_like(flat[MASK], math.log(V)))
+
+
+def test_token_entropy_of_float64_logits_is_float64_and_a_nan_at_a_valid_position_stays():
+    s64, _, _, _, _ = _batch(29)
+    H = ppo.token_entropy(s64, MASK)
+    assert H.dtype == torch.float64
+    bad = s64.clone()
+    bad[0, 0, 3] = NAN
+    assert math.isnan(float(ppo.token_entropy(bad, MASK)[0, 0]))
+    with pytest.raises(ValueError, match="mask"):
+        ppo.token_entropy(s64, MASK[:, :3])
+    with pytest.raises(ValueError, match="chunk_size"):
+        ppo.token_entropy(s64, MASK, chunk_size=0)
