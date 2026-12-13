@@ -746,6 +746,15 @@ Decided before any Phase B data. Nothing a training step computes changes.
 | 3 | **Seed 2 enters the pooled claims only with its mean@16 final evals.** A comparison uses mean@16 over the seeds that have all its targets at mean@16, the others noted ("seed 2: mean@4 only, left out"); mean@4 only when no seed has them. The projection plans each seed-2 run together with its two final evals (seed 2's pi_K with its first run); there is no separate seed-2 eval stage. | The all-or-nothing choice pulled every seed to mean@4 when seed 2 had only mean@4: sampling noise alone makes the pooled CI about 1.6x as wide over three seeds at mean@4 (1,500 prompt-seeds x 4 samples) as over two at mean@16 (1,000 x 16). |
 | 4 | **One engine setting:** `engine.gpu_memory_utilization: 0.25` in `configs/phaseB.yaml` (operational) for the pilots, the runs and the evals. | At 0.25 (48 GB of 192) the KV cache (~40 GB) still holds a full batch of 128 x ~2,300 tokens (~34 GB at ~112 KB a token), so it need not change with the concurrency verdict. |
 
+### v1.5.2 amendments
+
+Decided before any Phase B data. Nothing a training step computes changes.
+
+| # | Amendment | Why |
+|---|---|---|
+| 1 | **The concurrency verdict compares a step only with the same seed's solo step.** The three pilots must be one branch and variant (exit 2 otherwise). The verdict uses only the concurrent pilots with the solo pilot's seed (conc-s0, together at least 3 kept steps; exit 2 if there is none). Another seed's pilot (conc-s1) is the load: its window bounds the kept steps, and its ratios are listed as "another seed's steps: not in the verdict". | Two seeds' step times differ by their own workload. In Phase A (A100, van-s0/s1/s2), seed 1's step time differed from seed 0's by -13% to +19% per step, and its mean over any 8 steps between 41 and 100 ran 0.96-1.06x seed 0's (seed 2: 0.96-1.14x). Generated tokens do not explain it (correlation of the logs 0.04-0.16). Half the pooled ratios carried that offset, moving the mean by roughly 3-7%: enough to flip a verdict near 1.6. |
+| 2 | **Seed 2 runs only as far as the projection says:** the first N runs in the pre-registered order (N from the pilot report's seed-2 stage), each followed by its final evals, and none started once the hours left no longer cover it with its evals. | The projection usually plans a prefix of seed 2 (`runs_that_fit`); a run cut off by the credits costs its hours and adds nothing to any claim. |
+
 - **Names.** A run is `b1-<trunk>` for b1 and `<branch>-<variant>-<trunk>` for b2-b4, `<variant>` being
   `ramp<R>` (`phaseB.ramp_steps` = R > 1) or `switch` (R = 1) and `<trunk>` the Phase A run it forks:
   `b1-van-s0`, `b2-ramp10-van-s0`, `b2-switch-van-s0`, `b4-ramp10-van-tthink-s0`. Its directory is
@@ -919,6 +928,12 @@ It prints and writes `pilot_report.json`:
 the seed-1 pilot first: it pulls seed 1's trunk and critic files, which the solo pilot (seed 0) already pulled. Start
 the seed-0 one 60 s later. The solo pilot has already written vLLM's compile cache, so no longer stagger is needed.
 
+The verdict reads conc-s0 against the solo pilot: both are seed 0, so they sample the same batches step by step and
+only the contention differs. A ratio across seeds would add the seeds' own workload difference: in Phase A, seed 1's
+mean step time over 8 steps ran 0.96-1.06x seed 0's, which moves a pooled mean by roughly 3-7%, enough to flip a
+verdict near 1.6. conc-s1 is the second run's load: started 60 s earlier, its steps drift in phase against seed 0's,
+so they sample the overlaps the real runs will see.
+
 ```bash
 python scripts/train_ppo.py --branch b2 --seed 1 --pilot --pilot_eval none --hf_repo $HF \
     run_dir=runs/phaseB_pilot/conc-s1 phaseB.pilot.steps=8 &
@@ -929,20 +944,26 @@ wait
 python scripts/concurrency_check.py runs/phaseB_pilot/b2-ramp10-van-s0 runs/phaseB_pilot/conc-s0 runs/phaseB_pilot/conc-s1
 ```
 
-`scripts/concurrency_check.py` compares steps that ran beside the other pilot's steps, never beside its start-up
-(the engine load, the pulls, anchors 1-5 and H2 contend for almost nothing, so a step beside them has a ratio near 1):
+`scripts/concurrency_check.py` reads each pilot's seed, branch and variant from its `run_meta.json` and refuses
+(exit 2) pilots that are not one branch and variant. It compares steps that ran beside the other pilot's steps, never
+beside its start-up (the engine load, the pulls, anchors 1-5 and H2 contend for almost nothing, so a step beside them
+has a ratio near 1):
 - the other pilot's window is the span of its completed steps, from its first step's start
   (`finished_at - wall_seconds`) to its last step's end;
 - a step is kept only if its whole interval lies inside that window (its edges included) and the solo pilot has the
   same step; every other step is listed as dropped, with its reason: "outside the other pilot's steps" or "no solo
   step to match";
-- each concurrent pilot needs at least 3 kept steps; otherwise it exits 2 with the counts: rerun the pilots with
-  more steps (`phaseB.pilot.steps`).
+- the verdict uses only the concurrent pilots with the solo pilot's seed (conc-s0), which together need at least 3
+  kept steps; otherwise it exits 2 with the counts: rerun the pilots with more steps (`phaseB.pilot.steps`). With
+  no concurrent pilot of the solo pilot's seed, it exits 2;
+- a pilot of another seed (conc-s1) is the load: its window bounds conc-s0's kept steps, its ratios are listed as
+  "another seed's steps: not in the verdict", and it needs no kept steps.
 
-It prints each pilot's kept and dropped steps, the per-step time ratio concurrent / solo (mean and max), the implied
-throughput 2 / mean ratio, each pilot's peak GPU memory, and the verdict: **two at a time** if the mean ratio is
-<= 1.6 (at least 1.25x the throughput; compared with a tolerance of 1e-9), else **one at a time**. It writes
-`concurrency_check.json` next to the solo pilot. If the verdict is two at a time:
+It prints each pilot's kept and dropped steps, the per-step time ratio concurrent / solo of the verdict's pilot (mean
+and max), the implied throughput 2 / mean ratio, each pilot's peak GPU memory, and the verdict: **two at a time** if
+the mean ratio is <= 1.6 (at least 1.25x the throughput; compared with a tolerance of 1e-9), else **one at a time**.
+It writes `concurrency_check.json` next to the solo pilot, naming the pilots the verdict used (`verdict_pilots`) and
+the load (`load_pilots`). If the verdict is two at a time:
 - run two loops in parallel, one for seed 0's runs and one for seed 1's, splitting each stage's runs between them,
   and run the final evals beside a training run;
 - divide the projection's stage hours by the measured throughput;
@@ -982,12 +1003,21 @@ for seed in 0 1; do for branch in b2 b4; do                               # 4. t
   python scripts/train_ppo.py --config configs/phaseB_switch.yaml --branch $branch --seed $seed --hf_repo $HF
 done; done
 python scripts/eval_final.py --seeds 0 1 --hf_repo $HF                    # 5. final evals of what is done
-for run in "--branch b2" "--branch b4" "--config configs/phaseB_switch.yaml --branch b2" \
-           "--config configs/phaseB_switch.yaml --branch b4" "--branch b3" "--branch b1"; do  # 6. seed 2, in order
+N=<the number of seed-2 runs that fit: see below>                         # 6. seed 2: the first N, in order
+runs=("--branch b2" "--branch b4" "--config configs/phaseB_switch.yaml --branch b2"
+      "--config configs/phaseB_switch.yaml --branch b4" "--branch b3" "--branch b1")
+for run in "${runs[@]:0:$N}"; do
   python scripts/train_ppo.py $run --seed 2 --hf_repo $HF
   python scripts/eval_final.py --seeds 2 --hf_repo $HF                    #    each run with its final evals
 done
 ```
+
+N comes from the solo pilot's `pilot_report.json` (`runs/phaseB_pilot/b2-ramp10-van-s0/`), the seed-2 stage of
+`projection.stages`: 6 if it `fits`, else the length of its `runs_that_fit` (0 if it has none). If the verdict was
+two at a time, count again with the stage hours divided by the measured throughput: walk the stage's `runs` (each
+run's hours with its evals), in order, divided by the throughput, while they fit the hours left after stage 5.
+Before each seed-2 run, compare the GPU hours left with that run's projected hours (with its evals, the stage's
+`runs`), and stop when it no longer fits: a run cut off by the credits costs its hours and adds nothing to any claim.
 
 Seed 2 enters the pooled claims only with its mean@16 final evals (v1.5.1), so each seed-2 run is followed by
 `eval_final.py --seeds 2`: it evaluates the run just done (and seed 2's pi_K after the first) and skips what it
@@ -1063,4 +1093,4 @@ Rerunning a command resumes from `resume/`.
 | `resume/` | One atomic state: `policy/`, `policy_optimizer.pt`, `policy_scheduler.pt`, `critic/`, `critic_optimizer.pt`, `critic_scheduler.pt` (b2-b4), `rng.pt`, `state.json` (step, branch, ramp_steps and ramp, seed, K, trunk, the fork state's sha256s, the critic's source, LR and sha256, C_b and its norms, the run's rollout counts, config hash, commit and clean-tree flag; a non-finite stop as `unstable`, which no resume accepts; written last) |
 | `run_meta.json`, `timing.json` | Provenance as Phase A's, plus the name, variant, trunk, the fork state's sha256, the critic's source, LR and sha256, the anchors, H2, C_b, the warm-up and what the Hub held at the start (`hub_copy`), `non_finite_guard: true` (the guard is always on), and a stop's `early_stop` (a non-finite one with its saved policy's path and sha256); `pilot_report.json` and `pilot_eval/` for a pilot. `timing.json`: this session's work (steps_done, rollouts), and the run's `warmup_rollouts` and `total_rollouts` (warm-up included, across sessions: the count Fig 2 charges a branch) |
 | `runs/phaseB_final/` | `scripts/eval_final.py`: `evals_final.jsonl` (one row per target: run, step, points, carried_forward, stopped_at and stop_reason, adapter path and sha256, settings, summary), `<target>/quick_eval_*.json` (the per-problem results), `report/` (`scripts/phaseB_report.py`); Hub `phaseB_final/` |
-| `runs/phaseB_pilot/<solo pilot>/concurrency_check.json` | `scripts/concurrency_check.py`: each concurrent pilot's kept steps (with their ratios against the solo pilot's) and dropped steps (with the reason), each pilot's step window, mean and max ratio, throughput, each pilot's peak memory, the verdict |
+| `runs/phaseB_pilot/<solo pilot>/concurrency_check.json` | `scripts/concurrency_check.py`: the pilots' branch, variant and seeds; each concurrent pilot's kept steps (with their ratios against the solo pilot's) and dropped steps (with the reason), whether it is in the verdict or the load; each pilot's step window; `verdict_pilots` and `load_pilots`; mean and max ratio, throughput, each pilot's peak memory, the verdict |
