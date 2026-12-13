@@ -11,8 +11,10 @@ run_dir: null                 # null -> <phaseB.out_root>/<run name> (<phaseB.pi
                               #   for b1, <branch>-ramp<R>-<trunk> or <branch>-switch-<trunk> for b2-b4 (README)
 
 engine:
-  gpu_memory_utilization: 0.30  # AMD MI300X (192 GB): ~58 GB for vLLM, the rest for the base, three adapters, two
-                                #   optimizers and the logits. Set it from the pilot's gpu_mem_used_gb / peak_gpu_mem_gb
+  gpu_memory_utilization: 0.25  # AMD MI300X (192 GB): 48 GB for vLLM, the rest for the base, three adapters, two
+                                #   optimizers and the logits. Its KV cache (~40 GB) holds a full batch, 128 x ~2,300
+                                #   tokens (~34 GB at ~112 KB a token), so the pilots, the runs and the evals keep this
+                                #   one value whatever the concurrency check says (operational, v1.5.1)
 
 train:
   sampler_gap_stop: 0.05      # nats: Phase B's stop before an update. Commit the pilot's value here before the full

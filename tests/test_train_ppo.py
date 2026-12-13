@@ -1786,31 +1786,38 @@ def test_the_projection_formulas_on_synthetic_timings():
     def h(seconds):
         return seconds * 1.15 / 3600
 
-    primary, sw, seed2 = h(2 * (b1 + 2 * ramp + b3)), h(4 * switch), h(2 * ramp + 2 * switch + b3 + b1)
-    finals, finals2 = h((2 * 12 + 2 + 1) * t_eval16), h((2 * 6 + 1) * t_eval16)
-    hours = h(t_eval) + primary + sw + finals + seed2 / 2  # room for the first stages and half of seed 2
+    primary, sw = h(2 * (b1 + 2 * ramp + b3)), h(4 * switch)
+    finals = h((2 * 12 + 2 + 1) * t_eval16)  # seeds 0 and 1's runs, their pi_K and the base
+    # seed 2 (v1.5.1): each run with its two mean@16 final evals, seed 2's pi_K eval with the first
+    seed2_runs = [ramp + 3 * t_eval16, ramp + 2 * t_eval16, switch + 2 * t_eval16, switch + 2 * t_eval16,
+                  b3 + 2 * t_eval16, b1 + 2 * t_eval16]
+    seed2 = h(sum(seed2_runs))
+    first = h(t_eval) + primary + sw + finals
+    hours = first + h(seed2_runs[0] + seed2_runs[1]) + h(seed2_runs[2]) / 2  # two of seed 2's runs, with their evals
     proj = train_ppo.projection(cfg, times, t_eval=t_eval, t_eval16=t_eval16, hours=hours, pilot_hours=0.3)
     stages = {s["stage"]: s for s in proj["stages"]}
+    assert [s["stage"] for s in proj["stages"]] == ["pilot", "base_eval", "primary", "switch", "final_evals", "seed2"]
     assert proj["available"] and proj["t_switch_step_s"] == pytest.approx(t_sw)
     assert [stages[k]["hours"] for k in ("pilot", "base_eval", "primary", "switch", "final_evals")] == pytest.approx(
         [0.3, h(t_eval), primary, sw, finals])
     assert stages["seed2"]["hours"] == pytest.approx(seed2) and stages["seed2"]["fits"] is False
+    assert list(stages["seed2"]["runs"].values()) == pytest.approx([h(x) for x in seed2_runs])
     assert stages["final_evals"]["targets"] == {"runs": 12, "seeds": 2, "base": 1}
-    assert stages["final_evals"]["running_total"] == pytest.approx(h(t_eval) + primary + sw + finals)
+    assert stages["final_evals"]["running_total"] == pytest.approx(first)
     assert [stages[k]["fits"] for k in ("base_eval", "primary", "switch", "final_evals")] == [True] * 4
-    left = hours - stages["final_evals"]["running_total"]
-    fit, prefix = left, []  # seed 2's runs, in order, while they fit
-    for name, run_hours in stages["seed2"]["runs"].items():
-        if run_hours > fit:
-            break
-        fit, prefix = fit - run_hours, [*prefix, name]
-    assert stages["seed2"]["runs_that_fit"] == prefix and prefix[:2] == ["b2-ramp10-van-s2", "b4-ramp10-van-s2"]
-    assert stages["seed2_final_evals"]["hours"] == 0.0 and stages["seed2_final_evals"]["targets"]["runs"] == 0
-    assert proj["total_hours"] == pytest.approx(stages["final_evals"]["running_total"])
+    assert stages["seed2"]["runs_that_fit"] == ["b2-ramp10-van-s2", "b4-ramp10-van-s2"]
+    assert proj["total_hours"] == pytest.approx(first)
+    # room for seed 2's first run but not its evals: no seed-2 run fits
+    short = first + h(seed2_runs[0]) - 1.0e-6
+    assert h(ramp) < short - first
+    tight = train_ppo.projection(cfg, times, t_eval=t_eval, t_eval16=t_eval16, hours=short)
+    assert [s for s in tight["stages"] if s["stage"] == "seed2"][0]["runs_that_fit"] == []
+    exact = train_ppo.projection(cfg, times, t_eval=t_eval, t_eval16=t_eval16, hours=first + h(seed2_runs[0]) + 1e-9)
+    assert [s for s in exact["stages"] if s["stage"] == "seed2"][0]["runs_that_fit"] == ["b2-ramp10-van-s2"]
     everything = train_ppo.projection(cfg, times, t_eval=t_eval, t_eval16=t_eval16, hours=None)
     assert {k: s["hours"] for k, s in ((s["stage"], s) for s in everything["stages"]) if k != "pilot"} == \
         pytest.approx({"base_eval": h(t_eval), "primary": primary, "switch": sw, "final_evals": finals,
-                       "seed2": seed2, "seed2_final_evals": finals2})
+                       "seed2": seed2})
 
     def primary_hours(n):
         evals = len(train_ppo.eval_steps(cfg, n)) * t_eval
@@ -1896,6 +1903,9 @@ def test_phase_b_config_matches_the_brief_and_refuses_bad_values():
     assert pb["final_eval"] == {"samples_per_prompt": 16, "sets": ["math500"], "out_root": "runs/phaseB_final"}
     assert pb["analysis"] == {"ev_margin": 5.0e-2, "accuracy_margin": 1.0e-2, "require_sign_agreement": True}
     assert load_config("configs/phaseB_switch.yaml")["phaseB"] == {**pb, "ramp_steps": 1}  # only the ramp differs
+    # one engine setting for the pilots, the runs and the evals (v1.5.1), operational: no hash moves
+    assert cfg["engine"]["gpu_memory_utilization"] == 0.25 == load_config("configs/phaseB_switch.yaml")["engine"][
+        "gpu_memory_utilization"] and "engine.gpu_memory_utilization" in train_ppo.OPERATIONAL_KEYS
     tc = cfg["train"]
     assert (tc["lr"], tc["warmup_steps"], tc["grad_clip"], tc["prompts_per_step"], tc["rollouts_per_prompt"]) == (
         5.0e-6, 10, 1.0, 32, 4)
