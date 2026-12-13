@@ -12,10 +12,11 @@ model's production eval (evals_final.jsonl's base@standard). The targets:
   b1 .. b4, b2switch, b4switch    each run at K+20 (K + phaseB.eval_always) and K+N_B (its own N_B). An unstable run
                (stopped for a non-finite reason, train_ppo.NON_FINITE_REASONS) enters every comparison with its last
                policy carried forward to the points it did not reach, and every entry that used one is marked
-Every seed that has a comparison's targets is pooled (the seeds that complete): the comparison uses mean@16 when all of
-them have every target at mean@16, else mean@4 when all of them have that, and records which ("metric"); a seed left
-out is noted. Within a seed, a comparison's runs must stand for the same policy step at its point (the same K+N_B):
-mixing N_B is a ValueError, never a silent comparison of step 100 with step 90.
+A comparison pools every seed with its mean@16 final evals (v1.5.1): mean@16 over the seeds that have every one of its
+targets at mean@16; a seed that has them only at mean@4 is left out and noted ("seed 2: mean@4 only, left out"). It
+uses mean@4 (over the seeds that have them) only when no seed has them at mean@16, and records which ("metric"). The
+same rule applies to each accuracy. Within a seed, a comparison's runs must stand for the same policy step at its point
+(the same K+N_B): mixing N_B is a ValueError, never a silent comparison of step 100 with step 90.
 
 On MATH-500, accuracies as fractions:
   accuracy    each target's mean@k accuracy, per seed and pooled (the per-problem mean over seeds, then over problems)
@@ -254,18 +255,19 @@ def _aligned(maps: Sequence[Mapping[str, float]], what: str) -> tuple[list[str],
 
 
 def pick(seeds: Sequence[int], load: Callable[[int, str], object | None]) -> tuple[str | None, dict, str | None]:
-    """The metric of one comparison, which pools every seed that has its targets at all (``load(seed, metric)``,
-    None when a target is missing): mean@16 when every such seed has them at mean@16, else mean@4 when every one has
-    that; else the metric that covers the most of them, the others noted. Returns (metric, {seed: loaded}, note)."""
-    found = {m: {s: v for s in seeds if (v := load(s, m)) is not None} for m in METRICS}
-    complete = set().union(*found.values())
-    if not complete:
-        return None, {}, "no seed has every target at mean@16 or at mean@4"
-    for m in METRICS:
-        if set(found[m]) == complete:
-            return m, found[m], None
-    m = max(METRICS, key=lambda x: len(found[x]))
-    return m, found[m], f"seeds {sorted(complete - set(found[m]))} have every target only at another metric: left out"
+    """The metric of one comparison and the seeds it pools (v1.5.1; ``load(seed, metric)`` is None when a target is
+    missing): mean@16 over the seeds that have every target at mean@16, a seed that has them only at mean@4 left out
+    and noted ("seed 2: mean@4 only, left out"); mean@4 over the seeds that have them only when no seed has them at
+    mean@16. Mixing would widen every pooled CI: at mean@4, sampling noise alone makes it about 1.6x as wide over three
+    seeds as at mean@16 over two. Returns (metric, {seed: loaded}, note)."""
+    at16 = {s: v for s in seeds if (v := load(s, METRICS[0])) is not None}
+    at4 = {s: v for s in seeds if (v := load(s, METRICS[1])) is not None}
+    if at16:
+        left = sorted(s for s in at4 if s not in at16)
+        return METRICS[0], at16, "; ".join(f"seed {s}: {METRICS[1]} only, left out" for s in left) or None
+    if at4:
+        return METRICS[1], at4, None
+    return None, {}, "no seed has every target at mean@16 or at mean@4"
 
 
 def seed_spread(estimates: Sequence[float]) -> dict:
@@ -463,6 +465,7 @@ def claims(report: Mapping, analysis: Mapping) -> dict:
                             "pooled_estimate": pooled.get("estimate"), "pooled_ci": pooled.get("ci"),
                             "per_seed": {s: e["estimate"] for s, e in ((entry or {}).get("per_seed") or {}).items()},
                             "seeds": pooled.get("seeds"),
+                            **({"note": entry["note"]} if (entry or {}).get("note") else {}),
                             "carried_forward": (entry or {}).get("carried_forward") or [], "met": met})
         out[hypothesis] = {"parts": entries, "verdict": verdict([e["met"] for e in entries])}
     return out
@@ -573,10 +576,11 @@ def markdown(report: Mapping) -> str:
     seeds = [str(s) for s in report["seeds"]]
     claim_notes: list[str] = []
     accuracy_notes: list[str] = []
-    lines = ["# Phase B report (pre-registered analysis, v1.4 and v1.5)", "",
+    lines = ["# Phase B report (pre-registered analysis, v1.4 to v1.5.1)", "",
              f"MATH-500 accuracies as fractions; paired percentile bootstrap over problems ({report['replicates']} "
-             f"replicates, seed {report['seed']}, 95%). Every seed that has a comparison's targets is pooled; mean@16 "
-             "where all of them have it, else mean@4. * marks an entry that used a carried-forward policy (an "
+             f"replicates, seed {report['seed']}, 95%). A comparison pools every seed with its mean@16 final evals (a "
+             "seed with its targets at mean@4 only is left out, as the notes say); mean@4 only when no seed has them "
+             "at mean@16. * marks an entry that used a carried-forward policy (an "
              "unstable run's stopped policy): the notes under each table give the step it stands for and the step it "
              "was evaluated at.", "", "## Claims", "",
              "| claim | part | metric | pooled [95% CI] | per seed | met |", "|---|---|---|---|---|---|"]
@@ -590,6 +594,8 @@ def markdown(report: Mapping) -> str:
                          f"| {_met(part['met'])} |")
             claim_notes += [f"- {hypothesis}, {part['comparison']} at {part['point']}: carried forward: "
                             f"{carried_text(c)}" for c in part["carried_forward"]]
+            if part.get("note"):
+                claim_notes.append(f"- {hypothesis}, {part['comparison']} at {part['point']}: {part['note']}")
     lines += ["", *claim_notes] if claim_notes else []
     lines += ["", "Verdicts (every part at every point): "
               + "; ".join(f"{h}: {_met(c['verdict'])}" for h, c in report["claims"].items()), "",
@@ -610,6 +616,8 @@ def markdown(report: Mapping) -> str:
                          + f" | {_cell(a['pooled'], '.3f')} |")
             accuracy_notes += [f"- {label} at {point}: carried forward: {carried_text(c)}"
                                for c in a.get("carried_forward", [])]
+            if a.get("note"):
+                accuracy_notes.append(f"- {label} at {point}: {a['note']}")
     lines += ["", *accuracy_notes] if accuracy_notes else []
     lines += ["", "## Paired contrasts", "",
               "| group | contrast | point | metric | " + " | ".join(f"seed {s}" for s in seeds)

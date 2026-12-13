@@ -191,30 +191,95 @@ def test_seed_sd_and_signs_agree_are_null_with_one_seed(world):
     assert (c["seed_sd"], c["signs_agree"], c["pooled"]["seeds"]) == (None, None, [0])
 
 
-def test_a_comparison_falls_back_to_mean_4_when_a_completed_seed_lacks_mean_16(world):
+def test_a_seed_with_a_target_at_mean_4_only_is_left_out_while_another_has_mean_16(world):
+    """v1.5.1: mean@16 over the seeds that have every target at mean@16; a seed with one only at mean@4 is left out and
+    noted, never pulling the whole comparison down to mean@4."""
     rows = train_opsd.read_rows(world.final / "evals_final.jsonl")
     gone = f"{world.name('b4switch', 1)}/step_{K + N_B:04d}"
     train_opsd._rewrite_rows(world.final / "evals_final.jsonl", [r for r in rows if r["target"] != gone])
     report = world.report()
     switch = report["contrasts"]["b4switch - b4ramp"]
-    assert switch["K+20"]["metric"] == "mean@16"  # untouched
-    c = switch["K+N_B"]  # seed 1 has b4switch at K+N_B at mean@4 only: the whole comparison is at mean@4
-    assert c["metric"] == "mean@4" and c["pooled"]["seeds"] == [0, 1]
-    d = [difference(world.s4, "b4switch - b4ramp", s, "K+N_B") for s in (0, 1)]
-    assert c["pooled"]["estimate"] == pytest.approx(np.mean(d, axis=0).mean())
-    assert report["contrasts"]["b2 - b4"]["K+N_B"]["metric"] == "mean@16"
+    assert switch["K+20"]["metric"] == "mean@16" and "note" not in switch["K+20"]  # untouched
+    c = switch["K+N_B"]  # seed 1 has b4switch at K+N_B at mean@4 only: left out, seed 0 at mean@16
+    assert (c["metric"], c["pooled"]["seeds"], c["note"]) == ("mean@16", [0], "seed 1: mean@4 only, left out")
+    assert list(c["per_seed"]) == ["0"]
+    d = difference(world.s16, "b4switch - b4ramp", 0, "K+N_B")
+    assert c["pooled"]["estimate"] == pytest.approx(d.mean()) and c["pooled"]["ci"] == pytest.approx(ci_of_mean(d))
     acc = report["accuracy"]["b4switch"]["K+N_B"]
-    assert acc["metric"] == "mean@4"
-    assert acc["per_seed"]["1"] == pytest.approx(world.s4[("b4switch", 1, "K+N_B")].mean())
-    # the base model at mean@4 is the production eval, base@standard; pi_K at mean@4 is b1's own eval at K
+    assert (acc["metric"], acc["seeds"], acc["note"]) == ("mean@16", [0], "seed 1: mean@4 only, left out")
+    assert "- b4switch - b4ramp at K+N_B: seed 1: mean@4 only, left out" in report_script.markdown(report)
+    # no seed has pi_K or the base at mean@16: mean@4 over all (pi_K: b1's own eval at K; the base: base@standard)
     keep = [r for r in rows if r["target"] not in ("base", "pi_K/van-s0", "pi_K/van-s1")]
     train_opsd._rewrite_rows(world.final / "evals_final.jsonl", keep)
     report = world.report()
     assert report["base"]["metric"] == "mean@4" and report["accuracy"][PI_K]["metric"] == "mean@4"
     for name in ("b2 - base", "b2 - pi_K"):
         c = report["contrasts"][name]["K+20"]
-        assert c["metric"] == "mean@4"
+        assert c["metric"] == "mean@4" and c["pooled"]["seeds"] == [0, 1] and "note" not in c
         assert c["per_seed"]["0"]["estimate"] == pytest.approx(difference(world.s4, name, 0, "K+20").mean())
+
+
+def three_seeds(tmp_path: Path, *, seed2_at_16: bool = False, any_at_16: bool = True) -> Synthetic:
+    """Seeds 0, 1 and 2, every target at mean@4; at mean@16 seeds 0 and 1 (and 2 with seed2_at_16), or none of them
+    (any_at_16 false; the base model keeps its mean@16 eval)."""
+    rng16, rng4 = np.random.default_rng(17), np.random.default_rng(18)
+    cache16, cache4 = {}, {}
+
+    def c16(label, seed, point):
+        if label != BASE and (not any_at_16 or (seed == 2 and not seed2_at_16)):
+            return None
+        return cache16.setdefault((label, seed, point), rng16.integers(0, 17, P))
+
+    def c4(label, seed, point):
+        return cache4.setdefault((label, seed, point), rng4.integers(0, 5, P))
+
+    return Synthetic(tmp_path).build(c16, c4, seeds=(0, 1, 2))
+
+
+def test_seed_2_enters_only_with_its_mean_16_final_evals(tmp_path):
+    """Seeds 0 and 1 at mean@16, seed 2 at mean@4 only: every comparison, accuracy and claim is mean@16 over seeds 0 and
+    1, seed 2 noted. Once seed 2 has its final evals, all three are pooled."""
+    world = three_seeds(tmp_path / "without")
+    report = world.report(seeds=[0, 1, 2])
+    for name in TERMS:
+        for point in POINTS:
+            c = report["contrasts"][name][point]
+            assert (c["metric"], c["pooled"]["seeds"], list(c["per_seed"])) == ("mean@16", [0, 1], ["0", "1"]), name
+            assert c["note"] == "seed 2: mean@4 only, left out"
+            d = np.mean([difference(world.s16, name, s, point) for s in (0, 1)], axis=0)
+            assert c["pooled"]["estimate"] == pytest.approx(d.mean())
+            assert c["pooled"]["ci"] == pytest.approx(ci_of_mean(d))
+    for label in ("b2", "b1"):
+        acc = report["accuracy"][label]["K+N_B"]
+        assert (acc["metric"], acc["seeds"], acc["note"]) == ("mean@16", [0, 1], "seed 2: mean@4 only, left out")
+        assert acc["pooled"] == pytest.approx(np.mean([world.s16[(label, s, "K+N_B")] for s in (0, 1)]))
+    assert report["accuracy"][PI_K]["seeds"] == [0, 1]
+    q = report["claims"]["Q"]["parts"][0]  # the claims read the same seeds
+    assert (q["metric"], q["seeds"], list(q["per_seed"]), q["note"]) == (
+        "mean@16", [0, 1], ["0", "1"], "seed 2: mean@4 only, left out")
+    for part in report["claims"]["H1"]["parts"]:
+        assert part["seeds"] == [0, 1] and list(part["per_seed"]) == ["0", "1"]
+    md = report_script.markdown(report)
+    assert "- Q, b2 - pi_K at K+N_B: seed 2: mean@4 only, left out" in md
+    assert "- b2 at K+N_B: seed 2: mean@4 only, left out" in md
+    full = three_seeds(tmp_path / "with", seed2_at_16=True).report(seeds=[0, 1, 2])
+    c = full["contrasts"]["b2 - pi_K"]["K+N_B"]
+    assert (c["metric"], c["pooled"]["seeds"], "note" in c) == ("mean@16", [0, 1, 2], False)
+    assert full["claims"]["Q"]["parts"][0]["seeds"] == [0, 1, 2]
+
+
+def test_without_any_mean_16_eval_every_seed_is_pooled_at_mean_4(tmp_path):
+    world = three_seeds(tmp_path, any_at_16=False)
+    report = world.report(seeds=[0, 1, 2])
+    for name in ("b2 - b4", "b2 - pi_K", "b2 - b1"):
+        c = report["contrasts"][name]["K+N_B"]
+        assert (c["metric"], c["pooled"]["seeds"], "note" in c) == ("mean@4", [0, 1, 2], False)
+        d = np.mean([difference(world.s4, name, s, "K+N_B") for s in (0, 1, 2)], axis=0)
+        assert c["pooled"]["estimate"] == pytest.approx(d.mean())
+    acc = report["accuracy"]["b2"]["K+20"]
+    assert (acc["metric"], acc["seeds"]) == ("mean@4", [0, 1, 2])
+    q = report["claims"]["Q"]["parts"][0]
+    assert (q["metric"], q["seeds"], list(q["per_seed"])) == ("mean@4", [0, 1, 2], ["0", "1", "2"])
 
 
 def test_a_seed_without_the_targets_is_left_out_and_other_problems_are_refused(world):

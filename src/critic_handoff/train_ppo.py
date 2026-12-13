@@ -163,10 +163,12 @@ STAGE_PLAN = (
     ("primary", "primary b1-b4 (ramp) x seeds 0, 1", tuple((b, "ramp", s) for s in PRIMARY_SEEDS for b in BRANCHES)),
     ("switch", "switch b2, b4 x seeds 0, 1", tuple((b, "switch", s) for s in PRIMARY_SEEDS for b in ("b2", "b4"))),
     ("final_evals", "final evals (MATH-500 mean@16) of what is done", ()),
-    ("seed2", "seed 2: b2, b4, b2-switch, b4-switch, b3, b1",
+    # v1.5.1: a seed-2 run is planned only with its two mean@16 final evals (seed 2's pi_K eval with its first run),
+    # counted in its hours: there is no separate seed-2 eval stage, since the report pools seed 2 only at mean@16
+    ("seed2", "seed 2: b2, b4, b2-switch, b4-switch, b3, b1, each with its final evals (MATH-500 mean@16; seed 2's "
+              "pi_K with the first)",
      tuple((b, k, EXTRA_SEED) for b, k in (("b2", "ramp"), ("b4", "ramp"), ("b2", "switch"), ("b4", "switch"),
                                            ("b3", "ramp"), ("b1", "ramp")))),
-    ("seed2_final_evals", "seed 2's final evals", ()),
 )
 
 
@@ -1956,7 +1958,9 @@ PROJECTION_FORMULAS = {
                "steps only, and one pass where PPO makes E = ppo.epochs)",
     "b3_extra": "W (t_gen + t_crit / E), W = the warm-up's rollout steps (one epoch per batch)",
     "evals_per_run": "len(eval_steps) t_eval, plus b1's fork eval",
-    "final_evals": "(2 per run + 1 per seed + 1 base) t_eval16",
+    "final_evals": "(2 per run + 1 per seed + 1 base) t_eval16, seeds 0 and 1",
+    "seed2_run": "the run + 2 t_eval16 (its K+20 and K+N_B final evals), + t_eval16 for seed 2's pi_K on its first "
+                 "run: a seed-2 run is planned only with its evals",
     "t_eval16": "(final_eval.samples_per_prompt / eval.samples_per_prompt) x the MATH-500-alone eval: generating and "
                 "grading both scale with the samples",
     "stage": "hours = seconds x (1 + margin) / 3600; a stage runs only if it fits the hours left",
@@ -1975,12 +1979,16 @@ def projection(cfg: Mapping, times: Mapping, *, t_eval: float | None, t_eval16: 
                      first of them a probe step, slightly overestimates)
       b3 extra       W (t_gen + t_crit / E), W = the warm-up's rollout steps (one epoch per batch)
       evals per run  len(eval_steps(N_B)) t_eval, plus b1's fork eval
-      final evals    (2 per run + 1 per seed + 1 base) t_eval16
+      final evals    (2 per run + 1 per seed + 1 base) t_eval16, seeds 0 and 1
+      seed-2 run     the run + 2 t_eval16 (its final evals), + t_eval16 (seed 2's pi_K) on its first run (v1.5.1):
+                     the report pools seed 2 only with its mean@16 evals, so a seed-2 run is planned only with them
     t_eval: the pilot's production eval (both sets, mean@4); t_eval16: MATH-500 at mean@16, the MATH-500-alone eval x
     (16 / 4). Each stage's hours carry phaseB.pilot.margin. With ``hours`` (the GPU hours left after the pilot), a
-    stage is planned only if it fits the hours left; the final-evals stages cover the runs of the stages planned before
-    them. Also the largest N_B in [phaseB.pilot.min_steps, the warm-up's first rollout step - K] for which the primary
-    stage alone fits ``hours``. Without t_eval / t_eval16 (--pilot_eval none or N), evals count as 0 and are flagged."""
+    stage is planned only if it fits the hours left; the final-evals stage covers seeds 0 and 1's runs of the stages
+    planned before it, and a stage that does not fit lists, in order, the runs that do (runs_that_fit; a seed-2 run
+    with its evals). Also the largest N_B in [phaseB.pilot.min_steps, the warm-up's first rollout step - K] for which
+    the primary stage alone fits ``hours``. Without t_eval / t_eval16 (--pilot_eval none or N), evals count as 0 and
+    are flagged."""
     pb, pc = cfg["phaseB"], cfg["phaseB"]["pilot"]
     R, E, K = pb["ramp_steps"], pb["ppo"]["epochs"], pb["fork_step"]
     lo, hi = pb["warmup_rollout_steps"]
@@ -2030,16 +2038,17 @@ def projection(cfg: Mapping, times: Mapping, *, t_eval: float | None, t_eval16: 
             continue
         if key == "base_eval":
             seconds = ev
-        elif key in ("final_evals", "seed2_final_evals"):
-            seeds = PRIMARY_SEEDS if key == "final_evals" else (EXTRA_SEED,)
-            done = [r for r in planned if r[2] in seeds]
-            seconds = (2 * len(done) + len({r[2] for r in done}) + (key == "final_evals")) * ev16
-            entry["targets"] = {"runs": len(done), "seeds": len({r[2] for r in done}),
-                                "base": int(key == "final_evals")}
+        elif key == "final_evals":
+            done = [r for r in planned if r[2] in PRIMARY_SEEDS]
+            seconds = (2 * len(done) + len({r[2] for r in done}) + 1) * ev16
+            entry["targets"] = {"runs": len(done), "seeds": len({r[2] for r in done}), "base": 1}
         else:
-            per_run = {plan_name(cfg, *r): h(run_seconds(*r[:2], n_b)) for r in runs}
-            entry["runs"] = per_run
-            seconds = sum(run_seconds(*r[:2], n_b) for r in runs)
+            per_run = {}
+            for i, r in enumerate(runs):
+                evals16 = (2 + (i == 0)) * ev16 if r[2] == EXTRA_SEED else 0.0  # a seed-2 run with its final evals
+                per_run[plan_name(cfg, *r)] = run_seconds(*r[:2], n_b) + evals16
+            entry["runs"] = {name: h(sec) for name, sec in per_run.items()}
+            seconds = sum(per_run.values())
         entry["hours"] = h(seconds)
         fits = hours is None or used + entry["hours"] <= hours
         entry["fits"] = None if hours is None else fits

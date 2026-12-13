@@ -718,7 +718,7 @@ Decided before any Phase B data.
 | # | Amendment | Why |
 |---|---|---|
 | 1 | **Two ramp variants.** The pre-registered 10-step ramp (`configs/phaseB.yaml`) stays the primary design for H1-H3: b1-b4. A second variant, the **switch at K** (`configs/phaseB_switch.yaml`: `phaseB.ramp_steps: 1`, alpha = 1 from the first update), runs **b2 and b4 only**. It measures the ramp's effect on b2 and whether the ramp masks the critic effect (b2 - b4). **H6:** b2-switch > b2-ramp on MATH-500 at K+20 and K+N_B. **H7** (report-only): b2 - b4 is larger with the switch than with the ramp. | Phase A showed that OPSD lowers MATH-500 here. During the ramp the PPO branches make 8 mostly-OPSD updates per batch, about 36 OPSD-weighted updates over K..K+10 against b1's 10, and the ramp down-weights the critic term in exactly the steps where the critics differ most. |
-| 2 | **Third seed.** van-s2 gets Phase B too: its trunk already matches Phase B's Phase A config hash (1013129f5a6bb655). Its sideways critic is trained at the selected LR 3e-5, window 0-49. The primary analysis pools every seed that completes. | Two seeds leave the branch contrasts thin. Seed 2 runs only if the pilot's projection says it fits, never because of results. |
+| 2 | **Third seed.** van-s2 gets Phase B too: its trunk already matches Phase B's Phase A config hash (1013129f5a6bb655). Its sideways critic is trained at the selected LR 3e-5, window 0-49. The primary analysis pools every seed with its mean@16 final evals; mean@4 only when no seed has them (v1.5.1). | Two seeds leave the branch contrasts thin. Seed 2 runs only if the pilot's projection says it fits, never because of results. |
 | 3 | **Final evals.** MATH-500 at mean@16 for every Phase B run at K+20 and K+N_B, plus the base model and pi_K of each seed, all on the MI300X (`scripts/eval_final.py`). When they exist, the H1-H3 and H6 claims use them; otherwise mean@4. | Eval sampling noise is ~100% of a branch-vs-branch CI: +-1.3 points at mean@4 pooled over 2 seeds, +-0.7 at mean@16. |
 | 4 | **H2 on the held-out set.** H2 is the critics' EV at the start of PPO, measured on the critic gate's held-out targets (200 prompts x 8 samples under pi_K), not on the first batch. | On one 32-prompt batch with 4-sample targets, the van-s0 critic's EV ranges -0.01 to 0.41 (95%); on the held-out set, 0.17 to 0.35. |
 | 5 | **Run order on the MI300X**, each stage only if the pilot's projection fits the hours left (15% margin): 1. the pilot; 2. the base-model eval; 3. primary b1-b4 (ramp) x seeds 0, 1; 4. switch b2, b4 x seeds 0, 1; 5. final evals for what is done; 6. seed 2 (b2, b4, b2-switch, b4-switch, b3, b1); 7. its final evals. | The primary design comes first; everything after it only as the hours allow. |
@@ -734,6 +734,17 @@ Decided before any Phase B data, after reviewing PR #10 against the experiment's
 | 3 | **Environment anchors 4 and 5:** the prompts render, and the grader grades, as on the A100. | Nothing checked the prompt rendering and the grader on the new platform. |
 | 4 | **KL to pi_K on probe steps only**, plus the final policy's KL after the last update. | The per-step pi_K forward costs about 2 A100-hours; Fig 3 needs only the probe steps and the end. |
 | 5 | **A concurrency check** before the full runs: two pilots at once against one alone. | If two runs fit on the MI300X at once, the stages take less wall time. |
+
+### v1.5.1 amendments
+
+Decided before any Phase B data. Nothing a training step computes changes.
+
+| # | Amendment | Why |
+|---|---|---|
+| 1 | **The concurrency verdict's comparison** has a tolerance: two at a time if the mean ratio <= 1.6 + 1e-9 (`RATIO_TOL`). | Python 3.12's compensated float sum makes the mean of twelve ratios of exactly 1.6 come out as 1.6000000000000003, which read as one at a time. |
+| 2 | **The concurrency check compares steps that ran beside the other pilot's steps:** the other pilot's window is the span of its completed steps, not its run; a step is kept only if its whole interval lies inside that window; each concurrent pilot needs at least 3 kept steps (else exit 2); the kept and the dropped steps (with the reason) are listed. The pilots run 8 steps, the seed-1 concurrent pilot first. | The run includes the start-up (engine load, pulls, anchors, H2), which contends for almost nothing: steps beside it have ratios near 1 and biased the verdict toward two at a time. |
+| 3 | **Seed 2 enters the pooled claims only with its mean@16 final evals.** A comparison uses mean@16 over the seeds that have all its targets at mean@16, the others noted ("seed 2: mean@4 only, left out"); mean@4 only when no seed has them. The projection plans each seed-2 run together with its two final evals (seed 2's pi_K with its first run); there is no separate seed-2 eval stage. | The all-or-nothing choice pulled every seed to mean@4 when seed 2 had only mean@4: sampling noise alone makes the pooled CI about 1.6x as wide over three seeds at mean@4 (1,500 prompt-seeds x 4 samples) as over two at mean@16 (1,000 x 16). |
+| 4 | **One engine setting:** `engine.gpu_memory_utilization: 0.25` in `configs/phaseB.yaml` (operational) for the pilots, the runs and the evals. | At 0.25 (48 GB of 192) the KV cache (~40 GB) still holds a full batch of 128 x ~2,300 tokens (~34 GB at ~112 KB a token), so it need not change with the concurrency verdict. |
 
 - **Names.** A run is `b1-<trunk>` for b1 and `<branch>-<variant>-<trunk>` for b2-b4, `<variant>` being
   `ramp<R>` (`phaseB.ramp_steps` = R > 1) or `switch` (R = 1) and `<trunk>` the Phase A run it forks:
@@ -851,18 +862,18 @@ pip install math-verify==0.9.0    # Phase A's grader (constraints/cuda-phaseA.tx
 pytest -q
 ```
 
-van-s2 needs its sideways critic first (see "Critic"). The GPU pilot: 6 steps of b2 with the ramp into
+van-s2 needs its sideways critic first (see "Critic"). The GPU pilot: 8 steps of b2 with the ramp into
 `runs/phaseB_pilot/b2-ramp10-van-s0`, no push. It needs the trunk's and the critic's files (pulled with
 `--hf_repo`), and `data/probe64.parquet` (see Phase A's "Probes"; or `train.probe_file=null`). `--hours` is the
-GPU time left once the pilot is done. Every pilot runs with `engine.gpu_memory_utilization=0.25` and
-`phaseB.pilot.steps=6` (both operational), so the solo pilot's projection uses 6 steps and the concurrency check
-below compares like with like.
+GPU time left once the pilot is done. Every pilot runs with `phaseB.pilot.steps=8` (operational), so the solo
+pilot's projection uses 8 steps and the concurrency check below compares like with like. `engine.gpu_memory_utilization`
+is 0.25 in `configs/phaseB.yaml` for the pilots, the runs and the evals alike (v1.5.1): no command overrides it.
 
 ```bash
 HF=<hf-user>/critic-handoff-runs
 python scripts/train_critic.py --run van-s2 --lrs 3e-05 --hf_repo $HF
 python scripts/train_ppo.py --branch b2 --seed 0 --pilot --pilot_eval full --hours 60 --hf_repo $HF \
-    engine.gpu_memory_utilization=0.25 phaseB.pilot.steps=6
+    phaseB.pilot.steps=8
 ```
 
 It prints and writes `pilot_report.json`:
@@ -888,11 +899,15 @@ It prints and writes `pilot_report.json`:
     overestimates: the first is a probe step);
   - b3 extra: (hi - lo + 1)(t_gen + t_crit / E), the warm-up training one epoch per batch;
   - evals per run: len(eval_steps) x t_eval (5 at N_B = 50), plus b1's fork eval;
-  - final evals: (2 per run + 1 per seed + 1 base) x t_eval16, t_eval16 = (16 / 4) x the MATH-500-alone eval
-    (generating and grading 4x the samples);
+  - final evals of seeds 0 and 1: (2 per run + 1 per seed + 1 base) x t_eval16, t_eval16 = (16 / 4) x the
+    MATH-500-alone eval (generating and grading 4x the samples);
+  - a seed-2 run: the run + its two final evals (2 t_eval16), + seed 2's pi_K eval (t_eval16) on its first run. A
+    seed-2 run is planned only with its evals, since the report pools seed 2 only at mean@16; there is no separate
+    seed-2 eval stage (v1.5.1);
   - for each stage in order, its hours x 1.15 and the running total, marked by whether it fits `--hours`; a stage
-    that does not fit is skipped and the final evals cover what was planned before them (seed 2 lists the runs, in
-    order, that would fit). Then the largest N_B >= 30 for which the primary stage alone fits `--hours`.
+    that does not fit is skipped and the final evals cover what was planned before them (seed 2 lists, in order,
+    the runs that would fit with their evals). Then the largest N_B >= 30 for which the primary stage alone fits
+    `--hours`.
 
   A switch pilot cannot estimate b1 or the ramp (no teacher, no C_b): it prints that instead of a projection, as
   does a b1 pilot. A pilot that stops early (the sampler gap, the rho check) or is refused (an anchor) still
@@ -900,28 +915,37 @@ It prints and writes `pilot_report.json`:
   that, the pilot stops at its first step with the gap in its report; rerun it with
   `train.sampler_gap_stop=null` to measure all its steps.
 
-**The concurrency check.** After the solo pilot, two pilots at once (seeds 0 and 1), then the comparison:
+**The concurrency check.** After the solo pilot, two pilots at once (seeds 0 and 1), then the comparison. Start
+the seed-1 pilot first: it pulls seed 1's trunk and critic files, which the solo pilot (seed 0) already pulled. Start
+the seed-0 one 60 s later. The solo pilot has already written vLLM's compile cache, so no longer stagger is needed.
 
 ```bash
-python scripts/train_ppo.py --branch b2 --seed 0 --pilot --pilot_eval none --hf_repo $HF \
-    run_dir=runs/phaseB_pilot/conc-s0 engine.gpu_memory_utilization=0.25 phaseB.pilot.steps=6 &
-sleep 120   # stagger the starts: vLLM writes its compile cache on the first start
 python scripts/train_ppo.py --branch b2 --seed 1 --pilot --pilot_eval none --hf_repo $HF \
-    run_dir=runs/phaseB_pilot/conc-s1 engine.gpu_memory_utilization=0.25 phaseB.pilot.steps=6
+    run_dir=runs/phaseB_pilot/conc-s1 phaseB.pilot.steps=8 &
+sleep 60
+python scripts/train_ppo.py --branch b2 --seed 0 --pilot --pilot_eval none --hf_repo $HF \
+    run_dir=runs/phaseB_pilot/conc-s0 phaseB.pilot.steps=8
 wait
 python scripts/concurrency_check.py runs/phaseB_pilot/b2-ramp10-van-s0 runs/phaseB_pilot/conc-s0 runs/phaseB_pilot/conc-s1
 ```
 
-`scripts/concurrency_check.py` keeps each concurrent pilot's steps whose time interval
-(`[finished_at - wall_seconds, finished_at]`) overlaps the other pilot's run, matches them by step with the solo
-pilot's, and prints the per-step time ratio concurrent / solo (mean and max), the implied throughput 2 / mean ratio,
-each pilot's peak GPU memory, and the verdict: **two at a time** if the mean ratio is <= 1.6 (at least 1.25x the
-throughput), else **one at a time**. It writes `concurrency_check.json` next to the solo pilot. If the verdict is
-two at a time:
+`scripts/concurrency_check.py` compares steps that ran beside the other pilot's steps, never beside its start-up
+(the engine load, the pulls, anchors 1-5 and H2 contend for almost nothing, so a step beside them has a ratio near 1):
+- the other pilot's window is the span of its completed steps, from its first step's start
+  (`finished_at - wall_seconds`) to its last step's end;
+- a step is kept only if its whole interval lies inside that window (its edges included) and the solo pilot has the
+  same step; every other step is listed as dropped, with its reason: "outside the other pilot's steps" or "no solo
+  step to match";
+- each concurrent pilot needs at least 3 kept steps; otherwise it exits 2 with the counts: rerun the pilots with
+  more steps (`phaseB.pilot.steps`).
+
+It prints each pilot's kept and dropped steps, the per-step time ratio concurrent / solo (mean and max), the implied
+throughput 2 / mean ratio, each pilot's peak GPU memory, and the verdict: **two at a time** if the mean ratio is
+<= 1.6 (at least 1.25x the throughput; compared with a tolerance of 1e-9), else **one at a time**. It writes
+`concurrency_check.json` next to the solo pilot. If the verdict is two at a time:
 - run two loops in parallel, one for seed 0's runs and one for seed 1's, splitting each stage's runs between them,
   and run the final evals beside a training run;
 - divide the projection's stage hours by the measured throughput;
-- every run keeps `engine.gpu_memory_utilization=0.25`;
 - check that the CPU count covers two grading pools (`grading.num_workers` is operational).
 
 Commit two things before the runs:
@@ -933,8 +957,7 @@ python scripts/freeze_env.py constraints/rocm-phaseB.txt
 pip install -e ".[dev]" -c constraints/rocm-phaseB.txt
 ```
 
-Set `engine.gpu_memory_utilization` (0.30 on the MI300X) from its memory numbers. The pilot is an engineering check,
-not a result: nothing else is tuned from it. If the largest N_B it prints is below 50, run every stage with
+The pilot is an engineering check, not a result: nothing else is tuned from it. If the largest N_B it prints is below 50, run every stage with
 `phaseB.steps=<that N_B>` (operational: eval_final.py reads each run's N_B from its run_meta; every run of a seed
 needs the same N_B, or the report refuses to compare them). Then decision 5's stages, each only if the projection
 said it fits.
@@ -959,14 +982,16 @@ for seed in 0 1; do for branch in b2 b4; do                               # 4. t
   python scripts/train_ppo.py --config configs/phaseB_switch.yaml --branch $branch --seed $seed --hf_repo $HF
 done; done
 python scripts/eval_final.py --seeds 0 1 --hf_repo $HF                    # 5. final evals of what is done
-python scripts/train_ppo.py --branch b2 --seed 2 --hf_repo $HF            # 6. seed 2, in this order
-python scripts/train_ppo.py --branch b4 --seed 2 --hf_repo $HF
-python scripts/train_ppo.py --config configs/phaseB_switch.yaml --branch b2 --seed 2 --hf_repo $HF
-python scripts/train_ppo.py --config configs/phaseB_switch.yaml --branch b4 --seed 2 --hf_repo $HF
-python scripts/train_ppo.py --branch b3 --seed 2 --hf_repo $HF
-python scripts/train_ppo.py --branch b1 --seed 2 --hf_repo $HF
-python scripts/eval_final.py --seeds 2 --hf_repo $HF                      # 7. its final evals
+for run in "--branch b2" "--branch b4" "--config configs/phaseB_switch.yaml --branch b2" \
+           "--config configs/phaseB_switch.yaml --branch b4" "--branch b3" "--branch b1"; do  # 6. seed 2, in order
+  python scripts/train_ppo.py $run --seed 2 --hf_repo $HF
+  python scripts/eval_final.py --seeds 2 --hf_repo $HF                    #    each run with its final evals
+done
 ```
+
+Seed 2 enters the pooled claims only with its mean@16 final evals (v1.5.1), so each seed-2 run is followed by
+`eval_final.py --seeds 2`: it evaluates the run just done (and seed 2's pi_K after the first) and skips what it
+already holds. The projection counts each seed-2 run with these evals.
 
 `scripts/eval_final.py` (settings in `phaseB.final_eval`: MATH-500, 16 samples) evaluates, with this config's
 sampling and grader, the base model, each seed's pi_K (its fork adapter) and each done Phase B run's adapters at
@@ -996,8 +1021,10 @@ python scripts/phaseB_report.py --seeds 0 1 2
 - **Contrasts:** the paired bootstrap over problems (10,000 replicates, seed 0, 95%) of b2 - pi_K (Q), b2 - b4 (H1),
   b2 - b3 (H2), b2 - b1 and b1 - pi_K (H3), b2switch - b2ramp (H6), and report-only (b2 - b4)switch -
   (b2 - b4)ramp (H7), pi_K - base, b3/b4/b2switch/b4switch - pi_K, b4switch - b4ramp and b2 - base. Each entry keeps
-  its per-seed estimates, their SD (`seed_sd`) and whether their signs agree (`signs_agree`), pools the seeds that
-  have every target, uses mean@16 when all of them have it (else mean@4), and marks a carried-forward target with
+  its per-seed estimates, their SD (`seed_sd`) and whether their signs agree (`signs_agree`), pools every seed with
+  its mean@16 final evals (a seed that has its targets only at mean@4 is left out and noted, "seed 2: mean@4 only,
+  left out"; mean@4 only when no seed has them at mean@16; the same for each accuracy), and marks a carried-forward
+  target with
   the step it stands for and the step of the policy evaluated (`stopped_at`). Within a seed, a contrast's runs must
   stand for the same policy step at its point (the same N_B): otherwise ValueError.
 - **H2:** the paired bootstrap over held-out prompts of EV(b2) - EV(b3) from the runs' `critic_heldout_K.parquet`,
@@ -1036,4 +1063,4 @@ Rerunning a command resumes from `resume/`.
 | `resume/` | One atomic state: `policy/`, `policy_optimizer.pt`, `policy_scheduler.pt`, `critic/`, `critic_optimizer.pt`, `critic_scheduler.pt` (b2-b4), `rng.pt`, `state.json` (step, branch, ramp_steps and ramp, seed, K, trunk, the fork state's sha256s, the critic's source, LR and sha256, C_b and its norms, the run's rollout counts, config hash, commit and clean-tree flag; a non-finite stop as `unstable`, which no resume accepts; written last) |
 | `run_meta.json`, `timing.json` | Provenance as Phase A's, plus the name, variant, trunk, the fork state's sha256, the critic's source, LR and sha256, the anchors, H2, C_b, the warm-up and what the Hub held at the start (`hub_copy`), `non_finite_guard: true` (the guard is always on), and a stop's `early_stop` (a non-finite one with its saved policy's path and sha256); `pilot_report.json` and `pilot_eval/` for a pilot. `timing.json`: this session's work (steps_done, rollouts), and the run's `warmup_rollouts` and `total_rollouts` (warm-up included, across sessions: the count Fig 2 charges a branch) |
 | `runs/phaseB_final/` | `scripts/eval_final.py`: `evals_final.jsonl` (one row per target: run, step, points, carried_forward, stopped_at and stop_reason, adapter path and sha256, settings, summary), `<target>/quick_eval_*.json` (the per-problem results), `report/` (`scripts/phaseB_report.py`); Hub `phaseB_final/` |
-| `runs/phaseB_pilot/<solo pilot>/concurrency_check.json` | `scripts/concurrency_check.py`: the concurrent pilots' kept steps and their ratios against the solo pilot's, mean and max ratio, throughput, each pilot's peak memory, the verdict |
+| `runs/phaseB_pilot/<solo pilot>/concurrency_check.json` | `scripts/concurrency_check.py`: each concurrent pilot's kept steps (with their ratios against the solo pilot's) and dropped steps (with the reason), each pilot's step window, mean and max ratio, throughput, each pilot's peak memory, the verdict |
