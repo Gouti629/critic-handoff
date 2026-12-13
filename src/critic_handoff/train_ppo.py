@@ -52,7 +52,8 @@ A PPO step (rollout step s, producing policy step s+1, alpha = ppo.ramp_alpha(s+
      or gradient norm stops the run with the state after s updates saved (taken before the step's first update):
      exit code 3. A non-finite stop (NON_FINITE_REASONS) is terminal (v1.5): its policy is saved as adapters/step_<s>
      with its sha256 in the stop's record, and resume_point refuses the run as unstable; a sampler-gap or rho stop is
-     fixed and resumed
+     fixed and resumed. b1 included: Phase A's non-finite guard (opsd_update) is always on in Phase B, and
+     train.stop_on_probe_rise must be null (Phase B has no probe-rise rule)
 After the last update of a run (not a pilot), KL(pi_final || pi_K) and kl_to_base of the final policy on the last
 batch go into the last metrics row (final_kl_to_pi_K, final_kl_to_base). Outputs, resume and Hub pushes follow Phase A
 (README). With --hf_repo, a fresh start is refused when the Hub already
@@ -203,6 +204,9 @@ def validate_config(cfg: Mapping) -> None:
         raise ConfigError(f"phaseB.branch must be one of {list(BRANCHES)}, got {pb.get('branch')!r}")
     if tc["arm"] != "van" or tc.get("sq_weight_cap_nats") is not None:
         raise ConfigError("Phase B forks the vanilla trunks: train.arm must be van and train.sq_weight_cap_nats null")
+    if tc.get("stop_on_probe_rise") is not None:
+        raise ConfigError(f"train.stop_on_probe_rise must be null in Phase B, got {tc['stop_on_probe_rise']!r}: "
+                          "Phase B has no probe-rise rule (no branch applies it); its non-finite guard is always on")
 
     def integer(where, key, low, prefix):
         value = where.get(key)
@@ -954,6 +958,11 @@ class PhaseB(train_opsd.Trainer):
         super().__init__(cfg, run_dir, llm=llm, tokenizer=tokenizer, grader=grader, model=model, pool=pool,
                          pool_stats=pool_stats, chash=chash, hub=hub, git=git, probe_rows=probe_rows)
         self.pb, self.pp, self.cc = cfg["phaseB"], cfg["phaseB"]["ppo"], cfg["phaseB"]["critic"]
+        # Phase A's non-finite guard (opsd_update stops on a non-finite loss or gradient norm while stop_rise is set)
+        # is always on in Phase B, so b1's NaN is a terminal stop (v1.5). Nothing in Phase B applies the probe-rise
+        # rule (train.stop_on_probe_rise is refused; only Trainer.step, never called here, reads the threshold), and
+        # PPO's own guards do not read it. Never written to JSON: run_meta records phaseB.non_finite_guard instead.
+        self.stop_rise = math.inf
         self.branch, self.K, self.n_steps = self.pb["branch"], self.pb["fork_step"], n_steps
         self.ramp_steps, self.variant = self.pb["ramp_steps"], variant(cfg)
         self.last = self.K + n_steps
@@ -2281,7 +2290,7 @@ def train(cfg: Mapping, *, config_path: str = DEFAULT_CONFIG, overrides: Sequenc
         "ramp": variant(cfg), "seed": seed, "fork_step": K, "steps": n_steps, "pilot": pilot, "config_hash": chash,
         "hash_version": HASH_VERSION, "start_step": start, **inputs.record(), "pool": pool_stats,
         "probe_file": probe_info, "hf_path": hub.path_in_repo if hub.repo else None, "hub_copy": hub_copy,
-        "ramp_constant": state.get("ramp_constant") if state else None, **carried},
+        "ramp_constant": state.get("ramp_constant") if state else None, "non_finite_guard": True, **carried},
                 resume_history=[*history, {"start_step": start, "commit": git.get("commit"), "dirty": git.get("dirty"),
                                            "started_at": meta["started_at"], "env": env,
                                            "allow_env_change": allow_env_change, "env_changes": env_changes,

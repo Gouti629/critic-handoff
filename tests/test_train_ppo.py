@@ -10,6 +10,7 @@ import dataclasses
 import fnmatch
 import io
 import json
+import math
 import shutil
 import statistics
 from pathlib import Path
@@ -348,6 +349,9 @@ def test_each_branch_trains_two_steps_and_writes_every_output(world, branch, mon
     assert rendering["ok"] and (rendering["n_checked"], rendering["n_heldout_prompts"]) == (6, 6)
     assert grader["ok"] and (grader["compared"], grader["skipped"], grader["n_differences"]) == (12, 0, 0)
     assert (anchors["sideways_critic"] is not None) is (branch == "b2")
+    assert pbm["non_finite_guard"] is True  # recorded as a flag: the guard's threshold (inf) is never written to JSON
+    for path in [*run.rglob("*.json"), *run.rglob("*.jsonl")]:
+        assert "Infinity" not in path.read_text(encoding="utf-8"), path
     state = checkpoint.read_state_meta(run / "resume")
     assert state["step"] == K + 2 and state["branch"] == branch and state["fork_step"] == K and state["seed"] == 0
     assert state["ramp_steps"] == cfg["phaseB"]["ramp_steps"] and state["ramp"] == pbm["ramp"]
@@ -1013,7 +1017,8 @@ def test_anchor_3_refuses_a_perturbed_sideways_critic(world):
     assert not a3["ok"] and a3["max_abs_diff"] == pytest.approx(0.1, abs=1e-5) and a3["n_prompts"] == 6
 
 
-def test_anchor_4_refuses_a_stored_held_out_prompt_that_renders_otherwise(world):
+@pytest.mark.parametrize("branch", ["b1", "b2"])
+def test_anchor_4_refuses_a_stored_held_out_prompt_that_renders_otherwise(world, branch):
     path = heldout_path(world.runs / "critic")
     rows = pq.read_table(path).to_pylist()
     target = rows[0]["prompt_id"]
@@ -1023,40 +1028,42 @@ def test_anchor_4_refuses_a_stored_held_out_prompt_that_renders_otherwise(world)
             r["student_prompt_ids"] = [*ids[:5], ord("X"), *ids[6:]]
     train_opsd._write_parquet(rows, train_critic.heldout_schema(), path)
     with pytest.raises(train_ppo.TrunkError, match="anchor 4") as refused:
-        train(world, "b1")
+        train(world, branch)
     assert f"the held-out student prompt of {target} differs at position 5" in str(refused.value)
     assert "anchor 5" not in str(refused.value) and no_generation(world)
-    a4 = phase_b_meta(run_path(world, "b1"))["phaseB"]["anchors"]["prompt_rendering"]
+    a4 = phase_b_meta(run_path(world, branch))["phaseB"]["anchors"]["prompt_rendering"]
     assert not a4["ok"] and a4["n_differences"] == 1
     diff = a4["differences"][0]
     assert (diff["where"], diff["prompt_id"], diff["position"]) == ("held-out student", target, 5)
     assert "X" in diff["stored"] and "X" not in diff["rendered"]  # the decoded window around it
 
 
-def test_anchor_4_refuses_a_probe_teacher_prompt_that_renders_otherwise(world):
+@pytest.mark.parametrize("branch", ["b1", "b2"])
+def test_anchor_4_refuses_a_probe_teacher_prompt_that_renders_otherwise(world, branch):
     def perturb(rows):
         rows[1]["teacher_prompt_ids"] = rows[1]["teacher_prompt_ids"][:-1]  # its last token lost
 
     write_probe_file(world, perturb)
     with pytest.raises(train_ppo.TrunkError, match="anchor 4") as refused:
-        train(world, "b2")
+        train(world, branch)
     assert f"the probe teacher prompt of {POOL[1]['id']} differs" in str(refused.value) and no_generation(world)
-    a4 = phase_b_meta(run_path(world, "b2"))["phaseB"]["anchors"]["prompt_rendering"]
+    a4 = phase_b_meta(run_path(world, branch))["phaseB"]["anchors"]["prompt_rendering"]
     diff = a4["differences"][0]
     assert a4["n_differences"] == 1 and diff["position"] == diff["stored_len"] == diff["rendered_len"] - 1
 
 
-def test_anchor_5_refuses_a_held_out_reward_the_grader_gives_otherwise(world):
+@pytest.mark.parametrize("branch", ["b1", "b2"])
+def test_anchor_5_refuses_a_held_out_reward_the_grader_gives_otherwise(world, branch):
     path = heldout_path(world.runs / "critic")
     rows = pq.read_table(path).to_pylist()
     rows[3]["reward"] = 1 - rows[3]["reward"]  # flipped: the stored grade no longer matches
     rows[4]["reward"], rows[4]["grade_status"] = 1 - rows[4]["reward"], "timeout"  # not "ok": never compared
     train_opsd._write_parquet(rows, train_critic.heldout_schema(), path)
     with pytest.raises(train_ppo.TrunkError, match="anchor 5") as refused:
-        train(world, "b1")
+        train(world, branch)
     flipped = (rows[3]["prompt_id"], rows[3]["sample_idx"], rows[3]["reward"], 1 - rows[3]["reward"])
     assert str([flipped]) in str(refused.value) and "anchor 4" not in str(refused.value) and no_generation(world)
-    a5 = phase_b_meta(run_path(world, "b1"))["phaseB"]["anchors"]["grader"]
+    a5 = phase_b_meta(run_path(world, branch))["phaseB"]["anchors"]["grader"]
     assert (a5["ok"], a5["compared"], a5["skipped"], a5["n_differences"]) == (False, 11, 1, 1)
     assert a5["differences"] == [dict(zip(("prompt_id", "sample_idx", "stored", "new"), flipped))]
 
@@ -1196,12 +1203,11 @@ def test_a_non_finite_loss_mid_step_saves_the_state_from_before_the_step(world, 
     assert all(torch.equal(stopped[k], fork[k]) for k in fork) and state["unstable"]["reason"] == "non_finite"
 
 
-def test_a_non_finite_b1_stop_is_terminal_too(world, monkeypatch):
-    """b1 stops on a non-finite loss through Phase A's guard, which train.stop_on_probe_rise turns on (b1 never checks
-    the probe rise itself); the stop path then saves its policy like a PPO branch's, and the run is never resumed."""
-    world.cfg["train"]["stop_on_probe_rise"] = 0.1  # operational
+def poison_b1_update(monkeypatch, what: str, update: int = 2) -> None:
+    """Make b1's ``update``-th opsd_update see a NaN ``what``: "loss" (losses.loss_value; the gradients stay finite)
+    or "grad_norm" (the pre-clip norm clip_grad_norm_ returns, after it ran)."""
     seen = {"updates": 0, "updating": False}
-    real_update, real_loss = train_ppo.PhaseB.opsd_update, losses.loss_value
+    real_update, real_loss, real_clip = train_ppo.PhaseB.opsd_update, losses.loss_value, torch.nn.utils.clip_grad_norm_
 
     def opsd_update(self, *args, **kwargs):
         seen["updates"] += 1
@@ -1211,20 +1217,123 @@ def test_a_non_finite_b1_stop_is_terminal_too(world, monkeypatch):
         finally:
             seen["updating"] = False
 
-    def loss_value(*args, **kwargs):  # the second update's loss
-        return float("nan") if seen["updating"] and seen["updates"] == 2 else real_loss(*args, **kwargs)
+    def poisoned() -> bool:
+        return seen["updating"] and seen["updates"] == update
+
+    def loss_value(*args, **kwargs):
+        value = real_loss(*args, **kwargs)
+        return float("nan") if what == "loss" and poisoned() else value
+
+    def clip_grad_norm_(*args, **kwargs):
+        norm = real_clip(*args, **kwargs)
+        return torch.tensor(float("nan")) if what == "grad_norm" and poisoned() else norm
 
     monkeypatch.setattr(train_ppo.PhaseB, "opsd_update", opsd_update)
     monkeypatch.setattr(losses, "loss_value", loss_value)
-    with pytest.raises(train_opsd.EarlyStopped, match="the loss is nan") as stop:
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", clip_grad_norm_)
+
+
+def guard_off(monkeypatch) -> None:
+    """Phase A's default, train.stop_on_probe_rise null: opsd_update's non-finite guard off (Phase B turns it on)."""
+    real_init = train_ppo.PhaseB.__init__
+
+    def init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        self.stop_rise = None
+
+    monkeypatch.setattr(train_ppo.PhaseB, "__init__", init)
+
+
+@pytest.mark.parametrize("what", ["loss", "grad_norm"])
+def test_a_non_finite_b1_stop_is_terminal_on_the_default_config(world, monkeypatch, what):
+    """b1's second update sees a NaN loss (its gradients finite) or a NaN gradient norm. Phase A's guard, always on in
+    Phase B, stops it through the stop path: the update is not applied, the state after K+1 updates is saved, the
+    policy too, as adapters/step_<K+1> with its sha256, and a rerun is refused as unstable (exit 2)."""
+    assert world.cfg["train"]["stop_on_probe_rise"] is None  # the default phaseB.yaml
+    poison_b1_update(monkeypatch, what)
+    match = "the loss is nan" if what == "loss" else "the pre-clip gradient norm nan"
+    with pytest.raises(train_opsd.EarlyStopped, match=match) as stop:
         train(world, "b1")
     info, run = stop.value.info, run_path(world, "b1")
-    assert (info["reason"], info["state_step"], info["update_applied"]) == ("non_finite", K + 1, False)
-    assert info["policy"]["path"] == f"adapters/step_{K + 1:04d}"
-    assert info["policy"]["sha256"] == rollout.adapter_sha256(run / info["policy"]["path"])
-    assert read_rows(run / "metrics.jsonl")[-1]["early_stop"]["policy"] == info["policy"]
-    with pytest.raises(train_opsd.ResumeError, match="stopped for non_finite at policy step 4"):
+    assert (info["reason"], info["step"], info["state_step"], info["update_applied"]) == ("non_finite", K + 2, K + 1,
+                                                                                         False)
+    assert math.isnan(info["loss"]) if what == "loss" else math.isnan(info["grad_norm_preclip"])
+    state = checkpoint.read_state_meta(run / "resume")
+    assert state["step"] == K + 1  # the state after K+1 updates: nothing of the second applied
+    saved, sampled = _tensors(run / "resume" / "policy"), _tensors(run / "adapter_current")
+    assert all(torch.equal(saved[k], sampled[k]) for k in saved)  # what vLLM sampled the second batch with
+    policy = {"path": f"adapters/step_{K + 1:04d}", "step": K + 1,
+              "sha256": rollout.adapter_sha256(run / f"adapters/step_{K + 1:04d}")}
+    assert info["policy"] == policy == phase_b_meta(run)["early_stop"]["policy"]
+    stopped = _tensors(run / policy["path"])
+    assert stopped.keys() == saved.keys() and all(torch.equal(stopped[k], saved[k]) for k in saved)
+    rows = read_rows(run / "metrics.jsonl")
+    assert [r["step"] for r in rows] == [K + 1, K + 2] and rows[-1]["early_stop"]["policy"] == policy
+    assert state["unstable"] == {"reason": "non_finite", "step": K + 2, "state_step": K + 1, "policy": policy}
+    assert phase_b_meta(run)["status"] == "stopped" and phase_b_meta(run)["phaseB"]["non_finite_guard"] is True
+    with pytest.raises(train_opsd.ResumeError, match="stopped for non_finite at policy step 4.*never resumed"):
         train(world, "b1")
+    assert len(read_rows(run / "metrics.jsonl")) == 2  # untouched
+
+
+def test_without_the_guard_a_nan_loss_with_finite_gradients_was_applied_silently(world, monkeypatch):
+    """Why b1 needs the guard on: with Phase A's default (guard off), the same NaN loss passes, since its gradient norm
+    is finite, and the update is applied; the run ends "done" with no stop."""
+    guard_off(monkeypatch)
+    poison_b1_update(monkeypatch, "loss")
+    poisoned, changed = train_ppo.PhaseB.opsd_update, []
+
+    def opsd_update(self, *args, **kwargs):  # did the update move the policy?
+        before = [p.detach().clone() for p in self.params]
+        out = poisoned(self, *args, **kwargs)
+        changed.append(any(not torch.equal(b, p) for b, p in zip(before, self.params)))
+        return out
+
+    monkeypatch.setattr(train_ppo.PhaseB, "opsd_update", opsd_update)
+    run, _ = train(world, "b1")
+    rows = read_rows(run / "metrics.jsonl")
+    assert [r["step"] for r in rows] == [K + 1, K + 2] and not any("early_stop" in r for r in rows)
+    assert math.isfinite(rows[-1]["grad_norm_preclip"]) and phase_b_meta(run)["status"] == "done"
+    assert changed == [True, True]  # the NaN-loss update (the second) went through
+
+
+def test_the_guard_changes_nothing_in_a_finite_b1_step(world, monkeypatch):
+    """One finite b1 step leaves bitwise-identical adapter weights and optimizer state with the guard on (Phase B) and
+    off (Phase A's default)."""
+    on, _ = train(world, "b1", steps=1)
+    guard_off(monkeypatch)
+    off, _ = train(world, "b1", steps=1, out_root=str(world.runs / "guard_off"))
+    assert on != off
+    for part in ("resume/policy", f"adapters/step_{K + 1:04d}"):
+        a, b = _tensors(on / part), _tensors(off / part)
+        assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a), part
+    opt_on, opt_off = (torch.load(d / "resume" / "policy_optimizer.pt", weights_only=False) for d in (on, off))
+    assert opt_on["param_groups"] == opt_off["param_groups"] and opt_on["state"].keys() == opt_off["state"].keys()
+    for i, st in opt_on["state"].items():
+        assert st.keys() == opt_off["state"][i].keys()
+        assert all(torch.equal(st[k], opt_off["state"][i][k]) for k in st)
+
+
+def test_a_rising_probe_D_never_stops_b1(world, monkeypatch):
+    """Phase B has no probe-rise rule: b1's probe_D rising 10x per probe step, from probe step 1 on (Phase A's rule
+    would stop it at a 10% rise), runs to the end."""
+    monkeypatch.setattr(train_opsd, "PROBE_RISE_MIN_STEP", 1)
+    real = train_ppo.PhaseB.probes
+
+    def probes(self, items, s):
+        out = real(self, items, s)
+        out["probe_D"] = 0.1 * 10.0 ** (s - K)
+        self.probe_history[s] = out["probe_D"]
+        return out
+
+    monkeypatch.setattr(train_ppo.PhaseB, "probes", probes)
+    run, _ = train(world, "b1", steps=3)
+    rows = read_rows(run / "metrics.jsonl")
+    history = {r["rollout_step"]: r["probe_D"] for r in rows if r["probe_D"] is not None}
+    assert history == {K: pytest.approx(0.1), K + 2: pytest.approx(10.0)}
+    assert train_opsd.probe_rise(history, K + 2, 0.10) is not None  # what Phase A's rule would have done
+    assert not any("early_stop" in r for r in rows) and phase_b_meta(run)["status"] == "done"
+    assert [r["step"] for r in rows] == [K + 1, K + 2, K + 3]
 
 
 def test_a_non_finite_value_stops_through_the_stop_path_with_the_state_from_before_the_step(world, monkeypatch):
@@ -1810,6 +1919,10 @@ def test_phase_b_config_matches_the_brief_and_refuses_bad_values():
                             ("phaseB.analysis.require_sign_agreement=1", "require_sign_agreement")]:
         with pytest.raises(ConfigError, match=match):
             train_ppo.validate_config(load_config("configs/phaseB.yaml", [override]))
+    for path in ("configs/phaseB.yaml", "configs/phaseB_switch.yaml"):  # no probe-rise threshold in any Phase B run
+        assert load_config(path)["train"]["stop_on_probe_rise"] is None
+        with pytest.raises(ConfigError, match="stop_on_probe_rise must be null in Phase B"):
+            train_ppo.validate_config(load_config(path, ["train.stop_on_probe_rise=0.1"]))
     for ramp in (1, 3):
         with pytest.raises(ConfigError, match="b1 has no ramp"):
             train_ppo.validate_config(load_config("configs/phaseB.yaml", ["phaseB.branch=b1",

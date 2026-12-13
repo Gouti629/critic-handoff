@@ -324,14 +324,16 @@ def test_an_unstable_runs_carried_forward_policy_is_used_marked_and_listed(world
     report = world.report()
     for point, step in POINTS.items():
         c = report["contrasts"]["b2 - b4"][point]  # the carried-forward policy enters the comparison, marked
-        assert c["carried_forward"] == [f"seed 1, {b4}: step 65 for {step}"]
-        assert c["per_seed"]["1"]["carried_forward"] == [f"{b4}: step 65 for {step}"]
+        entry = {"seed": 1, "run": b4, "stands_for": step, "stopped_at": 65}  # both steps
+        assert c["carried_forward"] == [entry] and c["per_seed"]["1"]["carried_forward"] == [entry]
         assert c["per_seed"]["1"]["estimate"] == pytest.approx(difference(world.s16, "b2 - b4", 1, point).mean())
         assert "carried_forward" not in c["per_seed"]["0"]
-        assert report["accuracy"]["b4"][point]["carried_forward"] == [f"seed 1, {b4}: step 65 for {step}"]
+        assert report["accuracy"]["b4"][point]["carried_forward"] == [entry]
         b3c = report["contrasts"]["b2 - b3"][point]  # the sampler-gap stop was not evaluated: seed 1 left out
         assert b3c["pooled"]["seeds"] == [0] and b3c["carried_forward"] == []
-    assert all(p["carried_forward"] for p in report["claims"]["H1"]["parts"])  # the claim shows it used one
+    h1 = report["claims"]["H1"]["parts"]  # the claim shows it used one, with both steps
+    assert [p["carried_forward"] for p in h1] == [[{"seed": 1, "run": b4, "stands_for": s, "stopped_at": 65}]
+                                                  for s in POINTS.values()]
     assert report["stops"] == {
         "b3": [{"run": b3, "seed": 1, "step": 58, "state_step": 57, "reason": "sampler_gap", "carried_forward": False,
                 "action": "fix and resume"}],
@@ -340,6 +342,11 @@ def test_an_unstable_runs_carried_forward_policy_is_used_marked_and_listed(world
     md = report_script.markdown(report)
     assert "| H1 | b2 - b4 > 0 at K+20: the pooled 95% CI's lower bound > 0, and every seed's estimate > 0* |" in md
     assert "| b4* | K+20 |" in md
+    k20, knb = POINTS["K+20"], POINTS["K+N_B"]
+    evaluated = "the policy evaluated is the stopped one, step 65"
+    assert f"- H1, b2 - b4 at K+N_B: carried forward: seed 1, {b4}: stands for step {knb}; {evaluated}" in md
+    assert f"- b4 at K+20: carried forward: seed 1, {b4}: stands for step {k20}; {evaluated}" in md
+    assert f"- b2 - b4 at K+N_B: carried forward: seed 1, {b4}: stands for step {knb}; {evaluated}" in md
     assert f"- b4: {b4} stopped at policy step 66 for non_finite_values: carried forward" in md
     assert f"- b3: {b3} stopped at policy step 58 for sampler_gap: fix and resume" in md
 

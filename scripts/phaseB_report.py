@@ -311,9 +311,9 @@ def contrast(terms: Sequence[tuple[int, str]], scores: Scores, seeds: Sequence[i
         check_same_step(terms, got, s, point)
         ids, x = _aligned([g.scores for g in got], f"seed {s} {point}")
         d = weights @ x
-        carried = [f"{g.run}: step {g.step} for {g.stands_for}" for g in got if g.carried_forward]
-        out["per_seed"][str(s)] = {**summary(d), **({"carried_forward": carried} if carried else {})}
-        out["carried_forward"] += [f"seed {s}, {c}" for c in carried]
+        here = [carried(s, g) for g in got if g.carried_forward]
+        out["per_seed"][str(s)] = {**summary(d), **({"carried_forward": here} if here else {})}
+        out["carried_forward"] += here
         diffs.append(d)
         problem_sets.append(dict.fromkeys(ids, 0.0))
     _aligned(problem_sets, f"{point}, across seeds")
@@ -322,16 +322,27 @@ def contrast(terms: Sequence[tuple[int, str]], scores: Scores, seeds: Sequence[i
     return out
 
 
+def carried(seed: int, g: Scored) -> dict:
+    """A carried-forward target: the step it stands for (its run's own K+20 or K+N_B) and the step of the policy
+    actually evaluated, where the run stopped (eval_final's stopped_at)."""
+    return {"seed": seed, "run": g.run, "stands_for": g.stands_for, "stopped_at": g.step}
+
+
+def carried_text(c: Mapping) -> str:
+    return (f"seed {c['seed']}, {c['run']}: stands for step {c['stands_for']}; the policy evaluated is the stopped "
+            f"one, step {c['stopped_at']}")
+
+
 def accuracy(scores: Scores, label: str, seeds: Sequence[int], point: str | None) -> dict:
     """A target's MATH-500 accuracy per seed and pooled (the per-problem mean over seeds, then over problems)."""
     metric, found, note = pick(seeds, lambda s, m: scores.get(label, s, point, m))
     if not found:
         return {"metric": None, "per_seed": {}, "pooled": None, "seeds": []}
     ids, x = _aligned([g.scores for g in found.values()], f"{label} {point}")
-    carried = [f"seed {s}, {g.run}: step {g.step} for {g.stands_for}" for s, g in found.items() if g.carried_forward]
+    here = [carried(s, g) for s, g in found.items() if g.carried_forward]
     return {"metric": metric, "per_seed": {str(s): float(np.mean(list(g.scores.values()))) for s, g in found.items()},
             "pooled": float(x.mean(axis=0).mean()), "seeds": sorted(found), "n_problems": len(ids),
-            **({"carried_forward": carried} if carried else {}), **({"note": note} if note else {})}
+            **({"carried_forward": here} if here else {}), **({"note": note} if note else {})}
 
 
 def base_accuracy(scores: Scores) -> dict:
@@ -560,11 +571,14 @@ def _met(x: bool | None) -> str:
 
 def markdown(report: Mapping) -> str:
     seeds = [str(s) for s in report["seeds"]]
+    claim_notes: list[str] = []
+    accuracy_notes: list[str] = []
     lines = ["# Phase B report (pre-registered analysis, v1.4 and v1.5)", "",
              f"MATH-500 accuracies as fractions; paired percentile bootstrap over problems ({report['replicates']} "
              f"replicates, seed {report['seed']}, 95%). Every seed that has a comparison's targets is pooled; mean@16 "
              "where all of them have it, else mean@4. * marks an entry that used a carried-forward policy (an "
-             "unstable run).", "", "## Claims", "",
+             "unstable run's stopped policy): the notes under each table give the step it stands for and the step it "
+             "was evaluated at.", "", "## Claims", "",
              "| claim | part | metric | pooled [95% CI] | per seed | met |", "|---|---|---|---|---|---|"]
     for hypothesis, c in report["claims"].items():
         for part in c["parts"]:
@@ -574,6 +588,9 @@ def markdown(report: Mapping) -> str:
             star = "*" if part["carried_forward"] else ""
             lines.append(f"| {hypothesis} | {part['text']}{star} | {part['metric'] or 'n/a'} | {pooled} | {per_seed} "
                          f"| {_met(part['met'])} |")
+            claim_notes += [f"- {hypothesis}, {part['comparison']} at {part['point']}: carried forward: "
+                            f"{carried_text(c)}" for c in part["carried_forward"]]
+    lines += ["", *claim_notes] if claim_notes else []
     lines += ["", "Verdicts (every part at every point): "
               + "; ".join(f"{h}: {_met(c['verdict'])}" for h, c in report["claims"].items()), "",
               "## Accuracy", "", "| target | point | metric | " + " | ".join(f"seed {s}" for s in seeds)
@@ -591,6 +608,9 @@ def markdown(report: Mapping) -> str:
             lines.append(f"| {label}{star} | {point} | {a['metric'] or 'n/a'} | "
                          + " | ".join(_cell(a["per_seed"].get(s), ".3f") for s in seeds)
                          + f" | {_cell(a['pooled'], '.3f')} |")
+            accuracy_notes += [f"- {label} at {point}: carried forward: {carried_text(c)}"
+                               for c in a.get("carried_forward", [])]
+    lines += ["", *accuracy_notes] if accuracy_notes else []
     lines += ["", "## Paired contrasts", "",
               "| group | contrast | point | metric | " + " | ".join(f"seed {s}" for s in seeds)
               + " | pooled | seed SD | signs agree |", "|---|---|---|---|" + "---|" * len(seeds) + "---|---|---|"]
@@ -605,7 +625,7 @@ def markdown(report: Mapping) -> str:
                          + f" | {_ci(e['pooled'])} | {_cell(e['seed_sd'], '.3f')} | {agree} |")
             if e.get("note"):
                 notes.append(f"- {name} at {point}: {e['note']}")
-            notes += [f"- {name} at {point}: carried forward: {x}" for x in e["carried_forward"]]
+            notes += [f"- {name} at {point}: carried forward: {carried_text(c)}" for c in e["carried_forward"]]
     lines += ["", *notes] if notes else []
     h = report["h2"]
     lines += ["", "## H2: EV(b2) - EV(b3) of the critics at K, held-out prompts", "",
