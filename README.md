@@ -162,7 +162,8 @@ where probe_D exceeds its running minimum over all earlier probes by more than t
 first), or at once on a non-finite loss or gradient norm (that update is not applied). The state is saved and
 pushed, the reason goes into the metrics row (`early_stop`) and run_meta (status `stopped`), and
 `train_opsd.py` exits with code 3. It is operational (not hashed): rerun with `train.stop_on_probe_rise=null` to
-continue past a stop.
+continue past a stop. Phase B refuses the key (it must be null there): it has no probe-rise rule, and its
+non-finite guard is always on.
 
 **Sampler-gap stop.** The gap (mean |vLLM log-prob - trainer log-prob| over the step's sampled tokens) is measured
 before the step's update. Above `train.sampler_gap_stop` (0.05 nats; over the five Phase A runs, 381 steps, it
@@ -722,6 +723,18 @@ Decided before any Phase B data.
 | 4 | **H2 on the held-out set.** H2 is the critics' EV at the start of PPO, measured on the critic gate's held-out targets (200 prompts x 8 samples under pi_K), not on the first batch. | On one 32-prompt batch with 4-sample targets, the van-s0 critic's EV ranges -0.01 to 0.41 (95%); on the held-out set, 0.17 to 0.35. |
 | 5 | **Run order on the MI300X**, each stage only if the pilot's projection fits the hours left (15% margin): 1. the pilot; 2. the base-model eval; 3. primary b1-b4 (ramp) x seeds 0, 1; 4. switch b2, b4 x seeds 0, 1; 5. final evals for what is done; 6. seed 2 (b2, b4, b2-switch, b4-switch, b3, b1); 7. its final evals. | The primary design comes first; everything after it only as the hours allow. |
 
+### v1.5 amendments
+
+Decided before any Phase B data, after reviewing PR #10 against the experiment's goal.
+
+| # | Amendment | Why |
+|---|---|---|
+| 1 | **Stopped runs.** A stop for a non-finite loss, gradient norm, value or advantage is terminal: the run is *unstable* and never resumed (`resume_point` refuses it, exit 2, with the reason). It enters every comparison with its last policy carried forward: the state after its last completed step, saved by the stop as `adapters/step_<s>` with its sha256, evaluated like any target and marked. A stop for the sampler gap or the rho check is fixed (operational settings or code) and resumed: it never enters the analysis as stopped. The non-finite guard is on for every branch, b1 included (Phase A's guard, which Phase A turns on only with `train.stop_on_probe_rise`); Phase B refuses a non-null `train.stop_on_probe_rise`, since it has no probe-rise rule. A carried-forward entry shows the step it stands for and the step of the policy evaluated (`stopped_at`). | The pre-flight analysis silently dropped a run that stops; an unstable trajectory is a result, not missing data. |
+| 2 | **Decision rules**, computed by `scripts/phaseB_report.py` (accuracies are fractions; `phaseB.analysis`). Superiority "A > B at P": the pooled 95% CI's lower bound > 0, and every seed that has the targets has an estimate > 0. Non-inferiority "A >= B within m": the pooled lower bound > -m, and every seed's estimate > -m. **Q** (the primary question): b2 > pi_K at K+N_B. **H1:** b2 > b4 at K+20 and at K+N_B. **H2:** EV(b2) >= EV(b3) within 0.05 on the held-out prompts, and b2 >= b3 within 0.01 (1 point) at K+20 and at K+N_B. **H3:** b2 > b1 at K+N_B, and b1 is not above pi_K at K+N_B (the pooled CI of b1 - pi_K does not lie entirely above 0). **H6:** b2-switch > b2-ramp at K+20 and at K+N_B. Report only: H7, pi_K - base, each branch - pi_K, b4-switch - b4-ramp, b2 - base. | The pre-flight analysis could not answer the headline question (nothing was compared with pi_K) and had no rule for H2 or for seeds that disagree. |
+| 3 | **Environment anchors 4 and 5:** the prompts render, and the grader grades, as on the A100. | Nothing checked the prompt rendering and the grader on the new platform. |
+| 4 | **KL to pi_K on probe steps only**, plus the final policy's KL after the last update. | The per-step pi_K forward costs about 2 A100-hours; Fig 3 needs only the probe steps and the end. |
+| 5 | **A concurrency check** before the full runs: two pilots at once against one alone. | If two runs fit on the MI300X at once, the stages take less wall time. |
+
 - **Names.** A run is `b1-<trunk>` for b1 and `<branch>-<variant>-<trunk>` for b2-b4, `<variant>` being
   `ramp<R>` (`phaseB.ramp_steps` = R > 1) or `switch` (R = 1) and `<trunk>` the Phase A run it forks:
   `b1-van-s0`, `b2-ramp10-van-s0`, `b2-switch-van-s0`, `b4-ramp10-van-tthink-s0`. Its directory is
@@ -754,9 +767,10 @@ Decided before any Phase B data.
   optimizers, checks, outputs) is the ramp's.
 
 **The anchors.** A fresh start, and the pilot, first checks that the platform (the MI300X) starts from what the
-trunk and the critic pipeline measured on the A100, before any generation or update. All three run; any failure
+trunk and the critic pipeline measured on the A100, before any generation or update. All of them run; any failure
 refuses the run (`TrunkError`, exit 2) with the measured and expected values; the results go into run_meta
-(`phaseB.anchors`) and the pilot report. A resume skips them (its run_meta keeps the start's).
+(`phaseB.anchors`) and the pilot report. A resume skips them (its run_meta keeps the start's). Every branch, b1
+included, locates (and pulls) the trunk's critic held-out targets for anchors 4 and 5.
 1. *The policy is the trunk's pi_K:* its probe_D on the trunk's `probe_set.parquet` (`train_opsd.mean_kl`, the
    run's micro-batch and chunk settings) equals the probe_D the trunk recorded at rollout step K in its
    `metrics.jsonl` (pulled if missing) within `phaseB.anchors.probe_rel_tol` = 2% relative: van-s0 0.054832,
@@ -769,6 +783,16 @@ refuses the run (`TrunkError`, exit 2) with the measured and expected values; th
 3. *b2's critic is the sideways critic:* its V(s_0) on the 200 held-out prompts (`critic/<trunk>/heldout_p50.parquet`,
    via `train_critic.predict_states`) matches the A100 values the critic pipeline recorded for it
    (`critic/<trunk>/w0-49/critic_eval_prompts.parquet`): max |difference| <= `phaseB.anchors.v0_abs_tol` = 0.02.
+4. *The prompts render as on the A100:* re-rendered with this run's tokenizer and `prompts.encode`, thinking off,
+   exactly as `train_critic.generate_heldout` and `scripts/build_probe.py` rendered them (questions and solutions
+   looked up by id in `data.load_train_pool`), the student prompt of each held-out prompt and the student and teacher
+   prompts of the shared probe file (`train.probe_file`; its `teacher_prompt_ids_thinking` too with
+   `train.teacher_thinking`) must equal the stored ids exactly. A failure names the prompt id and the first differing
+   position, with a decoded window around it.
+5. *The grader grades as on the A100:* every completion of the held-out targets is regraded (its text against its
+   prompt's answer, `train_opsd.grade_rollouts` in this run's grading pool) and must get its stored reward wherever
+   both the stored and the new `grade_status` are "ok"; the first differences (prompt id, sample, stored vs new) and
+   the counts compared and skipped are recorded.
 
 **H2 at K.** Before the first policy update (b3: after its warm-up; b4: the fresh critic), b2-b4 evaluate their
 critic on the critic pipeline's held-out targets: V(s_0) per prompt against p_hat_K, the mean reward of the
@@ -787,8 +811,9 @@ means) is still logged every step (Fig 4).
 2. No grad, before any update:
    - the old log-probs, from the training model (never vLLM's), in the micro-batches the first epoch's updates
      use, so rho is exactly 1 on its first minibatch;
-   - from the same logits, KL(policy || pi_K) and the policy's token-mean entropy (fp32, chunked; b1's
-     reference pass logs both too); V(s_t).
+   - from the same logits, the policy's token-mean entropy (fp32, chunked), every step; and at K (the fork check)
+     and on probe steps only, the pi_K forward and KL(policy || pi_K) (null on the other steps). b1's reference pass
+     (KL to pi_K and entropy) runs only at K and on probe steps; V(s_t).
    A sampler gap above `train.sampler_gap_stop` stops here.
 3. `ppo.gae` twice, with R at each rollout's last valid token (EOS-ended or truncated) and V = 0 after it:
    - lambda 0.95 (gamma 1) gives the advantages, whitened once over the whole batch's valid tokens;
@@ -804,19 +829,40 @@ means) is still logged every step (Fig 4).
    < 1.0e-3. On ramp steps the two terms' gradient norms are also logged on that minibatch.
 6. A non-finite V or advantage, a failed rho check, or a non-finite loss or gradient norm stops the run. The state
    from before the step's first update is saved (kept in CPU memory during the step), the reason goes into the
-   metrics row and run_meta, and the run exits with code 3.
+   metrics row and run_meta, and the run exits with code 3. A non-finite stop is terminal (v1.5): its policy is also
+   saved as `adapters/step_<s>` (if missing), with the path and sha256 in the stop's `early_stop`, and the resume
+   state records it, so a rerun is refused (exit 2). b1 stops the same way on a non-finite loss or gradient norm:
+   Phase A's guard in `opsd_update`, which Phase A turns on only with `train.stop_on_probe_rise`, is always on in
+   Phase B (run_meta: `phaseB.non_finite_guard: true`). It also stops a NaN loss whose gradients are finite, an
+   update Phase A's default would apply. Phase B has no probe-rise rule: `train.stop_on_probe_rise` must be null.
+
+After the last update of a run (not a pilot), KL(pi_final || pi_K) and kl_to_base of the final policy on the last
+batch's rollouts go into the last metrics row (`final_kl_to_pi_K`, `final_kl_to_base`): Fig 3 needs the K+N_B
+policy, which samples no batch.
 
 ### Commands
 
-van-s2 needs its sideways critic first (see "Critic"). The GPU pilot: 3 steps of b2 with the ramp into
-`runs/phaseB_pilot/b2-ramp10-van-s0`, no push. It needs the trunk's and the critic's files (pulled with
-`--hf_repo`), and `data/probe64.parquet` (see Phase A's "Probes"; or `train.probe_file=null`). `--hours` is the
-GPU time left once the pilot is done.
+**The MI300X environment.** After installing the ROCm environment (see "Setup") and before
+`scripts/freeze_env.py`, install Phase A's grader and run the tests there; with network, the real Qwen3 template
+test runs too:
 
 ```bash
-python scripts/train_critic.py --run van-s2 --lrs 3e-05 --hf_repo <hf-user>/critic-handoff-runs
-python scripts/train_ppo.py --branch b2 --seed 0 --pilot --pilot_eval full --hours 60 \
-    --hf_repo <hf-user>/critic-handoff-runs
+pip install math-verify==0.9.0    # Phase A's grader (constraints/cuda-phaseA.txt)
+pytest -q
+```
+
+van-s2 needs its sideways critic first (see "Critic"). The GPU pilot: 6 steps of b2 with the ramp into
+`runs/phaseB_pilot/b2-ramp10-van-s0`, no push. It needs the trunk's and the critic's files (pulled with
+`--hf_repo`), and `data/probe64.parquet` (see Phase A's "Probes"; or `train.probe_file=null`). `--hours` is the
+GPU time left once the pilot is done. Every pilot runs with `engine.gpu_memory_utilization=0.25` and
+`phaseB.pilot.steps=6` (both operational), so the solo pilot's projection uses 6 steps and the concurrency check
+below compares like with like.
+
+```bash
+HF=<hf-user>/critic-handoff-runs
+python scripts/train_critic.py --run van-s2 --lrs 3e-05 --hf_repo $HF
+python scripts/train_ppo.py --branch b2 --seed 0 --pilot --pilot_eval full --hours 60 --hf_repo $HF \
+    engine.gpu_memory_utilization=0.25 phaseB.pilot.steps=6
 ```
 
 It prints and writes `pilot_report.json`:
@@ -837,7 +883,9 @@ It prints and writes `pilot_report.json`:
     (measuring C_b), t_tn = ramp_constant on a later ramp step (the term norms);
   - PPO switch step: t_sw = t_gen + t_ref + t_val + t_pol + t_crit; switch run: N_B t_sw;
   - PPO ramp run: N_B t_sw + (R - 1)(t_tea + t_tn) + t_cb;
-  - b1 step ~ t_gen + t_ref + t_tea / E + t_pol / E (an estimate: one pass where PPO makes E = 2);
+  - b1 step ~ t_gen + t_ref / probe_every + t_tea / E + t_pol / E (an estimate: b1's reference pass runs on probe
+    steps only, and one pass where PPO makes E = 2; the PPO t_ref, its mean over the pilot's steps, slightly
+    overestimates: the first is a probe step);
   - b3 extra: (hi - lo + 1)(t_gen + t_crit / E), the warm-up training one epoch per batch;
   - evals per run: len(eval_steps) x t_eval (5 at N_B = 50), plus b1's fork eval;
   - final evals: (2 per run + 1 per seed + 1 base) x t_eval16, t_eval16 = (16 / 4) x the MATH-500-alone eval
@@ -852,6 +900,30 @@ It prints and writes `pilot_report.json`:
   that, the pilot stops at its first step with the gap in its report; rerun it with
   `train.sampler_gap_stop=null` to measure all its steps.
 
+**The concurrency check.** After the solo pilot, two pilots at once (seeds 0 and 1), then the comparison:
+
+```bash
+python scripts/train_ppo.py --branch b2 --seed 0 --pilot --pilot_eval none --hf_repo $HF \
+    run_dir=runs/phaseB_pilot/conc-s0 engine.gpu_memory_utilization=0.25 phaseB.pilot.steps=6 &
+sleep 120   # stagger the starts: vLLM writes its compile cache on the first start
+python scripts/train_ppo.py --branch b2 --seed 1 --pilot --pilot_eval none --hf_repo $HF \
+    run_dir=runs/phaseB_pilot/conc-s1 engine.gpu_memory_utilization=0.25 phaseB.pilot.steps=6
+wait
+python scripts/concurrency_check.py runs/phaseB_pilot/b2-ramp10-van-s0 runs/phaseB_pilot/conc-s0 runs/phaseB_pilot/conc-s1
+```
+
+`scripts/concurrency_check.py` keeps each concurrent pilot's steps whose time interval
+(`[finished_at - wall_seconds, finished_at]`) overlaps the other pilot's run, matches them by step with the solo
+pilot's, and prints the per-step time ratio concurrent / solo (mean and max), the implied throughput 2 / mean ratio,
+each pilot's peak GPU memory, and the verdict: **two at a time** if the mean ratio is <= 1.6 (at least 1.25x the
+throughput), else **one at a time**. It writes `concurrency_check.json` next to the solo pilot. If the verdict is
+two at a time:
+- run two loops in parallel, one for seed 0's runs and one for seed 1's, splitting each stage's runs between them,
+  and run the final evals beside a training run;
+- divide the projection's stage hours by the measured throughput;
+- every run keeps `engine.gpu_memory_utilization=0.25`;
+- check that the CPU count covers two grading pools (`grading.num_workers` is operational).
+
 Commit two things before the runs:
 
 ```bash
@@ -863,8 +935,19 @@ pip install -e ".[dev]" -c constraints/rocm-phaseB.txt
 
 Set `engine.gpu_memory_utilization` (0.30 on the MI300X) from its memory numbers. The pilot is an engineering check,
 not a result: nothing else is tuned from it. If the largest N_B it prints is below 50, run every stage with
-`phaseB.steps=<that N_B>` (operational: eval_final.py reads each run's N_B from its run_meta). Then decision 5's
-stages, each only if the projection said it fits:
+`phaseB.steps=<that N_B>` (operational: eval_final.py reads each run's N_B from its run_meta; every run of a seed
+needs the same N_B, or the report refuses to compare them). Then decision 5's stages, each only if the projection
+said it fits.
+
+**CRN on the platform.** Once the first real run has passed step K, check that it sampled the pilot's prompts and
+rollouts at step K, and write the result into the run log:
+
+```bash
+python scripts/crn_check.py runs/phaseB_pilot/b2-ramp10-van-s0 runs/phaseB/<that run>
+```
+
+A mismatch invalidates nothing: it means C_b was measured on other batches than the pilot's, and the paired
+comparisons lose some precision; note it in the report. The stages:
 
 ```bash
 HF=<hf-user>/critic-handoff-runs
@@ -887,26 +970,41 @@ python scripts/eval_final.py --seeds 2 --hf_repo $HF                      # 7. i
 
 `scripts/eval_final.py` (settings in `phaseB.final_eval`: MATH-500, 16 samples) evaluates, with this config's
 sampling and grader, the base model, each seed's pi_K (its fork adapter) and each done Phase B run's adapters at
-K+20 and at its last step K+N_B (N_B read from the run's run_meta), pulling from the Hub what is not here. It
-refuses an adapter whose sha256 is not the one recorded for it (a run's metrics row of that step,
-`adapter_sha256`; pi_K: the `fork_adapter_sha256` of the seed's runs, else the trunk's `adapter_id` at rollout step
-K), skips the targets `evals_final.jsonl` already holds, and pushes to `phaseB_final/` after each target;
-`--dry_run` lists the targets. Then the pre-registered analysis, written before the data:
+K+20 and at its last step K+N_B (N_B read from the run's run_meta), pulling from the Hub what is not here. An
+unstable run (a non-finite stop) is evaluated with its last policy carried forward: at each point it did not reach,
+its stopped policy (`adapters/step_<s>`, checked against the sha256 its stop recorded); the rows carry
+`carried_forward`, `stopped_at` and `stop_reason`, and `points` (the analysis points a target stands for). A run
+stopped for anything else is noted, "fix and resume", and not evaluated. It refuses an adapter whose sha256 is not
+the one recorded for it (a run's metrics row of that step, `adapter_sha256`; a stopped policy: its `early_stop`;
+pi_K: the `fork_adapter_sha256` of the seed's runs, else the trunk's `adapter_id` at rollout step K), skips the
+targets `evals_final.jsonl` already holds, and pushes to `phaseB_final/` after each target; `--dry_run` lists the
+targets and the runs left out. Then the pre-registered analysis, written before the data:
 
 ```bash
 python scripts/hub_sync.py pull --repo $HF --path phaseB_final --dest runs   # when they are not here
 python scripts/hub_sync.py pull --repo $HF --path phaseB --dest runs --include "*/run_meta.json" \
-    --include "*/critic_heldout_K.parquet"    # + "*/evals.jsonl" "*/eval/**" for the mean@4 fallback
+    --include "*/critic_heldout_K.parquet" --include "*/metrics.jsonl"  # + "*/evals.jsonl" "*/eval/**": mean@4
 python scripts/phaseB_report.py --seeds 0 1 2
 ```
 
-`scripts/phaseB_report.py` writes `runs/phaseB_final/report/report.json` and `report.md`: at K+20 and K+N_B, each
-run's MATH-500 accuracy per seed and pooled (the per-problem mean over seeds), and the paired bootstrap over
-problems (10,000 replicates, seed 0, 95%) of b2 - b4, b2 - b3, b2 - b1 and b2 - base (H1-H3, the ramp), b2switch -
-b2ramp and b4switch - b4ramp (H6), and (b2 - b4)switch - (b2 - b4)ramp (H7, report-only), per seed and pooled over
-the seeds that have every target; a comparison uses mean@16 when all of those seeds have it, else mean@4. H2: the
-paired bootstrap over held-out prompts of EV(b2) - EV(b3) from the runs' `critic_heldout_K.parquet`, per seed and
-pooled.
+`scripts/phaseB_report.py` writes `runs/phaseB_final/report/report.json` and `report.md`, the claims first:
+- **Claims** (v1.5): Q, H1, H2 (both parts), H3 (both parts) and H6, each part with its rule, the numbers it used
+  (the pooled estimate and CI, the per-seed estimates, the seeds) and `met` (true, false, or null when a target is
+  missing), and each hypothesis's verdict, which needs every part at every point.
+- **Accuracy:** at K+20 and K+N_B, each run's MATH-500 accuracy per seed and pooled (the per-problem mean over
+  seeds); pi_K per seed (the same at every point: `pi_K/<trunk>` at mean@16, else b1's own eval at K) and the base.
+- **Contrasts:** the paired bootstrap over problems (10,000 replicates, seed 0, 95%) of b2 - pi_K (Q), b2 - b4 (H1),
+  b2 - b3 (H2), b2 - b1 and b1 - pi_K (H3), b2switch - b2ramp (H6), and report-only (b2 - b4)switch -
+  (b2 - b4)ramp (H7), pi_K - base, b3/b4/b2switch/b4switch - pi_K, b4switch - b4ramp and b2 - base. Each entry keeps
+  its per-seed estimates, their SD (`seed_sd`) and whether their signs agree (`signs_agree`), pools the seeds that
+  have every target, uses mean@16 when all of them have it (else mean@4), and marks a carried-forward target with
+  the step it stands for and the step of the policy evaluated (`stopped_at`). Within a seed, a contrast's runs must
+  stand for the same policy step at its point (the same N_B): otherwise ValueError.
+- **H2:** the paired bootstrap over held-out prompts of EV(b2) - EV(b3) from the runs' `critic_heldout_K.parquet`,
+  per seed and pooled.
+- **Stops:** every stop per branch (run, step, reason): carried forward, or fix and resume.
+- **CRN at K:** per seed, each run's and pilot's `rollout_sha` and `prompt_ids_sha` at rollout step K, identical or
+  the groups that differ.
 
 Rerunning a command resumes from `resume/`.
 - **What must match:** a resume refuses another branch, variant (`ramp_steps`), seed, K, trunk, fork state (the
@@ -921,18 +1019,21 @@ Rerunning a command resumes from `resume/`.
   ones; it is refused when a local resume state exists (delete `resume/` first).
 - **Checkout and environment:** a dirty checkout or a changed environment is refused, as in Phase A.
 - **Run directory:** a run directory never takes another branch, variant, seed or trunk.
-- **Exit codes:** 2 for a refusal (an anchor included), 3 for an early stop.
+- **Unstable runs:** a run stopped for a non-finite loss, gradient norm, value or advantage is never resumed (exit
+  2): its stopped policy enters the analysis carried forward. A sampler-gap or rho stop is fixed and resumed.
+- **Exit codes:** 2 for a refusal (an anchor or an unstable run included), 3 for an early stop.
 
 ### Outputs
 
 | Path | Contents |
 |---|---|
-| `metrics.jsonl` | One row per step. Every branch: ramp (the variant; null for b1), lr, reward_mean, truncation_rate (and n_truncated_output, n_truncated_context, n_empty), finished_accuracy, mean_completion_len, n_tokens, sampler_gap, probe_D and kl_to_base (every probe_every steps, on the trunk's probe set), probe64_D, kl_to_pi_K, entropy (the policy's token mean before the update), the policy's pre-clip gradient norms, micro_batch_tokens, rollouts_total (the run's rollouts so far, B3's warm-up included), adapter_sha256 (of `adapters/step_XXXX/` when the step saved it), by_group, rollout_sha, prompt_ids_sha, timings, memory. PPO branches add alpha, C_b (on the first row also the measured norms), loss_ppo (per epoch), loss_opsd (alpha < 1), clip_frac and approx_kl (per epoch), rho_dev_mean/max (first minibatch), grad_norm_ppo_mb0 and grad_norm_opsd_mb0 (ramp steps), value_loss (per epoch), critic_grad_norms and lr_critic, online EV per minibatch and the critic's online_pre_update_* metrics, ev_v0 and ev_v0_reward (V(s_0) against R), critic_bias (mean V(s_0) - mean R, before the step's updates), advantage and value stats, critic_micro_batch_tokens and critic_oom_halvings; the first row also critic_heldout_K (H2). b1 rows carry Phase A's OPSD fields instead of the PPO ones |
+| `metrics.jsonl` | One row per step. Every branch: ramp (the variant; null for b1), lr, reward_mean, truncation_rate (and n_truncated_output, n_truncated_context, n_empty), finished_accuracy, mean_completion_len, n_tokens, sampler_gap, probe_D and kl_to_base (every probe_every steps, on the trunk's probe set), probe64_D, kl_to_pi_K (at K and on probe steps; null otherwise), entropy (the policy's token mean before the update; b1: at K and on probe steps), final_kl_to_pi_K and final_kl_to_base (the last row of a run, not of a pilot: the final policy on the last batch), the policy's pre-clip gradient norms, micro_batch_tokens, rollouts_total (the run's rollouts so far, B3's warm-up included), adapter_sha256 (of `adapters/step_XXXX/` when the step saved it), by_group, rollout_sha, prompt_ids_sha, timings, memory. PPO branches add alpha, C_b (on the first row also the measured norms), loss_ppo (per epoch), loss_opsd (alpha < 1), clip_frac and approx_kl (per epoch), rho_dev_mean/max (first minibatch), grad_norm_ppo_mb0 and grad_norm_opsd_mb0 (ramp steps), value_loss (per epoch), critic_grad_norms and lr_critic, online EV per minibatch and the critic's online_pre_update_* metrics, ev_v0 and ev_v0_reward (V(s_0) against R), critic_bias (mean V(s_0) - mean R, before the step's updates), advantage and value stats, critic_micro_batch_tokens and critic_oom_halvings; the first row also critic_heldout_K (H2). b1 rows carry Phase A's OPSD fields instead of the PPO ones. A stop's row carries early_stop (reason, step, state_step; a non-finite stop also the saved policy's path and sha256) |
 | `rollouts/step_XXXX.parquet` | Phase A's rollout schema plus branch, alpha, old_logprob[t], value[t], advantage[t]; D[t] where computed (b1; alpha < 1) |
 | `critic_heldout_K.parquet`, `.json` | b2-b4, H2: the critic's V(s_0) and p_hat_K per held-out prompt (prompt id, source, level), and EV, its CI, bias, noise ceiling and counts |
 | `warmup/` | b3: the warm-up's rollouts (`step_0100.parquet` ...) and `metrics.jsonl` (train_on_items' rows, with rollout_sha, prompt_ids_sha and rollouts_total) |
 | `adapters/step_XXXX/`, `critic/step_XXXX/` | Every 10 steps, at eval steps and at the end: the policy (vLLM format, the policy's tensors only) and the critic (`ValueModel.save`) |
 | `evals.jsonl`, `eval/step_XXXX/` | `evaluation.eval_checkpoint` every 10 steps and at K+20 and K+N_B; b1 also evaluates pi_K at step K, once per seed |
-| `resume/` | One atomic state: `policy/`, `policy_optimizer.pt`, `policy_scheduler.pt`, `critic/`, `critic_optimizer.pt`, `critic_scheduler.pt` (b2-b4), `rng.pt`, `state.json` (step, branch, ramp_steps and ramp, seed, K, trunk, the fork state's sha256s, the critic's source, LR and sha256, C_b and its norms, the run's rollout counts, config hash, commit and clean-tree flag; written last) |
-| `run_meta.json`, `timing.json` | Provenance as Phase A's, plus the name, variant, trunk, the fork state's sha256, the critic's source, LR and sha256, the anchors, H2, C_b, the warm-up and what the Hub held at the start (`hub_copy`); `pilot_report.json` and `pilot_eval/` for a pilot. `timing.json`: this session's work (steps_done, rollouts), and the run's `warmup_rollouts` and `total_rollouts` (warm-up included, across sessions: the count Fig 2 charges a branch) |
-| `runs/phaseB_final/` | `scripts/eval_final.py`: `evals_final.jsonl` (one row per target: run, step, point, adapter path and sha256, settings, summary), `<target>/quick_eval_*.json` (the per-problem results), `report/` (`scripts/phaseB_report.py`); Hub `phaseB_final/` |
+| `resume/` | One atomic state: `policy/`, `policy_optimizer.pt`, `policy_scheduler.pt`, `critic/`, `critic_optimizer.pt`, `critic_scheduler.pt` (b2-b4), `rng.pt`, `state.json` (step, branch, ramp_steps and ramp, seed, K, trunk, the fork state's sha256s, the critic's source, LR and sha256, C_b and its norms, the run's rollout counts, config hash, commit and clean-tree flag; a non-finite stop as `unstable`, which no resume accepts; written last) |
+| `run_meta.json`, `timing.json` | Provenance as Phase A's, plus the name, variant, trunk, the fork state's sha256, the critic's source, LR and sha256, the anchors, H2, C_b, the warm-up and what the Hub held at the start (`hub_copy`), `non_finite_guard: true` (the guard is always on), and a stop's `early_stop` (a non-finite one with its saved policy's path and sha256); `pilot_report.json` and `pilot_eval/` for a pilot. `timing.json`: this session's work (steps_done, rollouts), and the run's `warmup_rollouts` and `total_rollouts` (warm-up included, across sessions: the count Fig 2 charges a branch) |
+| `runs/phaseB_final/` | `scripts/eval_final.py`: `evals_final.jsonl` (one row per target: run, step, points, carried_forward, stopped_at and stop_reason, adapter path and sha256, settings, summary), `<target>/quick_eval_*.json` (the per-problem results), `report/` (`scripts/phaseB_report.py`); Hub `phaseB_final/` |
+| `runs/phaseB_pilot/<solo pilot>/concurrency_check.json` | `scripts/concurrency_check.py`: the concurrent pilots' kept steps and their ratios against the solo pilot's, mean and max ratio, throughput, each pilot's peak memory, the verdict |

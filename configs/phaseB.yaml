@@ -67,6 +67,10 @@ phaseB:
     samples_per_prompt: 16
     sets: [math500]
     out_root: runs/phaseB_final  # evals_final.jsonl and <target>/quick_eval_*.json; Hub phaseB_final/
+  analysis:                   # scripts/phaseB_report.py's pre-registered decision rules (v1.5; operational)
+    ev_margin: 5.0e-2         # H2: EV(b2) >= EV(b3) within this (non-inferiority on the held-out prompts)
+    accuracy_margin: 1.0e-2   # H2: b2 >= b3 within this, in MATH-500 accuracy (a fraction: 1 point)
+    require_sign_agreement: true  # a claim also needs every seed's estimate past its bound, not just the pooled CI
   pilot:                      # --pilot: an end-to-end GPU check before the full runs (no Hub push)
     steps: 3                  # rollout steps K .. K+2
     margin: 0.15              # the projection's safety margin on every stage's hours
