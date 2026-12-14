@@ -6,8 +6,11 @@ pick its learning rate, and decide whether Phase B can fork at K with it.
   python scripts/train_critic.py --run van-s0 --smoke --hf_repo ...      A100 smoke test (~10 min, no push)
 
 Every number is in configs/critic.yaml. The pipeline:
+  0. pull this critic's own outputs that are missing locally (resume after a disconnect). A finished critic (every
+     LR of the plan done and the window's critic_eval.json written) stops here: its recorded selection and
+     decision are logged, and nothing is evaluated, written or pushed (recorded_critic)
   1. pull what is missing from the Hub: the window's rollouts/step_XXXX.parquet, adapters/step_00K0, the trunk's
-     metrics.jsonl and run_meta.json, and this critic's own outputs (resume after a disconnect)
+     metrics.jsonl and run_meta.json
   2. held-out targets, in a child process (vLLM's GPU memory goes when it exits): heldout_samples samples per
      critic_heldout prompt from the fork adapter, graded in the GradingPool -> heldout_pK.parquet, p_hat_K
   3. per LR, a chronological replay of the window (critic.ValueModel, train_on_items): each rollout step's
@@ -965,7 +968,9 @@ def trunk_missing(plan: Plan) -> list[str]:
 
 
 def outputs_missing(plan: Plan) -> list[str]:
-    """This critic's outputs that a disconnected run left on the Hub only (globs relative to <out_root>/<run>)."""
+    """This critic's outputs that a disconnected run, or a finished one on another machine, left on the Hub only
+    (globs relative to <out_root>/<run>): the held-out targets, each LR's files, and the window's selection.json,
+    critic_eval.json and critic_eval_prompts.parquet."""
     out = [p.name for p in (plan.heldout_path, plan.heldout_path.with_suffix(".json")) if not p.is_file()]
     window_rel = plan.window_dir.name
     for lr in plan.lrs:
@@ -973,14 +978,21 @@ def outputs_missing(plan: Plan) -> list[str]:
         if not (plan.lr_dir(lr) / METRICS).is_file():
             out += [f"{rel}/{METRICS}", f"{rel}/{EVALS}", f"{rel}/{MANIFEST}", f"{rel}/{RESUME}/**",
                     f"{rel}/{CHECKPOINTS}/{train_opsd.step_name(plan.final_step)}/**"]
+    out += [f"{window_rel}/{name}" for name in (SELECTION, CRITIC_EVAL, CRITIC_EVAL_PROMPTS)
+            if not (plan.window_dir / name).is_file()]
     return out
 
 
-def pull_missing(plan: Plan, hub: CriticHub) -> None:
-    trunk_root, out_root = plan.trunk_dir.parent, plan.out_dir.parent
-    hub.pull(plan.trunk_dir, trunk_root, trunk_missing(plan))
+def pull_outputs(plan: Plan, hub: CriticHub) -> None:
+    """This critic's outputs missing locally (outputs_missing), from the Hub; a smoke run pulls none."""
     if not plan.smoke:
-        hub.pull(plan.out_dir, out_root, outputs_missing(plan))
+        hub.pull(plan.out_dir, plan.out_dir.parent, outputs_missing(plan))
+
+
+def pull_trunk(plan: Plan, hub: CriticHub) -> None:
+    """The trunk files this plan needs (trunk_missing), from the Hub; refuses if any but metrics.jsonl and
+    run_meta.json is still missing."""
+    hub.pull(plan.trunk_dir, plan.trunk_dir.parent, trunk_missing(plan))
     still = [p for p in trunk_missing(plan) if p not in (train_opsd.METRICS, runmeta.RUN_META)]
     if still:
         raise FileNotFoundError(f"{plan.trunk_dir} lacks {still[:5]}{' ...' if len(still) > 5 else ''}"
@@ -988,6 +1000,15 @@ def pull_missing(plan: Plan, hub: CriticHub) -> None:
 
 
 # ----------------------------------------------------------------------------------------------- replay
+
+
+def lr_final_row(plan: Plan, lr: float) -> dict | None:
+    """A finished LR's final evals row: the row of its last checkpoint, written with that checkpoint's value head.
+    None if the LR is not finished."""
+    lr_dir = plan.lr_dir(lr)
+    done = [r for r in train_opsd.read_rows(lr_dir / EVALS) if r.get("step") == plan.final_step]
+    final_ckpt = lr_dir / CHECKPOINTS / train_opsd.step_name(plan.final_step)
+    return done[-1] if done and (final_ckpt / HEAD_WEIGHTS).is_file() else None
 
 
 def reset_lr_dir(lr_dir: Path, window_lo: int, next_step: int) -> None:
@@ -1167,15 +1188,13 @@ class Replay:
         lr_dir = plan.lr_dir(lr)
         lr_dir.mkdir(parents=True, exist_ok=True)
         final = plan.final_step
-        final_ckpt = lr_dir / CHECKPOINTS / train_opsd.step_name(final)
-        done = [r for r in train_opsd.read_rows(lr_dir / EVALS) if r.get("step") == final]
-        finished = bool(done) and (final_ckpt / HEAD_WEIGHTS).is_file()
+        done = lr_final_row(plan, lr)
         state = checkpoint.read_state_meta(lr_dir / RESUME)
-        if finished or state is not None:
+        if done is not None or state is not None:
             self.check_manifest(lr, lr_dir)  # before anything in it is reused, selection included
-        if finished:
-            logger.info("%s: already done (final validation MSE %s)", lr_name(lr), _fmt(done[-1]["val_token_mse"]))
-            return done[-1], None
+        if done is not None:
+            logger.info("%s: already done (final validation MSE %s)", lr_name(lr), _fmt(done["val_token_mse"]))
+            return done, None
         started = time.perf_counter()
         vm = build_value_model(self.cfg, lr_seed(self.trunk["seed"], lr))
         optimizer, scheduler = make_optimizer(self.cfg, vm, lr)
@@ -1417,6 +1436,33 @@ def stage_heldout(cfg: Mapping, plan: Plan) -> int:
     return 0
 
 
+def recorded_critic(plan: Plan) -> dict | None:
+    """A finished critic's record: the window's critic_eval.json, if every LR of the plan is done (lr_final_row) and
+    that file exists; else None. Read from files only, with no manifest check (Replay.check_manifest), since nothing
+    is reused: a finished critic is never evaluated again, so its record (critic_eval_prompts.parquet: anchor 3's
+    reference values for Phase B) stays as the machine that made it wrote it."""
+    path = plan.window_dir / CRITIC_EVAL
+    if not path.is_file() or any(lr_final_row(plan, lr) is None for lr in plan.lrs):
+        return None
+    return runmeta.read_json(path)
+
+
+def log_recorded(plan: Plan, report: Mapping) -> None:
+    """The recorded selection (selection.json, else critic_eval.json's copy of it) and decision of a finished critic."""
+    selection = runmeta.read_json(plan.window_dir / SELECTION) or report.get("selection") or {}
+    decision = report.get("decision") or {}
+    window = report.get("window") or list(plan.window)
+    selected = lr_name(selection["selected_lr"]) if selection.get("selected_lr") is not None else None
+    logger.info("critic %s window %s-%s K=%s is finished (every LR of the plan done, %s written %s): nothing is "
+                "evaluated, written or pushed. To redo its final evaluation, delete %s here and on the Hub.",
+                report.get("run", plan.run), window[0], window[1], report.get("k", plan.k), CRITIC_EVAL,
+                report.get("created_at", "(no date)"), plan.window_dir / CRITIC_EVAL)
+    logger.info("recorded selection: %s (final validation MSE %s; rule: %s)", selected,
+                _fmt((selection.get("final_val_token_mse") or {}).get(selected)), selection.get("rule"))
+    logger.info("recorded decision: %s, EV_heldout %s (gate %s): %s", decision.get("decision"),
+                _fmt(report.get("EV_heldout")), decision.get("gate_ev"), decision.get("message"))
+
+
 def run_pipeline(cfg: Mapping, plan: Plan, *, config_path: str, overrides: Sequence[str], hf_repo: str | None,
                  allow_dirty: bool, allow_env_change: bool = False) -> dict:
     cc = cfg["critic"]
@@ -1427,7 +1473,12 @@ def run_pipeline(cfg: Mapping, plan: Plan, *, config_path: str, overrides: Seque
     elif not plan.smoke:
         logger.warning("no --hf_repo: outputs stay on this machine, and a disconnect cannot resume from the Hub")
     plan.window_dir.mkdir(parents=True, exist_ok=True)
-    pull_missing(plan, hub)
+    pull_outputs(plan, hub)
+    recorded = recorded_critic(plan)
+    if recorded is not None:  # before anything is written: run_meta.json, timing.json and the record stay as they are
+        log_recorded(plan, recorded)
+        return recorded
+    pull_trunk(plan, hub)
 
     trunk = trunk_identity(plan.trunk_dir, plan.run)
     check_same_model_and_lora(cfg, trunk)

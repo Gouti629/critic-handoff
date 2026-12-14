@@ -421,6 +421,14 @@ commit touching none of them is logged and recorded. Held-out generation code (`
 `prompts.py`, `data.py`) is not on the list: the held-out file's sha256 covers its output. Anything else, a
 missing manifest included, stops the run with the reason: delete that LR directory to redo it.
 
+**A finished critic is never evaluated again (v1.5.3).** The window's `selection.json`, `critic_eval.json` and
+`critic_eval_prompts.parquet` are pulled from the Hub when missing locally. If every LR of the command is done and
+`critic_eval.json` exists, a rerun logs the recorded selection and decision (EV_heldout, PASS or not) and exits 0:
+it evaluates, writes and pushes nothing, and pulls nothing from the trunk. Its record stays as the machine that
+made it wrote it, which matters for `critic_eval_prompts.parquet`, Phase B's anchor-3 reference (the A100 values).
+To redo the final evaluation, delete `critic_eval.json` here and on the Hub; with the LRs done and no
+`critic_eval.json`, the run reuses the LRs (the checks above) and evaluates as before.
+
 ### Outputs
 
 In `runs/critic/<run>/`, pushed to `critic/<run>/` in the Hub repo:
@@ -874,14 +882,16 @@ pytest -q
 van-s2 needs its sideways critic first (see "Critic"). The GPU pilot: 8 steps of b2 with the ramp into
 `runs/phaseB_pilot/b2-ramp10-van-s0`, no push. It needs the trunk's and the critic's files (pulled with
 `--hf_repo`), and `data/probe64.parquet` (see Phase A's "Probes"; or `train.probe_file=null`). `--hours` is the
-GPU time left once the pilot is done. Every pilot runs with `phaseB.pilot.steps=8` (operational), so the solo
+GPU time left once the pilot is done (`HOURS_LEFT` below). It is checked against nothing else, so a wrong value
+plans stages that do not fit. Every pilot runs with `phaseB.pilot.steps=8` (operational), so the solo
 pilot's projection uses 8 steps and the concurrency check below compares like with like. `engine.gpu_memory_utilization`
 is 0.25 in `configs/phaseB.yaml` for the pilots, the runs and the evals alike (v1.5.1): no command overrides it.
 
 ```bash
 HF=<hf-user>/critic-handoff-runs
-python scripts/train_critic.py --run van-s2 --lrs 3e-05 --hf_repo $HF
-python scripts/train_ppo.py --branch b2 --seed 0 --pilot --pilot_eval full --hours 60 --hf_repo $HF \
+# the van-s2 critic is done (PASS, 2026-12-12): train_ppo.py --hf_repo pulls what it needs
+HOURS_LEFT=<the MI300X GPU-hours left once the pilot is done>
+python scripts/train_ppo.py --branch b2 --seed 0 --pilot --pilot_eval full --hours $HOURS_LEFT --hf_repo $HF \
     phaseB.pilot.steps=8
 ```
 
