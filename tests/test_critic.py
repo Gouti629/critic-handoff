@@ -7,7 +7,9 @@ import contextlib
 import copy
 import fnmatch
 import json
+import logging
 import math
+import os
 import random
 import shutil
 import subprocess
@@ -921,6 +923,31 @@ def _children(p) -> int:
     return sum(name == "train_critic.py" for name, _ in p.calls)
 
 
+RECORD = ("selection.json", "critic_eval.json", "critic_eval_prompts.parquet")  # a window's record of its critic
+
+
+def _record(win: Path) -> dict:
+    """mtime (ns) and sha256 of each of the window's record files."""
+    return {name: ((win / name).stat().st_mtime_ns, train_critic.file_sha256(win / name)) for name in RECORD}
+
+
+def _age(win: Path) -> None:
+    """Date the record files back to 2001, so that any rewrite, even of the same bytes, shows in their mtimes."""
+    for name in RECORD:
+        os.utime(win / name, ns=(10 ** 18, 10 ** 18))
+
+
+def _pushes(p) -> list:
+    return [args for name, args in p.calls if name == "hub_sync.py" and args[0] == "push"]
+
+
+def _forget_final_evaluation(p, out_root: str = "critic") -> None:
+    """Every LR done, the final evaluation never written: no critic_eval.json here or on the Hub. Such a rerun
+    reuses the LRs (Replay.check_manifest) where a finished critic is only reported (train_critic.recorded_critic)."""
+    for root in (p.runs, p.hub.root):
+        (root / out_root / "van-s0" / "w0-3" / "critic_eval.json").unlink(missing_ok=True)
+
+
 def test_pipeline_resumes_from_the_hub_after_a_disconnect_and_matches_an_uninterrupted_run(pipeline, monkeypatch,
                                                                                             capsys):
     p = pipeline
@@ -1036,6 +1063,98 @@ def test_smoke_mode_runs_one_lr_on_two_steps_and_projects_the_full_grid(pipeline
     assert not (p.hub.root / "critic").exists()
 
 
+# ----------------------------------------------------------------- a finished critic is never evaluated again
+
+
+def _never(monkeypatch, *names: str) -> None:
+    for name in names:
+        monkeypatch.setattr(train_critic, name, lambda *args, _name=name, **kwargs: pytest.fail(f"{_name} ran"))
+
+
+def test_a_finished_critic_is_reported_and_nothing_is_evaluated_written_or_pushed(pipeline, monkeypatch, caplog):
+    p = pipeline
+    write_trunk(p.hub.root / "phaseA" / "van-s0", p.cfg, steps=range(4))
+    assert train_critic.main(p.args) == 0
+    win = p.runs / "critic" / "van-s0" / "w0-3"
+    report = json.loads((win / "critic_eval.json").read_text(encoding="utf-8"))
+    selection = json.loads((win / "selection.json").read_text(encoding="utf-8"))
+    _age(win)
+    before, meta = _record(win), {n: (win / n).read_bytes() for n in ("run_meta.json", "timing.json")}
+    pushes, children = len(_pushes(p)), _children(p)
+    _never(monkeypatch, "final_evaluation", "train_on_items", "push_final", "_child_heldout")
+    caplog.set_level(logging.INFO, logger="critic")
+    caplog.clear()
+    assert train_critic.main(p.args) == 0
+    assert _record(win) == before  # the three files: the same mtimes and sha256
+    assert {n: (win / n).read_bytes() for n in ("run_meta.json", "timing.json")} == meta
+    assert len(_pushes(p)) == pushes and _children(p) == children  # no push, no held-out generation
+    selected, decision = train_critic.lr_name(selection["selected_lr"]), report["decision"]
+    assert "K=4 is finished (every LR of the plan done" in caplog.text
+    assert "nothing is evaluated, written or pushed" in caplog.text
+    assert f"recorded selection: {selected} (final validation MSE " in caplog.text
+    assert (f"recorded decision: {decision['decision']}, EV_heldout {train_critic._fmt(report['EV_heldout'])} "
+            f"(gate {decision['gate_ev']}): {decision['message']}") in caplog.text
+    assert "already done" not in caplog.text  # no LR was reused, so none was checked against its manifest
+
+
+def test_a_finished_critics_record_only_on_the_hub_is_pulled_and_nothing_is_written(pipeline, monkeypatch, caplog):
+    p = pipeline
+    write_trunk(p.hub.root / "phaseA" / "van-s0", p.cfg, steps=range(4))
+    assert train_critic.main(p.args) == 0
+    win, remote = p.runs / "critic" / "van-s0" / "w0-3", p.hub.root / "critic" / "van-s0" / "w0-3"
+    on_hub = {name: train_critic.file_sha256(remote / name) for name in RECORD}
+    assert on_hub == {name: sha for name, (_, sha) in _record(win).items()}  # the run pushed its record
+    _age(win)
+    before, pushes = _record(win), len(_pushes(p))
+    _never(monkeypatch, "final_evaluation", "train_on_items", "push_final", "_child_heldout")
+    caplog.set_level(logging.INFO, logger="critic")
+
+    (win / "critic_eval.json").unlink()  # critic_eval.json only on the Hub: pulled, the other two untouched
+    caplog.clear()
+    assert train_critic.main(p.args) == 0 and "nothing is evaluated, written or pushed" in caplog.text
+    assert train_critic.file_sha256(win / "critic_eval.json") == on_hub["critic_eval.json"]
+    assert {n: v for n, v in _record(win).items() if n != "critic_eval.json"} == {
+        n: v for n, v in before.items() if n != "critic_eval.json"}
+    assert len(_pushes(p)) == pushes
+
+    shutil.rmtree(p.runs)  # another machine (the MI300X): the critic exists on the Hub only
+    caplog.clear()
+    assert train_critic.main(p.args) == 0 and "nothing is evaluated, written or pushed" in caplog.text
+    assert {name: train_critic.file_sha256(win / name) for name in RECORD} == on_hub  # the record, as pulled
+    assert {name: train_critic.file_sha256(remote / name) for name in RECORD} == on_hub  # the Hub's, untouched
+    assert len(_pushes(p)) == pushes
+    assert not (win / "run_meta.json").exists() and not (win / "timing.json").exists()  # nothing written
+    assert not (p.runs / "phaseA").exists()  # a finished critic needs nothing from the trunk: nothing pulled
+
+
+def test_lrs_done_without_a_final_evaluation_still_run_it(pipeline, monkeypatch, caplog):
+    p = pipeline
+    write_trunk(p.hub.root / "phaseA" / "van-s0", p.cfg, steps=range(4))
+    assert train_critic.main(p.args) == 0
+    win, remote = p.runs / "critic" / "van-s0" / "w0-3", p.hub.root / "critic" / "van-s0" / "w0-3"
+    first = json.loads((win / "critic_eval.json").read_text(encoding="utf-8"))
+    _age(win)
+    pushes, real, evaluated = len(_pushes(p)), train_critic.final_evaluation, []
+
+    def final_evaluation(*args, **kwargs):
+        evaluated.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(train_critic, "final_evaluation", final_evaluation)
+    _never(monkeypatch, "train_on_items")
+    _forget_final_evaluation(p)
+    caplog.set_level(logging.INFO, logger="critic")
+    caplog.clear()
+    assert train_critic.main(p.args) == 0
+    assert evaluated == [1] and "already done" in caplog.text and "is finished" not in caplog.text  # LRs reused
+    again = json.loads((win / "critic_eval.json").read_text(encoding="utf-8"))
+    assert again["selected_lr"] == first["selected_lr"] and again["decision"] == first["decision"]
+    for key in ("mse_vs_p_hat_k", "ev_vs_base_p_hat"):  # the same critic, evaluated again
+        assert again[key] == pytest.approx(first[key]), key
+    assert all(mtime > 10 ** 18 for mtime, _ in _record(win).values())  # all three written again, as before
+    assert len(_pushes(p)) == pushes + 1 and (remote / "critic_eval.json").is_file()  # and pushed
+
+
 # ------------------------------------------------------------------------------ manifests: what made what
 
 
@@ -1083,6 +1202,7 @@ def test_a_later_commit_changing_listed_critic_code_blocks_resuming(pipeline, mo
     assert [r["rollout_step"] for r in read_rows(lr_dir / "metrics.jsonl")] == [0, 1, 2, 3]
     p.git.write("src/critic_handoff/rollout.py", "# changed\n")  # a later commit outside CRITIC_CODE
     p.git.commit("change rollout.py")
+    _forget_final_evaluation(p)  # so that the LRs are reused (a finished critic is only reported)
     caplog.clear()
     assert train_critic.main(p.args) == 0 and "changes none of critic.py" in caplog.text  # reused, logged
 
@@ -1091,6 +1211,7 @@ def test_dirty_trees_never_reuse_or_resume_a_critic_lr(pipeline, caplog):
     p = pipeline
     write_trunk(p.hub.root / "phaseA" / "van-s0", p.cfg, steps=range(4))
     assert train_critic.main(p.args) == 0
+    _forget_final_evaluation(p)  # so that the reruns reuse the LRs (a finished critic is only reported)
     for how in DIRTY:  # a clean-started LR directory is not reused from a dirty tree (even with --allow_dirty)
         p.git.make_dirty(how)
         caplog.clear()
@@ -1106,6 +1227,7 @@ def test_dirty_trees_never_reuse_or_resume_a_critic_lr(pipeline, caplog):
     lr_dir = p.runs / "dirty" / "van-s0" / "w0-3" / "lr_0.01"
     assert json.loads((lr_dir / "manifest.json").read_text(encoding="utf-8"))["code"]["dirty"] is True
     p.git.clean()
+    _forget_final_evaluation(p, "dirty")
     caplog.clear()
     assert train_critic.main(dirty_run) == 2
     assert f"{lr_dir} started with uncommitted changes; delete {lr_dir} to redo" in caplog.text
@@ -1189,12 +1311,15 @@ def test_lr_dirs_are_reused_or_resumed_only_with_the_same_manifest(pipeline, mon
     assert manifest["code"]["commit"] == runmeta.git_info()["commit"]
     assert (p.hub.root / "critic" / "van-s0" / "w0-3" / "lr_0.01" / "manifest.json").is_file()
 
-    # the same config again: both LRs are reused; nothing is retrained or regenerated
+    # the same config again: both LRs are reused; nothing is retrained or regenerated. Each rerun below first drops
+    # the final evaluation, so that it reuses the LRs (a finished critic is only reported)
     monkeypatch.setattr(train_critic, "train_on_items", lambda *args, **kwargs: pytest.fail("an LR was retrained"))
     children = _children(p)
+    _forget_final_evaluation(p)
     assert train_critic.main(p.args) == 0 and _children(p) == children
 
     def refusal(*overrides: str) -> str:
+        _forget_final_evaluation(p)
         caplog.clear()
         assert train_critic.main([*p.args, *overrides]) == 2
         return caplog.text
@@ -1229,6 +1354,7 @@ def test_lr_dirs_are_reused_or_resumed_only_with_the_same_manifest(pipeline, mon
     with monkeypatch.context() as m:
         m.setattr(runmeta, "git_info", lambda root=None: {"commit": "f" * 40, "dirty": False, "branch": "main"})
         m.setattr(runmeta, "git_changed_files", lambda base, paths, root=None: [])
+        _forget_final_evaluation(p)
         caplog.clear()
         assert train_critic.main(p.args) == 0 and "changes none of critic.py" in caplog.text
         assert json.loads(path.read_text(encoding="utf-8"))["code"] == {**manifest["code"], "later_commits": ["f" * 40]}
